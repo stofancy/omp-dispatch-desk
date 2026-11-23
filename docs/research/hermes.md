@@ -190,7 +190,7 @@
 | 技能生态 | skills hub 含 ClawHub 源 | ClawHub 注册表 | [5][2] |
 | 渠道数量 | 官方称 20+ | README 称 20+ 加原生 app | [10][2] |
 | 沙箱与审批 | `approvals.*`；容器后端免检 | 主会话工具默认在宿主机，需配沙箱 | [11][2] |
-| 迁移官方工具 | `hermes import-agent openclaw` | 反向工具：未找到 | [12] |
+| 迁移官方工具 | `hermes import-agent openclaw` | `openclaw migrate hermes`（见 openclaw-hermes-switching.md） | [12] |
 
 来源：
 - [1] https://hermes-agent.nousresearch.com/compare/openclaw `[读过原文]`（Nous 自撰，OpenClaw 部分为其转述）

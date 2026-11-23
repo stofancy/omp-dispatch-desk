@@ -18,6 +18,11 @@
 | [runtime.md](runtime.md) | 在一台本机上长期运行多个 agent 的做法：进程组织、状态、唤醒、休眠和崩溃后的恢复、隔离、凭据、并发，以及公开的安全事件 |
 | [openclaw.md](openclaw.md) | OpenClaw 专项：结构、工作区文件、多 agent、定时和主动、授权、扩展点；基于它的产品；长期使用的经验；和八项需求的对照表 |
 | [hermes.md](hermes.md) | Hermes Agent 专项：profile、记忆和技能、kanban、定时、授权；和 OpenClaw 的差别；基于它的产品；长期使用的经验；和八项需求的对照表 |
+| [openclaw-practice-users.md](openclaw-practice-users.md) | OpenClaw 落地实践：个人和小团队的长期使用记录、缩减或放弃的案例、教训对照表 |
+| [openclaw-practice-products.md](openclaw-practice-products.md) | OpenClaw 落地实践：在它之上做的看板、组织框架、审批和审计层；官方移除任务账本的原因 |
+| [hermes-practice-users.md](hermes-practice-users.md) | Hermes Agent 落地实践：个人和小团队使用多 profile 和 kanban 的记录、缩减或放弃的案例、教训对照表 |
+| [hermes-practice-products.md](hermes-practice-products.md) | Hermes Agent 落地实践：kanban 在实际使用中的问题、使用者一侧的缺口、在它之上做的封装 |
+| [openclaw-hermes-switching.md](openclaw-hermes-switching.md) | OpenClaw 和 Hermes 之间迁移、同时使用、两者都弃用的使用者记录 |
 
 ## 记录维度
 
@@ -34,7 +39,7 @@
 9. 监督：独立验收、审计、预算、停用和替换
 10. 已知问题，必须有来源
 
-`longrunning.md` 按 6 个问题记录，`proactive.md` 按 8 项记录，`runtime.md` 按 8 项记录，`openclaw.md` 和 `hermes.md` 按专项提纲记录，各见文件正文。
+`longrunning.md` 按 6 个问题记录，`proactive.md` 按 8 项记录，`runtime.md` 按 8 项记录，`openclaw.md` 和 `hermes.md` 按专项提纲记录，五份落地实践报告按案例和教训记录、末尾有教训对照表，各见文件正文。
 
 ## 证据等级
 
@@ -46,7 +51,8 @@
 
 ## 方法和限制
 
-- 八份报告各由一次 `omp -p` 运行产出，模型是 `anthropic/claude-sonnet-5-5`，只使用网页搜索和读取。报告正文未经人工逐条复核。
+- 前八份报告各由一次 `omp -p` 运行产出，五份落地实践报告各由一个子代理产出，模型都是 `anthropic/claude-sonnet-5-5`。报告正文未经人工逐条复核。
+- 落地实践报告里的案例多数是使用者自述，成本和时长数字没有第三方核实；Reddit 帖子经镜像站读取。
 - x.com 上的文章全部打不开。Grok Bot 的社区做法多数是二手转述。
 - Super-agent 设计文章读的是第三方站点的全文，没有和 X 上的原文逐段对照。
 - Steve Yegge 介绍 Gas Town 的原文打不开，相关内容来自仓库文档和第三方整理。

@@ -14,10 +14,12 @@
 | [superagent.md](superagent.md) | DeepSeek Super-agent 设计文章和原型仓库：路由层与执行层、授权单、订阅、推测执行、看门狗，以及有没有常设角色的概念 |
 | [landscape.md](landscape.md) | 横向对比：Edict、Paperclip、Gas Town、OpenClaw、Hermes、Multica、Claude Code agent teams、Antigravity、T3 Code、Herdr、Orca、Notion Custom Agents、Factory、Gas City |
 | [longrunning.md](longrunning.md) | 长期任职 agent 的公开证据：失败模式、经验怎么保存、事前授权与逐件审批、层级与扁平、监督手段的效果、成本 |
+| [proactive.md](proactive.md) | 主动式个人助理：Meta Muse、OpenAI dots、ChatGPT Pulse、Claude Duet、Grok Bot 的主 Bot、Poke、OpenClaw 的主会话。入口、主动性及其控制、个人上下文、委派、授权 |
+| [runtime.md](runtime.md) | 在一台本机上长期运行多个 agent 的做法：进程组织、状态、唤醒、休眠和崩溃后的恢复、隔离、凭据、并发，以及公开的安全事件 |
 
 ## 记录维度
 
-前三份按同一组维度记录，查不到的写“未找到”：
+`grokbot.md`、`superagent.md`、`landscape.md` 按同一组维度记录，查不到的写“未找到”：
 
 1. 基本单位：围绕任务还是围绕常设职位
 2. 执行者的寿命和身份，状态和记忆存在哪里
@@ -30,7 +32,7 @@
 9. 监督：独立验收、审计、预算、停用和替换
 10. 已知问题，必须有来源
 
-`longrunning.md` 按 6 个问题记录，见该文件。
+`longrunning.md` 按 6 个问题记录，`proactive.md` 按 8 项记录，`runtime.md` 按 8 项记录，各见文件正文。
 
 ## 证据等级
 
@@ -42,9 +44,11 @@
 
 ## 方法和限制
 
-- 四份报告各由一次 `omp -p` 运行产出，模型是 `anthropic/claude-sonnet-5-5`，只使用网页搜索和读取。报告正文未经人工逐条复核。
+- 六份报告各由一次 `omp -p` 运行产出，模型是 `anthropic/claude-sonnet-5-5`，只使用网页搜索和读取。报告正文未经人工逐条复核。
 - x.com 上的文章全部打不开。Grok Bot 的社区做法多数是二手转述。
 - Super-agent 设计文章读的是第三方站点的全文，没有和 X 上的原文逐段对照。
 - Steve Yegge 介绍 Gas Town 的原文打不开，相关内容来自仓库文档和第三方整理。
 - Anthropic、Factory、Cursor 的数据来自各自的产品或实验。AI Village 的两份材料由 agent 自己撰写。
+- `proactive.md` 里“muse.ai 指 Meta Muse”“ChatGPT dot 指 OpenAI dots”是按名称和发布时间做的对应。
+- `runtime.md` 里 oh-my-pi 一节的内容来自 omp 的内置文档，没有读到它的源码仓库。
 - 产品文档会变。各条事实反映调研当天读到的版本。

@@ -16,6 +16,8 @@
 | [longrunning.md](longrunning.md) | 长期任职 agent 的公开证据：失败模式、经验怎么保存、事前授权与逐件审批、层级与扁平、监督手段的效果、成本 |
 | [proactive.md](proactive.md) | 主动式个人助理：Meta Muse、OpenAI dots、ChatGPT Pulse、Claude Duet、Grok Bot 的主 Bot、Poke、OpenClaw 的主会话。入口、主动性及其控制、个人上下文、委派、授权 |
 | [runtime.md](runtime.md) | 在一台本机上长期运行多个 agent 的做法：进程组织、状态、唤醒、休眠和崩溃后的恢复、隔离、凭据、并发，以及公开的安全事件 |
+| [openclaw.md](openclaw.md) | OpenClaw 专项：结构、工作区文件、多 agent、定时和主动、授权、扩展点；基于它的产品；长期使用的经验；和八项需求的对照表 |
+| [hermes.md](hermes.md) | Hermes Agent 专项：profile、记忆和技能、kanban、定时、授权；和 OpenClaw 的差别；基于它的产品；长期使用的经验；和八项需求的对照表 |
 
 ## 记录维度
 
@@ -32,7 +34,7 @@
 9. 监督：独立验收、审计、预算、停用和替换
 10. 已知问题，必须有来源
 
-`longrunning.md` 按 6 个问题记录，`proactive.md` 按 8 项记录，`runtime.md` 按 8 项记录，各见文件正文。
+`longrunning.md` 按 6 个问题记录，`proactive.md` 按 8 项记录，`runtime.md` 按 8 项记录，`openclaw.md` 和 `hermes.md` 按专项提纲记录，各见文件正文。
 
 ## 证据等级
 
@@ -44,7 +46,7 @@
 
 ## 方法和限制
 
-- 六份报告各由一次 `omp -p` 运行产出，模型是 `anthropic/claude-sonnet-5-5`，只使用网页搜索和读取。报告正文未经人工逐条复核。
+- 八份报告各由一次 `omp -p` 运行产出，模型是 `anthropic/claude-sonnet-5-5`，只使用网页搜索和读取。报告正文未经人工逐条复核。
 - x.com 上的文章全部打不开。Grok Bot 的社区做法多数是二手转述。
 - Super-agent 设计文章读的是第三方站点的全文，没有和 X 上的原文逐段对照。
 - Steve Yegge 介绍 Gas Town 的原文打不开，相关内容来自仓库文档和第三方整理。

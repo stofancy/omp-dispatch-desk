@@ -23,6 +23,7 @@
 | [hermes-practice-users.md](hermes-practice-users.md) | Hermes Agent 落地实践：个人和小团队使用多 profile 和 kanban 的记录、缩减或放弃的案例、教训对照表 |
 | [hermes-practice-products.md](hermes-practice-products.md) | Hermes Agent 落地实践：kanban 在实际使用中的问题、使用者一侧的缺口、在它之上做的封装 |
 | [openclaw-hermes-switching.md](openclaw-hermes-switching.md) | OpenClaw 和 Hermes 之间迁移、同时使用、两者都弃用的使用者记录 |
+| [hermes-hands-on.md](hermes-hands-on.md) | Hermes Agent 本机实测：隔离安装；能否由程序强制验收者和执行者不同；外部命令行会话能否当执行者；重启和暂停后的恢复 |
 
 ## 记录维度
 

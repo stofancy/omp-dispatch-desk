@@ -26,6 +26,7 @@
 | [hermes-hands-on.md](hermes-hands-on.md) | Hermes Agent 本机实测：隔离安装；能否由程序强制验收者和执行者不同；外部命令行会话能否当执行者；重启和暂停后的恢复 |
 | [openclaw-hands-on.md](openclaw-hands-on.md) | OpenClaw 本机实测：同样三项检查，附和 Hermes 的逐项对比 |
 | [omp-hands-on.md](omp-hands-on.md) | omp 加调度台插件本机实测：同样三项检查，附和 Hermes 的逐项对比 |
+| [paperclip-multica-hands-on.md](paperclip-multica-hands-on.md) | Paperclip 与 Multica 本机实测：零 Docker 嵌入式 PG 启动、多 harness 适配、独立验收闸门、中断恢复、CLI 探测与五方同口径对比 |
 
 ## 记录维度
 

@@ -263,10 +263,34 @@ pre#share{white-space:pre-wrap;font:13px/1.6 var(--mono);background:var(--panel)
   .two{grid-template-columns:1fr}
 }
 @media (max-width:900px){
-  .shell{grid-template-columns:minmax(0,1fr)}
-  #side{display:none}
-  #drawer{position:fixed;top:52px;right:0;bottom:0;width:min(460px,100%);z-index:20}
-  .brand{width:auto}
+  #head{gap:10px;padding:0 12px}
+  .brand{width:auto}.brand span{display:none}
+  .chip{display:none}
+  .shell{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+  #side{display:flex;gap:8px;overflow-x:auto;overflow-y:hidden;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line);align-items:stretch}
+  #side .side-h,#side .hint,#side .ti,#side .mini,#side .side-all small{display:none}
+  #side .side-all,#side .trow{flex:none;margin:0;border:1px solid var(--line);border-left-width:1px;border-radius:6px;padding:6px 10px;max-width:190px;white-space:nowrap}
+  #side .trow.cur,#side .side-all.cur{border-color:var(--ink-2)}
+  #side .trow .bd{margin-top:3px;flex-wrap:nowrap}
+  #main>.top{padding:14px 14px 0}
+  #main>.body{padding:12px 14px 40px}
+  h1{font-size:20px}
+  .phead{flex-direction:column;align-items:flex-start;gap:8px}
+  .focus{gap:8px}
+  .tile{padding:10px 12px}.tile .n{font-size:30px}.tile .ds{display:none}
+  .tabs{overflow-x:auto;white-space:nowrap}
+  .row{grid-template-columns:30px minmax(0,1fr)}
+  .row .tg{grid-column:2;justify-content:flex-start;flex-wrap:wrap}
+  .row .nx{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .ask>summary,.ask>.ah{padding:12px 14px}.ask .aq{font-size:15.5px}.ans{margin:0 14px 12px}.ask-body{padding:6px 14px 14px}
+  .ask .go{margin-left:0}
+  .kan .col{flex-basis:260px}
+  #drawer{position:fixed;top:52px;right:0;bottom:0;width:min(460px,100%);z-index:20;box-shadow:-12px 0 24px #0008}
+  .shot{width:auto}
+}
+@media (max-width:480px){
+  .search kbd{display:none}
+  .focus{grid-template-columns:repeat(2,1fr)}
 }
 
 /* 已答的提问：弱化边色，答复单独成块 */

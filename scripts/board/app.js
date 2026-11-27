@@ -508,7 +508,7 @@ function setSel(key, open) {
   if (key) $(`[data-open="${CSS.escape(key)}"]`)?.scrollIntoView({ block: "nearest" });
 }
 function move(dir) {
-  const rows = $$("#main [data-open]");
+  const rows = $$("#main .row[data-open], #main .card[data-open], #main tr[data-open]");
   if (!rows.length) return;
   const at = rows.findIndex(e => e.dataset.open === sel);
   setSel(rows[Math.max(0, Math.min(rows.length - 1, at < 0 ? (dir > 0 ? 0 : rows.length - 1) : at + dir))].dataset.open);

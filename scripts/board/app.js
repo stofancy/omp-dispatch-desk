@@ -63,6 +63,34 @@ function reviewBlock(title, r) {
   return `<div class="card flat" style="margin-bottom:12px"><h3>${esc(title)}：${verdict(r)}</h3><p class="kicker">核对过的</p><p style="white-space:pre-wrap">${esc(r.evidence || "（没写）")}</p>${r.findings ? `<p class="kicker">发现</p><p style="white-space:pre-wrap">${esc(r.findings)}</p>` : ""}</div>`;
 }
 
+// 待决定：问题一行，有白话说明（lines/<任务>/asks/<编号>.md）就默认展开显示
+function md(src, task) {
+  const inline = s => esc(s).replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/\[([^\]]+)\]\(doc:([^)]+)\)/g, (_, t, f) => `<a href="doc?task=${enc(task)}&file=${enc(f)}" target="_blank">${t}</a>`);
+  const out = [];
+  let list = null;
+  const flush = () => { if (list) out.push(`<${list.tag}>${list.li.join("")}</${list.tag}>`); list = null; };
+  for (const line of src.split("\n")) {
+    const ul = /^- (.*)/.exec(line), ol = /^\d+\. (.*)/.exec(line), h = /^#{1,3} (.*)/.exec(line);
+    if (ul || ol) {
+      const tag = ul ? "ul" : "ol";
+      if (list?.tag !== tag) { flush(); list = { tag, li: [] }; }
+      list.li.push(`<li>${inline((ul || ol)[1])}</li>`);
+      continue;
+    }
+    flush();
+    if (h) out.push(`<h4>${inline(h[1])}</h4>`);
+    else if (line.trim()) out.push(`<p>${inline(line)}</p>`);
+  }
+  flush();
+  return out.join("");
+}
+function askCard(a) {
+  const head = `<span class="ask-q">${esc(a.text)}</span><span class="ask-meta"><a href="#/t/${enc(a.line)}">${esc(a.line)}</a> · 提出于 ${when(a.opened)} · 回复编号 ${a.n}</span>`;
+  if (!a.detail) return `<div class="card ask"><div class="ask-head">${head}</div></div>`;
+  return `<details class="card ask" open><summary class="ask-head">${head}</summary><div class="ask-body">${md(a.detail, a.line)}</div></details>`;
+}
+
 function home(d) {
   const s = d.summary;
   const stat = (n, label, hot) => `<div class="stat${hot && n ? " hot" : ""}"><b>${n}</b><span>${label}</span></div>`;
@@ -84,7 +112,7 @@ function home(d) {
     <h1 class="pg-title">${s.tasks} 个任务在跑，${s.you} 项等你，${s.chaseDue} 项今天该催，${s.asks} 个问题待决定</h1>
     <div class="stats">${stat(s.tasks, "未关闭任务")}${stat(s.items, "未关闭事项")}${stat(s.you, "等你", true)}${stat(s.blocked, "卡住", true)}${stat(s.chaseDue, "今天该催", true)}${stat(s.waiting, "等别人")}${stat(s.review, "待审查")}${stat(s.asks, "待决定", true)}</div>
     <div class="sec"><h2>待决定</h2><span class="kicker">${d.asks.length} 个</span></div>
-    ${d.asks.length ? `<div class="card flat"><table class="t">${d.asks.map(a => `<tr><td class="mono">${a.n}</td><td><a href="#/t/${encodeURIComponent(a.line)}">${esc(a.line)}</a></td><td>${esc(a.text)}</td><td class="mono">${when(a.opened)}</td></tr>`).join("")}</table></div>` : `<p class="muted">（无）</p>`}
+    ${d.asks.length ? `<div class="asks">${d.asks.map(askCard).join("")}</div>` : `<p class="muted">（无）</p>`}
     <div class="sec"><h2>要你注意</h2><span class="kicker">等你 / 卡住 / 到期催办</span></div>
     ${itemTable(d.attention, d.today, true)}
     <div class="sec" id="tidy"><h2>需要整理</h2><span class="kicker">${d.tidy.length} 项 · 3 天没动 / 催办已过 / 等别人缺等谁或催办 / 标题重复</span></div>

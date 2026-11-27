@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { buildBoard, kindOf } from "./board";
+import { askDetail, buildBoard, docPath, kindOf } from "./board";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -60,4 +60,20 @@ test("结构化 state 优先于自由文本；等谁从 waiting_on 取，旧数�
 	expect(reasons.T1).toContain("催办已过（2026-11-19）");
 	expect(reasons.T1).toContain("天没更新");
 	expect(reasons.T2).toContain("等别人但没写催办日期");
+});
+
+test("提问说明：有 asks/<编号>.md 就带上；材料链接只认任务目录下一层的 .md", () => {
+	const { mkdtempSync, mkdirSync, writeFileSync } = require("node:fs");
+	const { join } = require("node:path");
+	const root = mkdtempSync(join(require("node:os").tmpdir(), "board-"));
+	mkdirSync(join(root, "PROJ-1", "asks"), { recursive: true });
+	writeFileSync(join(root, "PROJ-1", "asks", "4.md"), "**建议：A。**");
+	writeFileSync(join(root, "PROJ-1", "bug.md"), "x");
+	expect(askDetail("PROJ-1", 4, root)).toBe("**建议：A。**");
+	expect(askDetail("PROJ-1", 5, root)).toBeUndefined();
+	expect(docPath("PROJ-1", "bug.md", root)).toBe(join(root, "PROJ-1", "bug.md"));
+	expect(docPath("PROJ-1", "../x.md", root)).toBeUndefined();
+	expect(docPath("..", "bug.md", root)).toBeUndefined();
+	expect(docPath("PROJ-1", "rules.txt", root)).toBeUndefined();
+	expect(docPath("PROJ-1", ".hidden.md", root)).toBeUndefined();
 });

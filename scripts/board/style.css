@@ -116,3 +116,18 @@ details.hist{margin:6px 0}
 .shot table.t{table-layout:fixed;word-break:break-word}
 .shot table.t td:nth-child(1){width:22%}.shot table.t td:nth-child(2){width:26%}.shot table.t td:nth-child(4){width:12%}
 .shot .st{white-space:normal}
+/* 待决定：问题卡，可展开白话说明 */
+.asks{display:grid;gap:14px}
+.card.ask{border-color:var(--red);box-shadow:5px 5px 0 var(--red);padding:0}
+.ask-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 16px;padding:16px 22px;cursor:pointer;list-style:none}
+.ask-head::-webkit-details-marker{display:none}
+details.ask>summary.ask-head::before{content:"▸";color:var(--red);font-weight:900}
+details.ask[open]>summary.ask-head::before{content:"▾"}
+.ask-q{font:800 19px/1.4 var(--serif);flex:1 1 480px}
+.ask-meta{font:12px var(--mono);color:var(--muted)}
+.ask-body{border-top:1.5px dashed var(--soft);padding:6px 22px 16px 40px;max-width:92ch}
+.ask-body h4{margin:14px 0 4px;font:800 15px var(--serif)}
+.ask-body p{margin:6px 0}
+.ask-body ul,.ask-body ol{margin:4px 0;padding-left:22px}
+.ask-body li{margin:3px 0}
+.ask-body>p:first-child{font-size:16px;background:var(--gold-bg);border-left:4px solid var(--gold);padding:8px 12px;margin-top:12px}

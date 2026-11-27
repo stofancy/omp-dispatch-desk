@@ -3,6 +3,21 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { EVENTS, type Ev, GENERAL, type Item, type Review, type Task, foldEvents, isDone, openTasks, tidyItems, today } from "../src/table";
+import { HOME } from "../src/paths";
+
+// 提问的白话说明：<数据目录>/lines/<任务>/asks/<编号>.md，负责 agent 写给 Parker 看；没有就只显示问题本身
+const LINES = join(HOME, "lines");
+export const askDetail = (line: string, n: number, root: string = LINES): string | undefined => {
+	const f = join(root, line, "asks", `${n}.md`);
+	return existsSync(f) ? readFileSync(f, "utf8") : undefined;
+};
+// 说明里链到的任务材料：只认 lines/<任务>/ 下一层的 .md，防止读到别处
+const SAFE = /^[\w.\-\u4e00-\u9fff]+$/;
+export function docPath(task: string, file: string, root: string = LINES): string | undefined {
+	if (!SAFE.test(task) || !SAFE.test(file) || !file.endsWith(".md") || task.startsWith(".") || file.startsWith(".")) return undefined;
+	const f = join(root, task, file);
+	return existsSync(f) ? f : undefined;
+}
 
 // 有结构化 state 的照 state 分类；旧数据只有自由文本 status，按写法粗分，分不出的算进行中
 export type Kind = "you" | "blocked" | "waiting" | "review" | "active" | "done" | "cancelled";
@@ -100,7 +115,7 @@ export function buildBoard(lines: string[], day: string = today()) {
 			chaseDue: openItems.filter(i => i.chase && i.chase <= day).length,
 			asks: l.asks.size,
 		},
-		asks: [...l.asks.values()].sort((a, b) => a.n - b.n),
+		asks: [...l.asks.values()].sort((a, b) => a.n - b.n).map(a => ({ ...a, detail: askDetail(a.line, a.n) })),
 		attention: openItems.filter(i => i.kind === "you" || i.kind === "blocked" || (i.chase && i.chase <= day)),
 		tidy: tasks.flatMap(t => t.tidy),
 		tasks,
@@ -124,6 +139,12 @@ if (import.meta.main) {
 			if (path === "/data.json") {
 				const lines = existsSync(EVENTS) ? readFileSync(EVENTS, "utf8").split("\n") : [];
 				return Response.json(buildBoard(lines), { headers: { "cache-control": "no-store" } });
+			}
+			if (path === "/doc") {
+				const q = new URL(req.url).searchParams;
+				const f = docPath(q.get("task") ?? "", q.get("file") ?? "");
+				if (!f) return new Response("not found", { status: 404 });
+				return new Response(readFileSync(f), { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
 			}
 			const file = FILES[path];
 			if (!file) return new Response("not found", { status: 404 });

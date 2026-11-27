@@ -153,7 +153,7 @@ function homeTodo(d) {
   if (view === "ask") return chips + (d.asks.length ? asksBlock(d.asks) : `<p class="empty">没有待决定的问题</p>`) + answeredBlock(d.answered);
   if (view !== "all") {
     const list = view === "chase" ? open.filter(due).sort(byUrgency) : open.filter(i => i.kind === view).sort(byUrgency);
-    return chips + (list.length ? `<section class="grp">${list.map(i => row(i)).join("")}</section>` : `<p class="empty">这一类现在没有事项<button class="f" data-view="all">看全部</button></p>`);
+    return chips + (list.length ? `<section class="grp">${list.map(i => row(i)).join("")}</section>` : `<p class="empty">这一类现在没有事项<button class="f" data-view="all">看全部</button></p>`) + answeredBlock(d.answered);
   }
   const used = new Set();
   const take = p => open.filter(i => !used.has(i) && p(i)).map(i => (used.add(i), i));

@@ -45,6 +45,9 @@ const HISTORY_MAX = 50;
 const reviewOf = (r?: Review) => (r ? { verdict: r.verdict, by: r.by, at: r.at, evidence: r.evidence, findings: r.findings } : undefined);
 export interface BoardItem { id: string; title: string; status: string; state?: string; kind: Kind; waitingOn: string; next?: string; chase?: string; pr?: string; source?: string; by?: string; updated: string; review?: Review }
 const itemOf = (i: Item): BoardItem => ({ id: i.id, title: i.title, status: i.status, state: i.state, kind: kindOf(i.status, i.state), waitingOn: waitingOf(i), next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: reviewOf(i.review) });
+// 提问：open 未答；closed 已答或撤回（by=operator 是 Parker 答的）。item 是提问登记时指明的对应事项
+export interface BoardAsk { n: number; line: string; text: string; opened: string; state: "open" | "closed"; item?: string; itemTitle?: string; closed?: string; outcome?: string; by?: string; detail?: string }
+const RECENT_ASKS = 8;
 
 function parse(lines: string[]): Ev[] {
 	const out: Ev[] = [];
@@ -62,6 +65,19 @@ export function buildBoard(lines: string[], day: string = today()) {
 	const events = parse(lines);
 	const last = new Map<string, string>(); // 任务 → 最后一次有事件的时间
 	for (const e of events) if (e.line) last.set(e.line, e.ts);
+
+	// 提问全记录（含已关闭）：关了的也要能在任务里找到，带答复和对应事项
+	const askLog = new Map<number, BoardAsk>();
+	for (const e of events) {
+		const n = Number(e.n);
+		if (e.kind === "ask" && e.line) askLog.set(n, { n, line: e.line, text: String(e.text ?? ""), opened: e.ts, state: "open", ...(typeof e.item === "string" && e.item ? { item: e.item } : {}) });
+		else if (e.kind === "ask_close" && askLog.has(n)) Object.assign(askLog.get(n) as BoardAsk, { state: "closed", closed: e.ts, outcome: String(e.outcome ?? ""), by: String(e.by ?? "") });
+	}
+	for (const a of askLog.values()) {
+		const it = a.item ? l.items.get(a.line)?.get(a.item) : undefined;
+		if (it) a.itemTitle = it.title;
+	}
+	const allAsks = [...askLog.values()];
 
 	const taskOf = (t: Task) => {
 		const items = [...(l.items.get(t.name)?.values() ?? [])].map(itemOf);
@@ -88,6 +104,7 @@ export function buildBoard(lines: string[], day: string = today()) {
 			chaseDue: open.filter(i => i.chase && i.chase <= day).length,
 			updated: last.get(t.name) ?? "",
 			asks: [...l.asks.values()].filter(a => a.line === t.name).map(a => a.n),
+			askLog: allAsks.filter(a => a.line === t.name).sort((a, b) => b.n - a.n).map(a => ({ ...a, detail: askDetail(a.line, a.n) })),
 			decisions: l.decisions.filter(d => d.line === t.name).map(d => ({ date: String(d.date ?? d.ts.slice(0, 10)), text: String(d.text ?? "") })),
 			timeline: events.filter(e => e.line === t.name && TIMELINE_KINDS[e.kind]).slice(-TIMELINE_MAX).reverse(),
 			history,
@@ -115,7 +132,8 @@ export function buildBoard(lines: string[], day: string = today()) {
 			chaseDue: openItems.filter(i => i.chase && i.chase <= day).length,
 			asks: l.asks.size,
 		},
-		asks: [...l.asks.values()].sort((a, b) => a.n - b.n).map(a => ({ ...a, detail: askDetail(a.line, a.n) })),
+		asks: [...l.asks.values()].sort((a, b) => a.n - b.n).map(a => ({ ...(askLog.get(a.n) ?? { ...a, state: "open" as const }), detail: askDetail(a.line, a.n) })),
+		answered: allAsks.filter(a => a.state === "closed").sort((a, b) => (b.closed ?? "").localeCompare(a.closed ?? "")).slice(0, RECENT_ASKS),
 		attention: openItems.filter(i => i.kind === "you" || i.kind === "blocked" || (i.chase && i.chase <= day)),
 		tidy: tasks.flatMap(t => t.tidy),
 		tasks,

@@ -57,7 +57,7 @@ interface Ctx {
 }
 interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; status?: string; next?: string; chase?: string; pr?: string; source?: string }
 const NEXT_MAX = 120; // 下一步只写一步；历史和证据放 source
-interface AskParams { action: "open" | "close" | "decide"; task?: string; text?: string; checked?: string; n?: number; outcome?: string }
+interface AskParams { action: "open" | "close" | "decide"; task?: string; item?: string; text?: string; checked?: string; n?: number; outcome?: string }
 interface ReviewParams { task: string; item?: string; verdict: "pass" | "fail"; evidence: string; findings?: string }
 interface TaskParams { task: string; agent?: string; title?: string; goal?: string; done_when?: string; watch_add?: string[]; watch_remove?: string[]; status?: string }
 type Input = Record<string, unknown>;
@@ -697,6 +697,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		parameters: z.object({
 			action: z.enum(["open", "close", "decide"]),
 			task: z.string().optional().describe(`Task name; defaults to ${GENERAL}.`),
+			item: z.string().optional().describe("open: id of the item this question is about (e.g. T10), so the board shows it under that item."),
 			text: z.string().optional().describe("open: the question, answerable in 1-2 words. decide: the decision in the operator's terms."),
 			checked: z.string().optional().describe("open: where you looked for an existing answer before asking (task table decisions, session records, the owner's material) and what you found there."),
 			n: z.number().optional().describe("close: question number. decide: the question this decision answers, if any."),
@@ -716,7 +717,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				const before = readTable();
 				if (!p.checked?.trim()) throw new Error(`checked is required: say where you looked for an existing answer and what you found.\n${decidedFor(before, line, 0)}`);
 				const n = before.lastAsk + 1;
-				record({ sid: s, kind: "ask", line, n, text: p.text, checked: p.checked });
+				record({ sid: s, kind: "ask", line, n, text: p.text, checked: p.checked, ...(p.item?.trim() ? { item: p.item.trim() } : {}) });
 				const decided = decidedFor(readTable(), line, n);
 				return { content: [{ type: "text", text: `question number ${n}${decided ? `\n${decided}\nIf one of these already answers it, close ${n} now (action=close) instead of asking.` : ""}` }] };
 			}

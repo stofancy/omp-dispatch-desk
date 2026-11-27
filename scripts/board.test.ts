@@ -77,3 +77,19 @@ test("提问说明：有 asks/<编号>.md 就带上；材料链接只认任务�
 	expect(docPath("PROJ-1", "rules.txt", root)).toBeUndefined();
 	expect(docPath("PROJ-1", ".hidden.md", root)).toBeUndefined();
 });
+
+test("提问全记录：关了的也保留答复和对应事项，首页列最近已答", () => {
+	const d = buildBoard(
+		[
+			ev("task", "PROJ-1", { title: "x", agent: "Proj1", done_when: "x" }),
+			ev("item", "PROJ-1", { id: "T10", title: "分析方向", status: "完成" }),
+			ev("ask", "PROJ-1", { n: 5, text: "回复谁发？", item: "T10" }),
+			ev("ask", "PROJ-1", { n: 6, text: "选 A？" }),
+			ev("ask_close", "PROJ-1", { n: 5, outcome: "重写", by: "operator" }),
+		],
+		"2026-11-21",
+	);
+	expect(d.asks.map(a => a.n)).toEqual([6]);
+	expect(d.answered).toMatchObject([{ n: 5, state: "closed", outcome: "重写", by: "operator", item: "T10", itemTitle: "分析方向" }]);
+	expect(d.tasks.find(t => t.name === "PROJ-1")?.askLog.map(a => [a.n, a.state])).toEqual([[6, "open"], [5, "closed"]]);
+});

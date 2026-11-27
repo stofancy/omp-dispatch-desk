@@ -294,7 +294,7 @@ function drawer() {
   const { i, t } = e;
   const tidy = t.tidy.find(x => x.id === i.id);
   const hist = t.history[i.id] ?? [];
-  const src = (i.source ?? "").split(/[;；\s]+/).filter(Boolean);
+  const src = (i.source ?? "").split(/\s*[;；]\s*/).filter(Boolean);
   const kv = [
     ["任务", `<a class="u" href="#/t/${enc(t.name)}">${esc(t.name)}</a> <span class="muted">· ${esc(t.agent || "无负责 agent")}</span>`],
     i.waitingOn && ["等谁", esc(i.waitingOn)],
@@ -344,7 +344,9 @@ function taskMap(t) {
   const grp = (k, title, list) => {
     if (!list.length) return null;
     L.push(`subgraph g_${k}["${title} · ${list.length}"]`);
-    list.forEach(i => node(i, k));
+    L.push("direction TB");
+    list.slice(0, 6).forEach(i => node(i, k));
+    if (list.length > 6) L.push(`  more_${k}["…另有 ${list.length - 6} 项"]:::none`);
     L.push("end");
     return `g_${k}`;
   };
@@ -357,11 +359,9 @@ function taskMap(t) {
   if (!rev) { L.push(`g_review["待审查 · 0"]:::none`); rev = "g_review"; }
   const closed = t.items.filter(i => !isOpen(i)).sort((a, b) => b.updated.localeCompare(a.updated));
   const dn = closed.filter(i => i.kind === "done");
-  L.push(`subgraph g_done["完成 · ${dn.length}${closed.length > dn.length ? `（另有 ${closed.length - dn.length} 项取消）` : ""}"]`);
-  dn.slice(0, 4).forEach(i => node(i, "done"));
-  if (dn.length > 4) L.push(`  more["…另有 ${dn.length - 4} 项已完成"]:::none`);
-  if (!dn.length) L.push(`  nodone["（还没有完成的事项）"]:::none`);
-  L.push("end");
+  const cx = closed.length - dn.length;
+  const doneLines = dn.slice(0, 5).map(i => `${qt(i.id)} ${qt(cut(i.title, 16))}`).join("<br/>") + (dn.length > 5 ? `<br/>…另有 ${dn.length - 5} 项` : "") || "（还没有完成的事项）";
+  L.push(`g_done["<b>完成 · ${dn.length}</b>${cx ? ` <small>另有 ${cx} 项取消</small>` : ""}<br/>${doneLines}"]:::${dn.length ? "done" : "none"}`);
   const links = [];
   const edge = s => links.push(s);
   (src.length ? src : [act]).forEach(g => edge(`T --> ${g}`));
@@ -369,28 +369,25 @@ function taskMap(t) {
   edge(`${act} ==> ${rev}`);
   edge(`${rev} ==> g_done`);
   L.push(...links.map(s => `  ${s}`));
-  L.push(`style g_done fill:${mix(cssv("--done"), cssv("--bg"), .06)},stroke:${cssv("--done")}`);
   return { code: L.join("\n"), refs };
 }
 
 function globalMap(d) {
   const refs = {}, L = ["flowchart LR", mmDefs()];
-  const kinds = ["blocked", "you", "waiting", "review", "active", "done"];
-  const tot = Object.fromEntries(kinds.map(k => [k, d.tasks.reduce((s, t) => s + (t.counts[k] ?? 0), 0)]));
-  const links = [], styles = [];
-  d.tasks.forEach((t, a) => {
+  const order = ["blocked", "you", "waiting", "review", "active", "done"];
+  [...d.tasks].sort((x, y) => heat(y) - heat(x)).forEach((t, a) => {
     const hot = t.asks.length || t.counts.blocked || t.counts.you || t.chaseDue;
-    refs[`t${a}`] = { task: t.name };
-    L.push(`  t${a}["<b>${qt(cut(t.name, 22))}</b><br/>${t.progress.closed}/${t.items.length} 已关闭${t.asks.length ? `<br/>待决定 ${t.asks.length}` : ""}"]:::${hot ? "tkHot" : "task"}`);
-    for (const k of kinds) {
-      const c = t.counts[k];
-      if (!c) continue;
-      styles.push(`linkStyle ${links.length} stroke:${cssv(`--${k}`)},stroke-width:${Math.min(1.2 + c * .45, 7)}px,opacity:.85`);
-      links.push(`  t${a} -->|${c}| s_${k}`);
-    }
+    L.push(`subgraph s${a}["${hot ? "● " : ""}${qt(cut(t.name, 24))} · ${t.progress.closed}/${t.items.length}${t.asks.length ? ` · 待决定 ${t.asks.length}` : ""}"]`, "direction LR");
+    const ks = order.filter(k => t.counts[k]);
+    ks.forEach(k => {
+      const id = `n${a}_${k}`;
+      refs[id] = { task: t.name };
+      const dueN = k === "waiting" || k === "you" ? t.items.filter(i => i.kind === k && due(i)).length : 0;
+      L.push(`  ${id}["<b>${LABEL[k]}</b> ${t.counts[k]}${dueN ? `<br/>其中 ${dueN} 项该催` : ""}"]:::${k}${dueN ? "D" : ""}`);
+    });
+    ks.slice(1).forEach((k, n) => L.push(`  n${a}_${ks[n]} --> n${a}_${k}`));
+    L.push("end");
   });
-  for (const k of kinds) if (tot[k]) L.push(`  s_${k}["<b>${LABEL[k]}</b><br/>${tot[k]} 项"]:::${k}`);
-  L.push(...links, ...styles);
   return { code: L.join("\n"), refs };
 }
 

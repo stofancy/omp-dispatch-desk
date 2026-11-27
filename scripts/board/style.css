@@ -3,9 +3,9 @@
   --bg:#141517; --bg-2:#181a1c; --panel:#1d1f22; --panel-2:#24262a; --line:#2d3035; --line-2:#3a3d43;
   --ink:#e8e5dc; --ink-2:#b5b1a6; --muted:#7f7c74;
   --you:#ee9d4a; --blocked:#e5604f; --waiting:#8c9bb5; --review:#a98bd6; --active:#5aa9a2; --done:#62a07a; --cancelled:#62656c; --chase:#e3c15a;
-  --serif:"Noto Serif SC","Source Han Serif SC","Noto Serif CJK SC","Songti SC",serif;
+  --serif:"Noto Serif SC","Noto Serif CJK SC","Source Han Serif SC","Songti SC","STSong",serif;
   --sans:"Noto Sans SC","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;
-  --mono:"IBM Plex Mono","JetBrains Mono",Consolas,"DejaVu Sans Mono",monospace;
+  --mono:ui-monospace,"SFMono-Regular","JetBrains Mono",Consolas,"DejaVu Sans Mono","Noto Sans Mono CJK SC",monospace;
 }
 *{box-sizing:border-box}
 html,body{margin:0;height:100%}
@@ -268,3 +268,13 @@ pre#share{white-space:pre-wrap;font:13px/1.6 var(--mono);background:var(--panel)
   #drawer{position:fixed;top:52px;right:0;bottom:0;width:min(460px,100%);z-index:20}
   .brand{width:auto}
 }
+
+/* 已答的提问：弱化边色，答复单独成块 */
+.ask.closed{border-left-color:var(--line-2);background:var(--panel)}
+.ask.closed .aq{font-size:15px;font-weight:600;color:var(--ink-2)}
+.ans{margin:0 20px 14px;padding:9px 12px;border-left:3px solid var(--done);background:color-mix(in srgb,var(--done) 9%,transparent);border-radius:0 4px 4px 0;font-size:14px;white-space:pre-wrap}
+.ans .by{display:block;font:11.5px var(--mono);color:var(--muted);margin-bottom:2px}
+.lk{background:none;border:none;padding:0;color:var(--ink-2);text-decoration:underline;text-underline-offset:2px;cursor:pointer;font-size:12.5px;text-align:left}
+.lk:hover{color:#fff}
+.dr-b .ask>.ah,.dr-b .ask>summary{padding:12px 14px}
+.dr-b .ans{margin:0 14px 12px}

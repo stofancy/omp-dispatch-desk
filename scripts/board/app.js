@@ -99,14 +99,24 @@ function md(src, task) {
   flush();
   return out.join("");
 }
+const askFor = a => (a.item && a.itemTitle ? `<button class="lk" data-open="${keyOf(a.line, a.item)}" title="在抽屉里看这个事项">对应事项：${esc(a.item)} ${esc(cut(a.itemTitle, 40))}</button>` : `<a href="#/t/${enc(a.line)}">${esc(a.line)}</a>`);
+const byWho = a => (a.by === "operator" ? "你答复" : a.by ? `${esc(a.by)} 关闭` : "已关闭");
 function askCard(a) {
-  const meta = `<span class="am"><span>#${a.n} · 回复时用这个编号</span><span>提出于 ${when(a.opened)}</span><a href="#/t/${enc(a.line)}">${esc(a.line)}</a>${a.detail ? '<span class="go"></span>' : ""}</span>`;
+  const closed = a.state === "closed";
+  const ans = closed ? `<div class="ans"><span class="by">${byWho(a)} · ${when(a.closed)}</span>${a.outcome ? esc(a.outcome) : '<span class="muted">（没写答复）</span>'}</div>` : "";
+  const meta = `<span class="am"><span>#${a.n}${closed ? "" : " · 回复时用这个编号"}</span><span>提出于 ${when(a.opened)}</span>${askFor(a)}${a.item && a.itemTitle ? `<a href="#/t/${enc(a.line)}">${esc(a.line)}</a>` : ""}${a.detail ? '<span class="go"></span>' : ""}</span>`;
   const head = `<span class="aq">${esc(a.text)}</span>${meta}`;
-  if (!a.detail) return `<div class="ask"><div class="ah">${head}</div></div>`;
-  const open = gopen.has(`ask${a.n}`) ? gopen.get(`ask${a.n}`) : true;
-  return `<details class="ask" data-g="ask${a.n}"${open ? " open" : ""}><summary>${head}</summary><div class="ask-body">${md(a.detail, a.line)}</div></details>`;
+  const cls = closed ? "ask closed" : "ask";
+  if (!a.detail) return `<div class="${cls}"><div class="ah">${head}</div>${ans}</div>`;
+  const open = gopen.has(`ask${a.n}`) ? gopen.get(`ask${a.n}`) : !closed;
+  return `<details class="${cls}" data-g="ask${a.n}"${open ? " open" : ""}><summary>${head}</summary>${ans}<div class="ask-body">${md(a.detail, a.line)}</div></details>`;
 }
 const asksBlock = list => (list.length ? `<section class="grp pri k-ask"><div class="gh"><h2>待我决定</h2><span class="ct">${list.length}</span><span class="hn">回复对应编号即可</span></div><div class="asks">${list.map(askCard).join("")}</div></section>` : "");
+const answeredBlock = list => {
+  if (!list.length) return "";
+  const open = gopen.has("answered") ? gopen.get("answered") : true;
+  return `<details class="grp sec" data-g="answered"${open ? " open" : ""}><summary><div class="gh"><h2>最近已答</h2><span class="ct">${list.length}</span><span class="hn">找不到的问题在这里；任务页「提问」标签有全部</span></div></summary><div class="asks">${list.map(askCard).join("")}</div></details>`;
+};
 
 // ---------- 总览 ----------
 const VIEWS = [["all", "全部"], ["ask", "待决定"], ["you", "等你"], ["blocked", "卡住"], ["chase", "今天该催"], ["waiting", "等别人"], ["review", "待审查"], ["active", "进行中"]];
@@ -140,7 +150,7 @@ function homeTodo(d) {
     const r = items.filter(hit).sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)) || byUrgency(a, b));
     return chips + (r.length ? `<section class="grp"><div class="gh"><h2>搜索结果</h2><span class="ct">${r.length}</span><span class="hn">含已关闭事项</span></div>${r.map(i => row(i)).join("")}</section>` : `<p class="empty">没有匹配「${esc(q)}」的事项</p>`);
   }
-  if (view === "ask") return chips + (d.asks.length ? asksBlock(d.asks) : `<p class="empty">没有待决定的问题</p>`);
+  if (view === "ask") return chips + (d.asks.length ? asksBlock(d.asks) : `<p class="empty">没有待决定的问题</p>`) + answeredBlock(d.answered);
   if (view !== "all") {
     const list = view === "chase" ? open.filter(due).sort(byUrgency) : open.filter(i => i.kind === view).sort(byUrgency);
     return chips + (list.length ? `<section class="grp">${list.map(i => row(i)).join("")}</section>` : `<p class="empty">这一类现在没有事项<button class="f" data-view="all">看全部</button></p>`);
@@ -149,7 +159,7 @@ function homeTodo(d) {
   const take = p => open.filter(i => !used.has(i) && p(i)).map(i => (used.add(i), i));
   const blocked = take(i => i.kind === "blocked"), you = take(i => i.kind === "you"), chase = take(due).sort(byUrgency);
   const review = take(i => i.kind === "review"), waiting = take(i => i.kind === "waiting").sort(byUrgency), active = take(() => true);
-  return chips + asksBlock(d.asks)
+  return chips + asksBlock(d.asks) + answeredBlock(d.answered)
     + group("blocked", "blocked", "卡住", "不动就一直卡着", blocked, { pri: true })
     + group("you", "you", "等我", "只有你能往下推", you.sort(byUrgency), { pri: true, status: false })
     + group("chase", "chase", "今天该催", "催办日已到，等别人的事", chase, { pri: true, rowK: "chase" })
@@ -222,12 +232,19 @@ function evText(e) {
   }
 }
 
+function asksTab(t) {
+  const l = [...t.askLog].sort((a, b) => Number(a.state === "closed") - Number(b.state === "closed") || b.n - a.n);
+  if (!l.length) return `<p class="empty">这个任务还没有提过问题</p>`;
+  const o = l.filter(a => a.state === "open");
+  return `<div class="asks">${l.map(askCard).join("")}</div>${o.length ? "" : '<p class="muted" style="margin-top:12px">没有待决定的；上面是已答的。</p>'}`;
+}
+
 function detail(d) {
   const t = d.tasks.find(x => x.name === rt.task);
   if (!t) return `<div class="body"><p class="err">没有未关闭的任务「${esc(rt.task)}」。</p><p><a href="#/">回总览</a></p></div>`;
   const base = `#/t/${enc(t.name)}`;
-  const tabs = [["board", "看板", ""], ["map", "进度图", ""], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
-  const body = rt.tab === "map" ? mmBox(`task:${t.name}`, "事项进度流程", "卡点 → 进行中 → 待审查 → 完成；点事项看详情", t) : rt.tab === "info" ? infoTab(t) : rt.tab === "log" ? logTab(t) : boardTab(t);
+  const tabs = [["board", "看板", ""], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
+  const body = rt.tab === "map" ? mmBox(`task:${t.name}`, "事项进度流程", "卡点 → 进行中 → 待审查 → 完成；点事项看详情", t) : rt.tab === "asks" ? asksTab(t) : rt.tab === "info" ? infoTab(t) : rt.tab === "log" ? logTab(t) : boardTab(t);
   const open = t.items.filter(isOpen);
   const rv = t.review ? (t.review.verdict === "pass" ? '<b class="verdict pass">通过</b>' : '<b class="verdict fail">不通过</b>') : "无";
   return `<div class="top">
@@ -309,6 +326,7 @@ function drawer() {
     <dl class="kv">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
     ${i.next ? `<h4>下一步 / 现状</h4><div class="next">${esc(i.next)}</div>` : ""}
     ${i.review ? `<h4>审查</h4>${reviewHtml(`${i.id}`, i.review)}` : ""}
+    ${(t.askLog.filter(a => a.item === i.id)).length ? `<h4>挂在这个事项上的提问</h4><div class="asks">${t.askLog.filter(a => a.item === i.id).map(askCard).join("")}</div>` : ""}
     <h4>修改历史 · ${hist.length}</h4>
     <ul class="tl">${hist.map(h => `<li><span class="when">${when(h.ts)}</span><span>${esc(evText(h))}</span></li>`).join("") || "<li>（无）</li>"}</ul></div>`;
 }
@@ -377,24 +395,27 @@ function globalMap(d) {
   const order = ["blocked", "you", "waiting", "review", "active", "done"];
   [...d.tasks].sort((x, y) => heat(y) - heat(x)).forEach((t, a) => {
     const hot = t.asks.length || t.counts.blocked || t.counts.you || t.chaseDue;
-    L.push(`subgraph s${a}["${hot ? "● " : ""}${qt(cut(t.name, 24))} · ${t.progress.closed}/${t.items.length}${t.asks.length ? ` · 待决定 ${t.asks.length}` : ""}"]`, "direction LR");
-    const ks = order.filter(k => t.counts[k]);
-    ks.forEach(k => {
+    refs[`h${a}`] = { task: t.name };
+    L.push(`  h${a}["<b>${qt(cut(t.name, 24))}</b><br/>${t.progress.closed}/${t.items.length} 已关闭${t.asks.length ? ` · 待决定 ${t.asks.length}` : ""}"]:::${hot ? "tkHot" : "task"}`);
+    let prev = `h${a}`;
+    order.filter(k => t.counts[k]).forEach(k => {
       const id = `n${a}_${k}`;
       refs[id] = { task: t.name };
       const dueN = k === "waiting" || k === "you" ? t.items.filter(i => i.kind === k && due(i)).length : 0;
-      L.push(`  ${id}["<b>${LABEL[k]}</b> ${t.counts[k]}${dueN ? `<br/>其中 ${dueN} 项该催` : ""}"]:::${k}${dueN ? "D" : ""}`);
+      L.push(`  ${id}["<b>${LABEL[k]}</b> ${t.counts[k]}${dueN ? `<br/>其中 ${dueN} 项该催` : ""}"]:::${k}${dueN ? "D" : ""}`, `  ${prev} --> ${id}`);
+      prev = id;
     });
-    ks.slice(1).forEach((k, n) => L.push(`  n${a}_${ks[n]} --> n${a}_${k}`));
-    L.push("end");
   });
   return { code: L.join("\n"), refs };
 }
 
 const mmCache = new Map();
 let mmLib, mmSeq = 0;
-const mmLoad = () => (mmLib ??= import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs").then(m => {
-  const mm = m.default;
+const mmLoad = () => (mmLib ??= new Promise((ok, no) => {
+  const s = Object.assign(document.createElement("script"), { src: "vendor/mermaid.min.js", onload: ok, onerror: () => no(new Error("读不到 vendor/mermaid.min.js")) });
+  document.head.append(s);
+}).then(() => {
+  const mm = globalThis.mermaid;
   const g = cssv;
   mm.initialize({
     startOnLoad: false, securityLevel: "strict", theme: "base",

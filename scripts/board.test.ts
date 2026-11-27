@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { askDetail, buildBoard, docPath, kindOf } from "./board";
+import { askDetail, buildBoard, docPath, kindOf, vendorPath } from "./board";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -92,4 +92,36 @@ test("提问全记录：关了的也保留答复和对应事项，首页列最�
 	expect(d.asks.map(a => a.n)).toEqual([6]);
 	expect(d.answered).toMatchObject([{ n: 5, state: "closed", outcome: "重写", by: "operator", item: "T10", itemTitle: "分析方向" }]);
 	expect(d.tasks.find(t => t.name === "PROJ-1")?.askLog.map(a => [a.n, a.state])).toEqual([[6, "open"], [5, "closed"]]);
+});
+
+test("vendor 静态文件：只认目录下一层的 js/css/woff2 文件名，越界和不存在的都拒绝", () => {
+	const { mkdtempSync, writeFileSync } = require("node:fs");
+	const { join } = require("node:path");
+	const root = mkdtempSync(join(require("node:os").tmpdir(), "vendor-"));
+	writeFileSync(join(root, "mermaid.min.js"), "x");
+	writeFileSync(join(root, "secret.txt"), "x");
+	expect(vendorPath("mermaid.min.js", root)).toBe(join(root, "mermaid.min.js"));
+	expect(vendorPath("../board.ts", root)).toBeUndefined();
+	expect(vendorPath("..%2Fboard.ts", root)).toBeUndefined();
+	expect(vendorPath("a/b.js", root)).toBeUndefined();
+	expect(vendorPath(".x.js", root)).toBeUndefined();
+	expect(vendorPath("secret.txt", root)).toBeUndefined();
+	expect(vendorPath("nope.js", root)).toBeUndefined();
+	expect(vendorPath("mermaid.min.js")).toBeDefined(); // 仓库里真带了
+});
+
+test("提问全记录：已答的带答复和对应事项，开着的进 asks，最近已答按关闭时间倒序", () => {
+	const d = buildBoard(
+		[
+			ev("task", "P", { title: "t", agent: "A", done_when: "x" }),
+			ev("item", "P", { id: "T1", title: "改代码", status: "进行中" }),
+			ev("ask", "P", { n: 1, text: "选 A 还是 B", item: "T1" }),
+			ev("ask", "P", { n: 2, text: "要不要报" }),
+			ev("ask_close", "P", { n: 1, outcome: "选 A", by: "operator" }),
+		],
+		"2026-11-21",
+	);
+	expect(d.asks.map(a => a.n)).toEqual([2]);
+	expect(d.answered.map(a => [a.n, a.outcome, a.by, a.item, a.itemTitle])).toEqual([[1, "选 A", "operator", "T1", "改代码"]]);
+	expect(d.tasks[0].askLog.map(a => [a.n, a.state])).toEqual([[2, "open"], [1, "closed"]]);
 });

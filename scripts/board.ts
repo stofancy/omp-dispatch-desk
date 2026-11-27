@@ -143,8 +143,15 @@ export function buildBoard(lines: string[], day: string = today()) {
 }
 
 const STATIC = join(import.meta.dir, "board");
+// 页面用到的第三方文件（mermaid）随仓库放在 board/vendor/，断网也能开；只认这个目录下的一层文件名
+const VENDOR_FILE = /^[\w.\-]+\.(js|css|woff2)$/;
+export function vendorPath(name: string, root: string = join(STATIC, "vendor")): string | undefined {
+	if (!VENDOR_FILE.test(name) || name.startsWith(".") || name.includes("..")) return undefined;
+	const f = join(root, name);
+	return existsSync(f) ? f : undefined;
+}
 const FILES: Record<string, string> = { "/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
-const TYPES: Record<string, string> = { html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8" };
+const TYPES: Record<string, string> = { html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", woff2: "font/woff2" };
 
 if (import.meta.main) {
 	const port = Number(process.argv[2] ?? 8768);
@@ -163,6 +170,11 @@ if (import.meta.main) {
 				const f = docPath(q.get("task") ?? "", q.get("file") ?? "");
 				if (!f) return new Response("not found", { status: 404 });
 				return new Response(readFileSync(f), { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+			}
+			if (path.startsWith("/vendor/")) {
+				const f = vendorPath(path.slice("/vendor/".length));
+				if (!f) return new Response("not found", { status: 404 });
+				return new Response(readFileSync(f), { headers: { "content-type": TYPES[f.split(".").pop() as string], "cache-control": "max-age=3600" } });
 			}
 			const file = FILES[path];
 			if (!file) return new Response("not found", { status: 404 });

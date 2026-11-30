@@ -33,18 +33,25 @@ function py(code: string): unknown {
 	return JSON.parse(r.stdout.toString());
 }
 
-test("slack_hook: @channel/@here/@你的组、你发起或回复过的 thread 直判；别的组和别人的 thread 不算", () => {
-	expect(py(`print(json.dumps([
+test("slack_hook: @channel/@here/@你的组、你发起的 thread、你说话后紧跟的 2 条直判；再往后带你说的话给模型；别的组和别人的 thread 不算", () => {
+	expect(py(`R = [{"ts": "1.0", "user": "U2"}, {"ts": "2.0", "user": "ME", "text": "my q"}, {"ts": "3.0", "user": "U3"}, {"ts": "4.0", "user": "U4"}, {"ts": "5.0", "user": "U5"}]
+other = {"user": "U2", "reply_users": ["U3", "ME"]}
+print(json.dumps([
   slack_hook({"text": "Hi team (<!channel>)"}, None, "ME"),
   slack_hook({"text": "<!here> look"}, None, "ME"),
   slack_hook({"text": "<!subteam^G1> 各位"}, None, "ME", ["G1"]),
   slack_hook({"text": "<!subteam^G2> 各位"}, None, "ME", ["G1"]),
-  slack_hook({"text": "x"}, {"user": "ME"}, "ME"),
-  slack_hook({"text": "x"}, {"user": "U2", "reply_users": ["U3", "ME"]}, "ME"),
-  slack_hook({"text": "x"}, {"user": "U2", "reply_users": ["U3"]}, "ME"),
+  slack_hook({"text": "x", "ts": "3.0"}, {"user": "ME"}, "ME"),
+  slack_hook({"text": "x", "ts": "3.0"}, other, "ME", (), R),
+  slack_hook({"text": "x", "ts": "4.0"}, other, "ME", (), R),
+  slack_hook({"text": "x", "ts": "5.0"}, other, "ME", (), R),
+  slack_hook({"text": "x", "ts": "1.5"}, other, "ME", (), R),
+  slack_hook({"text": "x", "ts": "3.0"}, other, "ME"),
+  slack_hook({"text": "x", "ts": "3.0"}, {"user": "U2", "reply_users": ["U3"]}, "ME"),
   slack_hook({"text": "x"}, None, "ME"),
-]))`)).toEqual(["mentions the operator's group", "mentions the operator's group", "mentions the operator's group", null,
-		"thread the operator started or replied in", "thread the operator started or replied in", null, null]);
+]))`)).toEqual([["mentions the operator's group", {}], ["mentions the operator's group", {}], ["mentions the operator's group", {}], [null, {}],
+		["thread the operator started", {}], ["reply right after the operator in this thread", {}], ["reply right after the operator in this thread", {}],
+		[null, { operator_said: "my q", replies_since_operator: 2 }], [null, {}], ["thread the operator replied in", {}], [null, {}], [null, {}]]);
 });
 
 test("slack_thread_key: 父帖和它的回复同一个键", () => {

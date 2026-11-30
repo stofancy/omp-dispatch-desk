@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from inbox import CONFIG, TRIAGE, health, load_state, log_triage, read_secret, save_state, seen, triage, triage_reason, watch_plan, write_event
+from inbox import CONFIG, TRIAGE, earlier_in_thread, health, load_state, log_triage, read_secret, save_state, seen, slack_hook, slack_thread_key, triage, triage_reason, watch_plan, write_event
 
 SLACK = CONFIG["slack"]
 ME = SLACK["me"]
@@ -186,10 +186,15 @@ def main():
     # 配置里没归到任务的频道：不紧急的先分拣（配了 triage 段就算开，空的也算，和推送那边一致）。分拣不了就全部送，宁可多打扰也不漏
     sort = [e for e in pending if TRIAGE is not None and not e["urgent"] and not e["line"]]
     if sort:
+        # 代码看得出的（@ 你所在的组、你发起或回复过的 thread）直接判相关；其余带上同一 thread 前几条的分拣结果给模型
+        earlier = earlier_in_thread([slack_thread_key(e["link"]) for e in sort])
         items = [{"who": e["who"], "where": e["where"], "text": readable(e["m"].get("text"), users)[:800],
-                  **({"thread": f"{display_name(e['top'].get('user', '?'), users)}: {readable(e['top'].get('text'), users)[:300]}"} if e["top"] else {})} for e in sort]
+                  **({"thread": f"{display_name(e['top'].get('user', '?'), users)}: {readable(e['top'].get('text'), users)[:300]}"} if e["top"] else {}),
+                  **({"earlier": earlier[k]} if (k := slack_thread_key(e["link"])) in earlier else {}),
+                  **({"hook": h} if (h := slack_hook(e["m"], e["top"], ME, SLACK.get("groups") or ())) else {})} for e in sort]
         try:
-            for e, (category, task, summary, reason) in zip(sort, triage(items, watch_plan().get("tasks", []))):
+            plan_now = watch_plan()
+            for e, (category, task, summary, reason) in zip(sort, triage(items, plan_now.get("tasks", []), plan_now)):
                 e.update(category=category, task=task, summary=summary, reason=reason)
         except Exception as exc:
             failed.append(f"triage failed, sent everything: {exc}")

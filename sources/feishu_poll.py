@@ -184,7 +184,7 @@ def poll_account(account, plan, now, failed):
                 item["thread"] = (top.get("content") or "")[:300]
             items.append(item)
         try:
-            results = triage(items, plan.get("tasks", []))
+            results = triage(items, plan.get("tasks", []), plan)
         except Exception as exc:
             failed.append(f"{profile}/分拣失败，全部送出：{exc}")
             results = [("unsorted", None, "", "")] * len(sort)

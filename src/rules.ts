@@ -15,6 +15,7 @@ export interface RuleSettings {
 	stall_minutes: number; // 子代理多久没交回就叫醒主会话去看一眼（之后每次翻倍）；0 = 不叫
 	inbox_quiet_seconds: number; // 马上送的消息：对方停这么久没再发就送
 	inbox_max_seconds: number; // 马上送的消息：对方一直在发，最多等这么久
+	inbox_dm_minutes: number; // 私信：最早一条等这么久成批送（带「紧急」等字样的马上送）
 	inbox_digest_minutes: number; // 攒着的消息：没有马上送的、用户也没说话，最晚等这么久单独送
 }
 
@@ -29,6 +30,7 @@ const DEFAULTS: RuleSettings = {
 	stall_minutes: 15,
 	inbox_quiet_seconds: 60,
 	inbox_max_seconds: 300,
+	inbox_dm_minutes: 5,
 	inbox_digest_minutes: 30,
 };
 type NumKey = { [K in keyof RuleSettings]: RuleSettings[K] extends number ? K : never }[keyof RuleSettings];
@@ -53,6 +55,7 @@ export function settings(): RuleSettings {
 		stall_minutes: num("stall_minutes"),
 		inbox_quiet_seconds: num("inbox_quiet_seconds"),
 		inbox_max_seconds: num("inbox_max_seconds"),
+		inbox_dm_minutes: num("inbox_dm_minutes"),
 		inbox_digest_minutes: num("inbox_digest_minutes"),
 	};
 }

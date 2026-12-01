@@ -237,7 +237,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			}
 			pending.push({ f, ev, tier: tierOf(l, ev), at });
 		}
-		const timing = { quietMs: rule.inbox_quiet_seconds * 1000, maxMs: rule.inbox_max_seconds * 1000, digestMs: rule.inbox_digest_minutes * 60_000 };
+		const timing = { quietMs: rule.inbox_quiet_seconds * 1000, maxMs: rule.inbox_max_seconds * 1000, digestMs: rule.inbox_digest_minutes * 60_000, dmMs: rule.inbox_dm_minutes * 60_000 };
 		if (!withInput && !due(pending, now, timing)) return;
 		const lines: string[] = [];
 		let count = 0;

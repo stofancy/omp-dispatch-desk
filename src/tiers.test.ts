@@ -14,7 +14,17 @@ const l = foldEvents([
 ]);
 
 test("分档：私信/@/提醒和未完成任务相关的马上送；已完成任务（不论多久）和没归属的攒着", () => {
-	expect(tierOf(l, { urgent: true, link: "https://x.slack.com/archives/D9/p1700000000000900" })).toBe("high");
+	expect(tierOf(l, { urgent: true, link: "https://x.slack.com/archives/C9/p1700000000000900", where: "#general" })).toBe("high");
+	expect(tierOf(l, { urgent: true, link: "https://x.slack.com/archives/D9/p1700000000000900", where: "DM Yuan Zhang", text: "有空看下" })).toBe("dm");
+	expect(tierOf(l, { urgent: true, where: "group DM (thread reply)" })).toBe("dm");
+	expect(tierOf(l, { urgent: true, where: "私聊 甲" })).toBe("dm");
+	expect(tierOf(l, { urgent: true, where: "DM Yuan Zhang", text: "生产宕机了，紧急" })).toBe("high");
+	expect(tierOf(l, { urgent: true, where: "DM Bo", text: "ASAP please" })).toBe("high");
+	// 登记成进行中任务盯办的私信：马上送，不等 5 分钟
+	const dmWatched = foldEvents([ev("task", "DM-1", { agent: "Dm1", done_when: "x", watch_add: ["https://x.slack.com/archives/D7/p1700000000000700"] })]);
+	expect(tierOf(dmWatched, { urgent: true, where: "DM Yuan Zhang", link: "https://x.slack.com/archives/D7/p1700000000000700", text: "回复你了" })).toBe("high");
+	// Slack 补读写的群私信不带 urgent：照样进私信档
+	expect(tierOf(l, { where: "group DM", link: "https://x.slack.com/archives/C0CF/p1700000000000990", text: "看下" })).toBe("dm");
 	expect(tierOf(l, { link: "https://x.slack.com/archives/C1/p1700000000000101?thread_ts=1700000000.000100" })).toBe("high");
 	expect(tierOf(l, { line: "OPEN-1", link: "https://github.com/o/r/pull/1" })).toBe("high");
 	expect(tierOf(l, { link: "https://x.slack.com/archives/C2/p1700000000000201?thread_ts=1700000000.000200" })).toBe("held");
@@ -23,7 +33,7 @@ test("分档：私信/@/提醒和未完成任务相关的马上送；已完成�
 });
 
 test("送的时机：马上送的停 1 分钟或最早等满 5 分钟就送；只有攒着的等满 30 分钟", () => {
-	const t = { quietMs: 60_000, maxMs: 300_000, digestMs: 1_800_000 };
+	const t = { quietMs: 60_000, maxMs: 300_000, digestMs: 1_800_000, dmMs: 300_000 };
 	expect(due([{ tier: "high", at: 0 }], 30_000, t)).toBe(false);
 	expect(due([{ tier: "high", at: 0 }], 60_000, t)).toBe(true);
 	expect(due([{ tier: "high", at: 0 }, { tier: "high", at: 250_000 }], 290_000, t)).toBe(false);
@@ -32,4 +42,9 @@ test("送的时机：马上送的停 1 分钟或最早等满 5 分钟就送；�
 	expect(due([{ tier: "held", at: 0 }], 1_700_000, t)).toBe(false);
 	expect(due([{ tier: "held", at: 0 }], 1_800_000, t)).toBe(true);
 	expect(due([], 9e9, t)).toBe(false);
+	// 私信：最早一条满 5 分钟才送，中间再来的不重置
+	expect(due([{ tier: "dm", at: 0 }, { tier: "dm", at: 250_000 }], 290_000, t)).toBe(false);
+	expect(due([{ tier: "dm", at: 0 }, { tier: "dm", at: 280_000 }], 300_000, t)).toBe(true);
+	expect(due([{ tier: "held", at: 0 }, { tier: "dm", at: 100_000 }], 200_000, t)).toBe(false);
+	expect(due([{ tier: "dm", at: 0 }, { tier: "high", at: 50_000 }], 110_000, t)).toBe(true);
 });

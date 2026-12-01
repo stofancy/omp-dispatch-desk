@@ -3,16 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>任务看板</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header class="top"><div class="top-in">
-<a class="brand" href="#"><b>任务看板</b><span>dispatch-desk · 只读</span></a>
-<nav class="nav"><a href="#" id="nav-home">总览</a></nav>
-<span class="chip ok" id="gen">加载中</span>
-</div></header>
-<main class="page" id="app"><noscript>这个页面要开 JavaScript 才能显示。</noscript></main>
+<header id="head">
+  <a class="brand" href="#/"><b>任务看板</b><span>dispatch-desk · 只读</span></a>
+  <label class="search"><input id="q" type="search" placeholder="搜索事项、任务、下一步…" autocomplete="off"><kbd>/</kbd></label>
+  <span class="chip" id="gen">加载中</span>
+  <button class="ghost" data-act="help" title="快捷键">?</button>
+</header>
+<div class="shell">
+  <aside id="side"></aside>
+  <main id="main"><noscript>这个页面要开 JavaScript 才能显示。</noscript></main>
+  <aside id="drawer" hidden></aside>
+</div>
+<div id="help" hidden></div>
 <script src="app.js"></script>
 </body>
 </html>

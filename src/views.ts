@@ -189,13 +189,13 @@ export function snapshot(running: string[], l: Table = readTable(), monitoring: 
 }
 
 // 每次请求注入给任务的负责 agent：这个任务登记在任务表里的内容。压缩之后它也还看得到自己负责什么、盯着什么。
-// 末尾附最多 3 条需要它补写的事项（过期、催办已过、缺等谁），以及上次交回没记任务表的提示：它下一轮顺手补，不找用户
+// 末尾附最多 3 条需要它补写的事项（状态写法不规范、等别人缺催办日期或等谁、进行中没动静，各带怎么处理），以及上次交回没记任务表的提示：它下一轮顺手补，不找用户
 export function taskCard(t: Task, l?: Table): string {
 	const tidy = l ? tidyItems(l, t.name, today()) : [];
 	const missed = l?.unrecorded.get(t.name);
 	const fix = [
 		...(missed ? [`- 你 ${when(missed.ts)} 交回「${String(missed.handback ?? "")}」时没有更新任务表：用 tasktable_update 补记这次的结果`] : []),
-		...tidy.slice(0, TIDY_MAX).map(x => `- [${x.item.id}] ${x.item.title}：${x.reasons.join("；")}`),
+		...tidy.slice(0, TIDY_MAX).map(x => `- [${x.item.id}] ${x.item.title}：${x.reasons.join("；")}。${x.fix}`),
 	];
 	return [
 		`<task-card task="${t.name}">`,
@@ -203,7 +203,7 @@ export function taskCard(t: Task, l?: Table): string {
 		`目标：${t.goal || "（没登记）"}`,
 		`完成判据：${t.doneWhen || "（没登记）"}`,
 		`盯的外部输入：${t.watch.length ? t.watch.join("；") : "（无）"}`,
-		...(fix.length ? [`任务表要你补写（更新事项的 state、next、chase；不需要了就记取消）${tidy.length > TIDY_MAX ? `，另有 ${tidy.length - TIDY_MAX} 项见看板` : ""}：`, ...fix] : []),
+		...(fix.length ? [`任务表要你补写（用 tasktable_update 更新事项的 state、waiting_on、next、chase；不需要了就记取消）${tidy.length > TIDY_MAX ? `，另有 ${tidy.length - TIDY_MAX} 项见看板` : ""}：`, ...fix] : []),
 		"</task-card>",
 	].join("\n");
 }

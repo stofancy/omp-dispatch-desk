@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { agentTaken, tidyItems, doneBlocker, foldEvents, isReviewerName, needsReview, openTasks, taskOfAgent, taskOfReviewer } from "./table";
+import { agentTaken, checkItemState, isDone, tidyItems, doneBlocker, foldEvents, isReviewerName, needsReview, openTasks, taskOfAgent, taskOfReviewer } from "./table";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -141,9 +141,66 @@ test("交回没记任务表：记下；之后这个任务有事项更新就清�
 		ev("unrecorded", "PROJ-8", { agent: "Proj8", handback: "做完" }),
 	]);
 	expect(l.unrecorded.get("PROJ-8")).toMatchObject({ agent: "Proj8", handback: "做完" });
-	expect(tidyItems(l, "PROJ-8", "2026-11-30")[0].reasons).toEqual(expect.arrayContaining(["等别人但没写催办日期", "没写等谁"]));
+	expect(tidyItems(l, "PROJ-8", "2026-11-30")[0].reasons).toEqual(expect.arrayContaining(["没写催办日期", "没写等谁"]));
 	const l2 = foldEvents([ev("unrecorded", "PROJ-8", { agent: "Proj8", handback: "做完" }), ev("item", "PROJ-8", { id: "T1", next: "x", by: "main" })]);
 	expect(l2.unrecorded.has("PROJ-8")).toBe(true);
 	const l3 = foldEvents([ev("unrecorded", "PROJ-8", { agent: "Proj8", handback: "做完" }), ev("item", "PROJ-8", { id: "T1", next: "x", by: "Proj8.Helper" })]);
 	expect(l3.unrecorded.has("PROJ-8")).toBe(false);
+});
+
+test("记事项的状态校验：只收固定写法，等别人要等谁和催办日期，不归我们要写谁在跟", () => {
+	expect(checkItemState({ status: "低优先级" }).error).toContain("搁置");
+	expect(checkItemState({ status: "搁置（等 #369 合并）" }).state).toBe("搁置");
+	expect(checkItemState({ status: "不归我们（Andy 和 Booking.com 在跟）" }).state).toBe("不归我们");
+	expect(checkItemState({ state: "不归我们" }).error).toContain("waiting_on");
+	expect(checkItemState({ state: "等别人", waiting_on: "Bo" }).error).toContain("chase");
+	expect(checkItemState({ status: "等别人（Bo）", chase: "2026-12-03" }).state).toBe("等别人");
+	expect(checkItemState({ state: "等别人", chase: "12-03", waiting_on: "Bo" }).error).toContain("YYYY-MM-DD");
+	expect(checkItemState({ next: "x" } as never)).toEqual({});
+	const old = foldEvents([ev("item", "P", { id: "T1", state: "等别人", waiting_on: "Bo", chase: "2026-12-03" })]).items.get("P")?.get("T1");
+	expect(checkItemState({ state: "等别人" }, old).state).toBe("等别人");
+	expect(isDone("不归我们（Andy 在跟）")).toBe(true);
+	expect(needsReview("不归我们（Andy 在跟）")).toBe(false);
+});
+
+test("需要整理只收三类：写法不规范、等别人缺项、进行中没动静；等你和催办已过不算", () => {
+	const l = foldEvents([
+		ev("item", "P", { id: "A", status: "知会" }),
+		ev("item", "P", { id: "B", status: "等别人" }),
+		ev("item", "P", { id: "C", status: "进行中" }),
+		ev("item", "P", { id: "D", status: "等你" }),
+		ev("item", "P", { id: "E", state: "等别人", waiting_on: "Bo", chase: "2026-11-01" }),
+		ev("item", "P", { id: "F", status: "搁置（等合并）" }),
+	]);
+	const got = Object.fromEntries(tidyItems(l, "P", "2026-12-01").map(x => [x.item.id, x.kind]));
+	expect(got).toEqual({ A: "badState", B: "waitingGap", C: "idle" });
+	expect(tidyItems(l, "P", "2026-12-01").find(x => x.item.id === "A")?.fix).toContain("完成");
+});
+
+test("state 和 status 说法要一致；旧事项括号里写过等谁，只补催办日期也收；空 chase 清掉催办日期", () => {
+	expect(checkItemState({ state: "完成", status: "等别人（x）" }).error).toContain("must start with state");
+	expect(checkItemState({ state: "完成", status: "完成（审查通过）" }).state).toBe("完成");
+	const old = foldEvents([ev("item", "P", { id: "T10", status: "等别人（Cloud）" })]).items.get("P")?.get("T10");
+	expect(checkItemState({ state: "等别人", chase: "2026-12-05" }, old)).toEqual({ state: "等别人", waiting_on: "Cloud", chase: "2026-12-05" });
+	expect(checkItemState({ chase: "" })).toEqual({ chase: "" });
+	const withChase = foldEvents([ev("item", "P", { id: "T1", state: "进行中", chase: "2026-12-05" }), ev("item", "P", { id: "T1", chase: "" })]).items.get("P")?.get("T1");
+	expect(withChase?.chase).toBe("");
+	expect(checkItemState({ state: "等别人", chase: "" }, old).error).toContain("chase");
+});
+
+test("补催办日期时把括号里的等谁记进 waiting_on；只改 chase 也按原状态校验；空白 chase 当清空", () => {
+	const old = foldEvents([ev("item", "P", { id: "T10", status: "等别人（Cloud）" })]).items.get("P")?.get("T10");
+	const fix = checkItemState({ state: "等别人", chase: "2026-12-05" }, old);
+	expect(fix).toEqual({ state: "等别人", waiting_on: "Cloud", chase: "2026-12-05" });
+	const after = foldEvents([ev("item", "P", { id: "T10", status: "等别人（Cloud）" }), ev("item", "P", { id: "T10", ...fix })]);
+	const item = after.items.get("P")?.get("T10");
+	expect(item).toMatchObject({ status: "等别人", waiting_on: "Cloud", chase: "2026-12-05" });
+	expect(tidyItems(after, "P", "2026-12-01")).toEqual([]);
+	expect(checkItemState({ state: "等别人" }, item).error).toBeUndefined();
+	expect(checkItemState({ chase: "" }, item).error).toContain("chase");
+	expect(checkItemState({ chase: "   " }, item).error).toContain("chase");
+	expect(checkItemState({ waiting_on: " " }, item).error).toContain("waiting_on");
+	const doing = foldEvents([ev("item", "P", { id: "T1", state: "进行中", chase: "2026-12-05" })]).items.get("P")?.get("T1");
+	expect(checkItemState({ chase: "  " }, doing)).toEqual({ chase: "" });
+	expect(checkItemState({ chase: " 2026-12-09 " }, item)).toMatchObject({ chase: "2026-12-09" });
 });

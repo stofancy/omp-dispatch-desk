@@ -14,7 +14,7 @@ export const askDetail = (line: string, n: number, root: string = LINES): string
 };
 
 // ---------- 任务的相关文件 ----------
-// 看板只开数据目录里的文件：绝对路径、~/ 开头、相对数据目录（lines/…）都认；解开符号链接后必须还在数据目录里，
+// 看板只开任务材料（数据目录的 lines/<任务>/ 下）：绝对路径、~/ 开头、相对数据目录（lines/…）都认；解开符号链接后必须还在那里，
 // 路径上不能有点开头的段（.git、.env 之类），必须是普通文件。不满足返回 undefined
 export function dataPath(p: string, root: string = HOME): string | undefined {
 	let s = p.trim().replace(/^file:\/\//, "");
@@ -24,7 +24,9 @@ export function dataPath(p: string, root: string = HOME): string | undefined {
 		const base = realpathSync(root);
 		const real = realpathSync(isAbsolute(s) ? resolve(s) : resolve(base, s));
 		const rel = relative(base, real);
-		if (!rel || rel.startsWith("..") || isAbsolute(rel) || rel.split(sep).some(x => x.startsWith("."))) return undefined;
+		const parts = rel.split(sep);
+		// 只认任务材料：lines/<任务>/ 下面的文件；收件箱、状态、配置这些内部运行数据不给开
+		if (rel.startsWith("..") || isAbsolute(rel) || parts.length < 3 || parts[0] !== "lines" || parts.some(x => x.startsWith("."))) return undefined;
 		return statSync(real).isFile() ? real : undefined;
 	} catch {
 		return undefined;
@@ -84,6 +86,27 @@ export function taskFiles(task: string, items: Array<{ id: string; source?: stri
 			if (f && !f.items.includes(i.id)) f.items.push(i.id);
 		}
 	return [...files.values()].sort((a, b) => Number(!a.items.length) - Number(!b.items.length) || b.mtime.localeCompare(a.mtime));
+}
+
+// 任务材料目录的指纹：各文件的路径、大小、修改时间（和文件区一样往下三层）
+export function linesStamp(root: string = LINES): string {
+	const h = new Bun.CryptoHasher("sha1");
+	const walk = (dir: string, depth: number) => {
+		let names: string[];
+		try {
+			names = readdirSync(dir).sort();
+		} catch {
+			return;
+		}
+		for (const n of names) {
+			const st = statSync(join(dir, n), { throwIfNoEntry: false });
+			if (!st) continue;
+			h.update(`${depth}/${n}:${st.size}:${st.mtimeMs}\n`);
+			if (st.isDirectory() && depth <= FILES_DEPTH) walk(join(dir, n), depth + 1);
+		}
+	};
+	walk(root, 0);
+	return h.digest("hex").slice(0, 16);
 }
 
 // 文件怎么交给浏览器：md 和各种文本按纯文本给（页面里渲染 md）；html、svg 加沙盒（不跑脚本、不带看板的来源）；
@@ -247,7 +270,8 @@ const TYPES: Record<string, string> = { html: "text/html; charset=utf-8", js: "t
 // 看板的路由：常驻服务（sources/service.ts）和单独运行共用。不认识的路径返回 undefined
 export function boardResponse(req: Request): Response | undefined {
 	const path = new URL(req.url).pathname;
-	if (path === "/version") return new Response(existsSync(EVENTS) ? String(statSync(EVENTS).mtimeMs) : "0", { headers: { "cache-control": "no-store" } }); // 页面轮询它，任务表一变就重画
+	// 页面轮询它：任务表或任务材料（新增、改名、删除、改内容）一变就重画
+	if (path === "/version") return new Response(`${existsSync(EVENTS) ? statSync(EVENTS).mtimeMs : 0}-${linesStamp()}`, { headers: { "cache-control": "no-store" } });
 	if (path === "/data.json") {
 		const lines = existsSync(EVENTS) ? readFileSync(EVENTS, "utf8").split("\n") : [];
 		return Response.json(buildBoard(lines), { headers: { "cache-control": "no-store" } });

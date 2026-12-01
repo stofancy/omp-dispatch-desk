@@ -101,7 +101,7 @@ function md(src, task) {
 }
 
 // ---------- 任务的相关文件 ----------
-// 文件由 /file?path=<相对数据目录的路径> 给出（服务端只认数据目录里的文件）；#/f/<路径> 是看板里的阅读页
+// 文件由 /file?path=<相对数据目录的路径> 给出（服务端只认 lines/<任务>/ 下的任务材料）；#/f/<路径> 是看板里的阅读页
 const fileUrl = (p, dl) => `file?path=${enc(p)}${dl ? "&download" : ""}`;
 const extOf = p => (/\.([^./]+)$/.exec(p)?.[1] ?? "").toLowerCase();
 const TEXT = new Set(["txt", "json", "jsonl", "log", "csv", "tsv", "yaml", "yml", "sh", "sql", "py", "ts", "js", "jq", "xml", "diff", "patch"]);
@@ -655,7 +655,8 @@ document.addEventListener("click", e => {
   if (o && !t.closest("a")) setSel(o.dataset.open, true);
 });
 document.addEventListener("toggle", e => { const g = e.target.dataset?.g; if (g) gopen.set(g, e.target.open); }, true);
-window.addEventListener("hashchange", () => paint(false));
+// 进文件页或文件页签时重拉一次数据：文件列表以磁盘为准，不用等下一次轮询
+window.addEventListener("hashchange", () => (/^#\/(f\/|t\/[^/]+\/files)/.test(location.hash) ? load(false) : paint(false)));
 $("#q").addEventListener("input", e => {
   q = e.target.value.trim();
   if (q && (rt.page === "home" ? rt.tab !== "todo" : true)) { location.hash = "#/"; return; }
@@ -681,7 +682,7 @@ document.addEventListener("keydown", e => {
   else if (/^[1-4]$/.test(e.key)) $$(".tabs a")[Number(e.key) - 1]?.click();
 });
 
-// 任务表一变就重画，保留滚动位置。初始版本在页面加载时先取，头一个轮询周期内的改动也能发现
+// 任务表或任务材料一变就重画（打开着的文件页也重新载入），保留滚动位置。初始版本在页面加载时先取，头一个轮询周期内的改动也能发现
 const currentVersion = async () => (await fetch("version", { cache: "no-store" })).text();
 let version = currentVersion().catch(() => undefined);
 setInterval(async () => {

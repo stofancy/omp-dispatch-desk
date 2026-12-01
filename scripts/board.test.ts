@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { askDetail, buildBoard, dataPath, fileResponse, kindOf, mentionedFiles, taskFiles, vendorPath } from "./board";
+import { askDetail, buildBoard, dataPath, fileResponse, kindOf, linesStamp, mentionedFiles, taskFiles, vendorPath } from "./board";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -88,15 +88,29 @@ test("任务文件：只开数据目录里的普通文件；越界、点开头�
 	writeFileSync(join(root, "lines", "P", "summary.md.bak-20261201"), "old");
 	writeFileSync(join(root, "lines", "P", "crontab.bak.orig"), "old");
 	writeFileSync(join(root, "config.json"), "{}");
+	mkdirSync(join(root, "inbox", "new"), { recursive: true });
+	writeFileSync(join(root, "inbox", "new", "1-slack-x.json"), "{}");
 	writeFileSync(join(tmp, "secret.md"), "secret");
 	symlinkSync(join(tmp, "secret.md"), join(root, "lines", "P", "link.md"));
 	expect(dataPath("lines/P/summary.md", root)).toBe(join(root, "lines", "P", "summary.md"));
 	expect(dataPath(join(root, "lines/P/summary.md"), root)).toBe(join(root, "lines", "P", "summary.md"));
-	for (const bad of ["../secret.md", join(tmp, "secret.md"), "lines/P/link.md", "lines/P/.git/config", "lines/P", "lines/P/nope.md", "/etc/passwd"]) expect(dataPath(bad, root)).toBeUndefined();
+	for (const bad of ["config.json", join(root, "config.json"), "inbox/new/1-slack-x.json", "lines/x.md", "../secret.md", join(tmp, "secret.md"), "lines/P/link.md", "lines/P/.git/config", "lines/P", "lines/P/nope.md", "/etc/passwd"]) expect(dataPath(bad, root)).toBeUndefined();
 	expect(mentionedFiles(`见 ${root}/lines/P/summary.md；另见 lines/P/docs/a.png、/etc/passwd`, root).map(f => f.path)).toEqual(["lines/P/summary.md", "lines/P/docs/a.png"]);
 	const files = taskFiles("P", [{ id: "T2", source: "lines/P/docs/a.png；lines/P/../../config.json" }], root);
-	expect(files.map(f => [f.path, f.items])).toEqual([["lines/P/docs/a.png", ["T2"]], ["config.json", ["T2"]], ...files.slice(2).map(f => [f.path, []])]);
-	expect(files.map(f => f.path).sort()).toEqual(["config.json", "lines/P/docs/a.png", "lines/P/run.bin", "lines/P/summary.md"]);
+	expect(files.map(f => [f.path, f.items])).toEqual([["lines/P/docs/a.png", ["T2"]], ...files.slice(1).map(f => [f.path, []])]);
+	expect(files.map(f => f.path).sort()).toEqual(["lines/P/docs/a.png", "lines/P/run.bin", "lines/P/summary.md"]);
+	expect(fileResponse("config.json", false, root).status).toBe(404);
+	expect(fileResponse("inbox/new/1-slack-x.json", false, root).status).toBe(404);
+	// 材料新增、改名、删除都改变指纹，页面据此重画
+	const lines = join(root, "lines");
+	const s0 = linesStamp(lines);
+	writeFileSync(join(root, "lines", "P", "new.md"), "x");
+	const s1 = linesStamp(lines);
+	require("node:fs").renameSync(join(root, "lines", "P", "new.md"), join(root, "lines", "P", "renamed.md"));
+	const s2 = linesStamp(lines);
+	require("node:fs").unlinkSync(join(root, "lines", "P", "renamed.md"));
+	expect(new Set([s0, s1, s2]).size).toBe(3);
+	expect(linesStamp(lines)).not.toBe(s2);
 	expect((await fileResponse("../secret.md", false, root)).status).toBe(404);
 	const md = fileResponse("lines/P/summary.md", false, root);
 	expect(md.headers.get("content-type")).toContain("text/plain");

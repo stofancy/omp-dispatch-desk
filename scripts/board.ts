@@ -2,25 +2,39 @@
 // 用法：bun scripts/board.ts [端口]，默认 127.0.0.1:8768。只读，不写数据目录。
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { EVENTS, type Ev, GENERAL, type Item, type Review, type Task, foldEvents, isDone, openTasks, tidyItems, today } from "../src/table";
+import { EVENTS, type Ev, GENERAL, type Item, type Review, type State, TIDY_KINDS, type Task, foldEvents, isDone, openTasks, stateOf, tidyItems, today, waitingOn } from "../src/table";
+import { HOME } from "../src/paths";
 
-// 有结构化 state 的照 state 分类；旧数据只有自由文本 status，按写法粗分，分不出的算进行中
-export type Kind = "you" | "blocked" | "waiting" | "review" | "active" | "done" | "cancelled";
-const KIND_OF_STATE: Record<string, Kind> = { 进行中: "active", 等你: "you", 等别人: "waiting", 卡住: "blocked", 待审查: "review", 完成: "done", 取消: "cancelled" };
-export function kindOf(status: string, state?: string): Kind {
-	if (state && KIND_OF_STATE[state]) return KIND_OF_STATE[state];
-	const s = status.trim();
-	if (/^(取消|cancelled)/i.test(s)) return "cancelled";
-	if (isDone(s)) return "done";
-	if (/卡住|blocked/i.test(s)) return "blocked";
-	if (/等你|要用户定|待你|等 ?Parker/i.test(s)) return "you";
-	if (/待审查|待验收|做完|审查/.test(s)) return "review";
-	if (/等别人|等待|waiting/i.test(s)) return "waiting";
-	return "active";
+// 提问的白话说明：<数据目录>/lines/<任务>/asks/<编号>.md，负责 agent 写给 Parker 看；没有就只显示问题本身
+const LINES = join(HOME, "lines");
+export const askDetail = (line: string, n: number, root: string = LINES): string | undefined => {
+	const f = join(root, line, "asks", `${n}.md`);
+	return existsSync(f) ? readFileSync(f, "utf8") : undefined;
+};
+// 说明里链到的任务材料：只认 lines/<任务>/ 下一层的 .md，防止读到别处
+const SAFE = /^[\w.\-\u4e00-\u9fff]+$/;
+export function docPath(task: string, file: string, root: string = LINES): string | undefined {
+	if (!SAFE.test(task) || !SAFE.test(file) || !file.endsWith(".md") || task.startsWith(".") || file.startsWith(".")) return undefined;
+	const f = join(root, task, file);
+	return existsSync(f) ? f : undefined;
 }
 
-// 旧数据没有 waiting_on：从「等别人（某某）」的括号里取
-const waitingOf = (i: Item) => i.waiting_on || /^等别人（([^）]+)）/.exec(i.status)?.[1] || "";
+// 照固定状态分类（state 优先，旧数据认 status 开头）；认不出的旧写法按字面粗分，分不出的算进行中（这些会列进「需要整理」）
+export type Kind = "you" | "blocked" | "waiting" | "review" | "active" | "parked" | "done" | "cancelled" | "notours";
+const KIND_OF_STATE: Record<State, Kind> = { 进行中: "active", 等你: "you", 等别人: "waiting", 卡住: "blocked", 待审查: "review", 搁置: "parked", 完成: "done", 取消: "cancelled", 不归我们: "notours" };
+export const isClosedKind = (k: Kind) => k === "done" || k === "cancelled" || k === "notours";
+export function kindOf(status: string, state?: string): Kind {
+	const st = stateOf(status, state);
+	if (st) return KIND_OF_STATE[st];
+	const s = status.trim();
+	if (/^cancelled/i.test(s)) return "cancelled";
+	if (isDone(s)) return "done";
+	if (/blocked/i.test(s)) return "blocked";
+	if (/要用户定|待你|等 ?Parker/i.test(s)) return "you";
+	if (/待验收|做完|审查/.test(s)) return "review";
+	if (/等待|waiting/i.test(s)) return "waiting";
+	return "active";
+}
 
 const TIMELINE_KINDS: Record<string, true> = { task: true, item: true, decision: true, review: true, ask: true, ask_close: true, action: true, correction: true, inbox: true, unrecorded: true };
 const TIMELINE_MAX = 60;
@@ -29,7 +43,10 @@ const HISTORY_MAX = 50;
 
 const reviewOf = (r?: Review) => (r ? { verdict: r.verdict, by: r.by, at: r.at, evidence: r.evidence, findings: r.findings } : undefined);
 export interface BoardItem { id: string; title: string; status: string; state?: string; kind: Kind; waitingOn: string; next?: string; chase?: string; pr?: string; source?: string; by?: string; updated: string; review?: Review }
-const itemOf = (i: Item): BoardItem => ({ id: i.id, title: i.title, status: i.status, state: i.state, kind: kindOf(i.status, i.state), waitingOn: waitingOf(i), next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: reviewOf(i.review) });
+const itemOf = (i: Item): BoardItem => ({ id: i.id, title: i.title, status: i.status, state: i.state, kind: kindOf(i.status, i.state), waitingOn: waitingOn(i), next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: reviewOf(i.review) });
+// 提问：open 未答；closed 已答或撤回（by=operator 是 Parker 答的）。item 是提问登记时指明的对应事项
+export interface BoardAsk { n: number; line: string; text: string; opened: string; state: "open" | "closed"; item?: string; itemTitle?: string; closed?: string; outcome?: string; by?: string; detail?: string }
+const RECENT_ASKS = 8;
 
 function parse(lines: string[]): Ev[] {
 	const out: Ev[] = [];
@@ -48,15 +65,28 @@ export function buildBoard(lines: string[], day: string = today()) {
 	const last = new Map<string, string>(); // 任务 → 最后一次有事件的时间
 	for (const e of events) if (e.line) last.set(e.line, e.ts);
 
+	// 提问全记录（含已关闭）：关了的也要能在任务里找到，带答复和对应事项
+	const askLog = new Map<number, BoardAsk>();
+	for (const e of events) {
+		const n = Number(e.n);
+		if (e.kind === "ask" && e.line) askLog.set(n, { n, line: e.line, text: String(e.text ?? ""), opened: e.ts, state: "open", ...(typeof e.item === "string" && e.item ? { item: e.item } : {}) });
+		else if (e.kind === "ask_close" && askLog.has(n)) Object.assign(askLog.get(n) as BoardAsk, { state: "closed", closed: e.ts, outcome: String(e.outcome ?? ""), by: String(e.by ?? "") });
+	}
+	for (const a of askLog.values()) {
+		const it = a.item ? l.items.get(a.line)?.get(a.item) : undefined;
+		if (it) a.itemTitle = it.title;
+	}
+	const allAsks = [...askLog.values()];
+
 	const taskOf = (t: Task) => {
 		const items = [...(l.items.get(t.name)?.values() ?? [])].map(itemOf);
-		const open = items.filter(i => i.kind !== "done" && i.kind !== "cancelled");
+		const open = items.filter(i => !isClosedKind(i.kind));
 		const counts: Record<string, number> = {};
 		for (const i of items) counts[i.kind] = (counts[i.kind] ?? 0) + 1;
 		const history: Record<string, Ev[]> = {};
 		for (const e of events) if (e.kind === "item" && e.line === t.name) (history[String(e.id)] ??= []).push(e);
 		for (const id in history) history[id] = history[id].slice(-HISTORY_MAX).reverse();
-		const tidy = tidyItems(l, t.name, day).map(x => ({ ...itemOf(x.item), task: t.name, reasons: x.reasons }));
+		const tidy = tidyItems(l, t.name, day).map(x => ({ ...itemOf(x.item), task: t.name, tidyKind: x.kind, tidyLabel: TIDY_KINDS[x.kind], reasons: x.reasons, fix: x.fix }));
 		const missed = l.unrecorded.get(t.name);
 		return {
 			name: t.name,
@@ -73,6 +103,7 @@ export function buildBoard(lines: string[], day: string = today()) {
 			chaseDue: open.filter(i => i.chase && i.chase <= day).length,
 			updated: last.get(t.name) ?? "",
 			asks: [...l.asks.values()].filter(a => a.line === t.name).map(a => a.n),
+			askLog: allAsks.filter(a => a.line === t.name).sort((a, b) => b.n - a.n).map(a => ({ ...a, detail: askDetail(a.line, a.n) })),
 			decisions: l.decisions.filter(d => d.line === t.name).map(d => ({ date: String(d.date ?? d.ts.slice(0, 10)), text: String(d.text ?? "") })),
 			timeline: events.filter(e => e.line === t.name && TIMELINE_KINDS[e.kind]).slice(-TIMELINE_MAX).reverse(),
 			history,
@@ -84,7 +115,7 @@ export function buildBoard(lines: string[], day: string = today()) {
 	const general = l.tasks.get(GENERAL);
 	const generalOpen = general && [...(l.items.get(GENERAL)?.values() ?? [])].some(i => !isDone(i.status));
 	const tasks = [...openTasks(l), ...(generalOpen ? [general] : [])].map(taskOf).sort((a, b) => b.updated.localeCompare(a.updated));
-	const openItems = tasks.flatMap(t => t.items.filter(i => i.kind !== "done" && i.kind !== "cancelled").map(i => ({ ...i, task: t.name })));
+	const openItems = tasks.flatMap(t => t.items.filter(i => !isClosedKind(i.kind)).map(i => ({ ...i, task: t.name })));
 	const count = (k: Kind) => openItems.filter(i => i.kind === k).length;
 
 	return {
@@ -100,7 +131,8 @@ export function buildBoard(lines: string[], day: string = today()) {
 			chaseDue: openItems.filter(i => i.chase && i.chase <= day).length,
 			asks: l.asks.size,
 		},
-		asks: [...l.asks.values()].sort((a, b) => a.n - b.n),
+		asks: [...l.asks.values()].sort((a, b) => a.n - b.n).map(a => ({ ...(askLog.get(a.n) ?? { ...a, state: "open" as const }), detail: askDetail(a.line, a.n) })),
+		answered: allAsks.filter(a => a.state === "closed").sort((a, b) => (b.closed ?? "").localeCompare(a.closed ?? "")).slice(0, RECENT_ASKS),
 		attention: openItems.filter(i => i.kind === "you" || i.kind === "blocked" || (i.chase && i.chase <= day)),
 		tidy: tasks.flatMap(t => t.tidy),
 		tasks,
@@ -110,8 +142,15 @@ export function buildBoard(lines: string[], day: string = today()) {
 }
 
 const STATIC = join(import.meta.dir, "board");
+// 页面用到的第三方文件（mermaid）随仓库放在 board/vendor/，断网也能开；只认这个目录下的一层文件名
+const VENDOR_FILE = /^[\w.\-]+\.(js|css|woff2)$/;
+export function vendorPath(name: string, root: string = join(STATIC, "vendor")): string | undefined {
+	if (!VENDOR_FILE.test(name) || name.startsWith(".") || name.includes("..")) return undefined;
+	const f = join(root, name);
+	return existsSync(f) ? f : undefined;
+}
 const FILES: Record<string, string> = { "/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
-const TYPES: Record<string, string> = { html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8" };
+const TYPES: Record<string, string> = { html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", woff2: "font/woff2" };
 
 // 看板的路由：常驻服务（sources/service.ts）和单独运行共用。不认识的路径返回 undefined
 export function boardResponse(req: Request): Response | undefined {
@@ -120,6 +159,17 @@ export function boardResponse(req: Request): Response | undefined {
 	if (path === "/data.json") {
 		const lines = existsSync(EVENTS) ? readFileSync(EVENTS, "utf8").split("\n") : [];
 		return Response.json(buildBoard(lines), { headers: { "cache-control": "no-store" } });
+	}
+	if (path === "/doc") {
+		const q = new URL(req.url).searchParams;
+		const f = docPath(q.get("task") ?? "", q.get("file") ?? "");
+		if (!f) return new Response("not found", { status: 404 });
+		return new Response(readFileSync(f), { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+	}
+	if (path.startsWith("/vendor/")) {
+		const f = vendorPath(path.slice("/vendor/".length));
+		if (!f) return new Response("not found", { status: 404 });
+		return new Response(readFileSync(f), { headers: { "content-type": TYPES[f.split(".").pop() as string], "cache-control": "max-age=3600" } });
 	}
 	const file = FILES[path];
 	if (!file) return undefined;

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { buildBoard, kindOf } from "./board";
+import { askDetail, buildBoard, docPath, kindOf, vendorPath } from "./board";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -57,7 +57,71 @@ test("结构化 state 优先于自由文本；等谁从 waiting_on 取，旧数�
 	expect(t?.items.map(i => [i.id, i.waitingOn, i.by ?? ""])).toEqual([["T1", "Bo", "Proj3"], ["T2", "Carlos", ""]]);
 	expect(t?.history.T2.length).toBe(2);
 	const reasons = Object.fromEntries(d.tidy.map(i => [i.id, i.reasons.join("；")]));
-	expect(reasons.T1).toContain("催办已过（2026-11-19）");
-	expect(reasons.T1).toContain("天没更新");
-	expect(reasons.T2).toContain("等别人但没写催办日期");
+	expect(reasons.T1).toBeUndefined(); // 催办已过在「今天该催」，不再算需要整理
+	expect(reasons.T2).toBe("没写催办日期");
+	expect(d.tidy.find(i => i.id === "T2")?.tidyKind).toBe("waitingGap");
+});
+
+test("提问说明：有 asks/<编号>.md 就带上；材料链接只认任务目录下一层的 .md", () => {
+	const { mkdtempSync, mkdirSync, writeFileSync } = require("node:fs");
+	const { join } = require("node:path");
+	const root = mkdtempSync(join(require("node:os").tmpdir(), "board-"));
+	mkdirSync(join(root, "PROJ-1", "asks"), { recursive: true });
+	writeFileSync(join(root, "PROJ-1", "asks", "4.md"), "**建议：A。**");
+	writeFileSync(join(root, "PROJ-1", "bug.md"), "x");
+	expect(askDetail("PROJ-1", 4, root)).toBe("**建议：A。**");
+	expect(askDetail("PROJ-1", 5, root)).toBeUndefined();
+	expect(docPath("PROJ-1", "bug.md", root)).toBe(join(root, "PROJ-1", "bug.md"));
+	expect(docPath("PROJ-1", "../x.md", root)).toBeUndefined();
+	expect(docPath("..", "bug.md", root)).toBeUndefined();
+	expect(docPath("PROJ-1", "rules.txt", root)).toBeUndefined();
+	expect(docPath("PROJ-1", ".hidden.md", root)).toBeUndefined();
+});
+
+test("提问全记录：关了的也保留答复和对应事项，首页列最近已答", () => {
+	const d = buildBoard(
+		[
+			ev("task", "PROJ-1", { title: "x", agent: "Proj1", done_when: "x" }),
+			ev("item", "PROJ-1", { id: "T10", title: "分析方向", status: "完成" }),
+			ev("ask", "PROJ-1", { n: 5, text: "回复谁发？", item: "T10" }),
+			ev("ask", "PROJ-1", { n: 6, text: "选 A？" }),
+			ev("ask_close", "PROJ-1", { n: 5, outcome: "重写", by: "operator" }),
+		],
+		"2026-11-21",
+	);
+	expect(d.asks.map(a => a.n)).toEqual([6]);
+	expect(d.answered).toMatchObject([{ n: 5, state: "closed", outcome: "重写", by: "operator", item: "T10", itemTitle: "分析方向" }]);
+	expect(d.tasks.find(t => t.name === "PROJ-1")?.askLog.map(a => [a.n, a.state])).toEqual([[6, "open"], [5, "closed"]]);
+});
+
+test("vendor 静态文件：只认目录下一层的 js/css/woff2 文件名，越界和不存在的都拒绝", () => {
+	const { mkdtempSync, writeFileSync } = require("node:fs");
+	const { join } = require("node:path");
+	const root = mkdtempSync(join(require("node:os").tmpdir(), "vendor-"));
+	writeFileSync(join(root, "mermaid.min.js"), "x");
+	writeFileSync(join(root, "secret.txt"), "x");
+	expect(vendorPath("mermaid.min.js", root)).toBe(join(root, "mermaid.min.js"));
+	expect(vendorPath("../board.ts", root)).toBeUndefined();
+	expect(vendorPath("..%2Fboard.ts", root)).toBeUndefined();
+	expect(vendorPath("a/b.js", root)).toBeUndefined();
+	expect(vendorPath(".x.js", root)).toBeUndefined();
+	expect(vendorPath("secret.txt", root)).toBeUndefined();
+	expect(vendorPath("nope.js", root)).toBeUndefined();
+	expect(vendorPath("mermaid.min.js")).toBeDefined(); // 仓库里真带了
+});
+
+test("提问全记录：已答的带答复和对应事项，开着的进 asks，最近已答按关闭时间倒序", () => {
+	const d = buildBoard(
+		[
+			ev("task", "P", { title: "t", agent: "A", done_when: "x" }),
+			ev("item", "P", { id: "T1", title: "改代码", status: "进行中" }),
+			ev("ask", "P", { n: 1, text: "选 A 还是 B", item: "T1" }),
+			ev("ask", "P", { n: 2, text: "要不要报" }),
+			ev("ask_close", "P", { n: 1, outcome: "选 A", by: "operator" }),
+		],
+		"2026-11-21",
+	);
+	expect(d.asks.map(a => a.n)).toEqual([2]);
+	expect(d.answered.map(a => [a.n, a.outcome, a.by, a.item, a.itemTitle])).toEqual([[1, "选 A", "operator", "T1", "改代码"]]);
+	expect(d.tasks[0].askLog.map(a => [a.n, a.state])).toEqual([[2, "open"], [1, "closed"]]);
 });

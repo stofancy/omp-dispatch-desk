@@ -18,13 +18,13 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { holdHandback, releaseHandback } from "./agents";
 import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, projectProfile, pushFeishuAsk, replyFeishu, rememberOwnerChat, runLark } from "./feishu";
 import { completedTurn, handbackKind, recorderOf } from "./heads";
-import { DISPATCH_RULES, HELD, HOME, INBOX_CLAIMED, INBOX_NEW, OPERATOR_NEW, ORDERS, OWNER_RULES, REVIEW_RULES, SERVICE_STATE, TRIAGE_LOG, USER_RULES, WRITING_RULES } from "./paths";
+import { DISPATCH_RULES, HANDOFF, HELD, HOME, INBOX_CLAIMED, INBOX_NEW, OPERATOR_NEW, ORDERS, OWNER_RULES, REVIEW_RULES, SERVICE_STATE, TRIAGE_LOG, USER_RULES, WRITING_RULES } from "./paths";
 import { receiptsOf, resultText, worthKeeping } from "./remote";
 import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow, readReviewing } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type AskOption, type Ev, GENERAL, STATES, type Table, agentTaken, append, checkItemState, doneBlocker, isReviewerName, logError, needsReview, openTasks, readTable, takeover, taskOfAgent, taskOfReviewer, today } from "./table";
+import { type AskOption, type Ev, GENERAL, STATES, type Table, agentTaken, append, checkItemState, doneBlocker, isReviewerName, logError, needsReview, openTasks, readTable, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
@@ -122,7 +122,6 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	let urgentSinceInput = 0;
 	const pending = new Map<string, { toolName: string; args: Input | undefined }>(); // toolCallId → 调用参数，结果回来时按回执判断
 	const recorded = new Set<string>(); // 这一轮调过任务表工具的子代理
-	const fresh = new Set<string>(); // 接手有历史的任务、还没记过任务表的新派负责 agent：给它注入交接包
 	let replyNote: string | undefined; // 上一次回复的检查结果，下一次请求提醒模型
 	let awayNote: string | undefined; // 用户离开一段时间后回来：这期间的变化
 	let awayDelivered = false; // 离开提示已随用户那条消息交付，那一轮答完就清掉
@@ -169,12 +168,28 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		ctx.ui.notify(`${action}失败：${err instanceof Error ? err.message : String(err)}`, "error");
 	};
 
+	// 新派来接手有历史任务、还没成功记过账的负责 agent：子代理有自己的插件实例，所以放在每个主会话一个的状态文件里
+	const freshFile = (ctx: Ctx) => join(HANDOFF, `${sessionOf(ctx) ?? "none"}.json`);
+	const readFresh = (ctx: Ctx): string[] => {
+		try {
+			return JSON.parse(readFileSync(freshFile(ctx), "utf8")) as string[];
+		} catch {
+			return [];
+		}
+	};
+	const setFresh = (ctx: Ctx, agent: string, on: boolean) => {
+		const now = readFresh(ctx);
+		if (now.includes(agent) === on) return;
+		mkdirSync(HANDOFF, { recursive: true });
+		writeAtomic(freshFile(ctx), JSON.stringify(on ? [...now, agent] : now.filter(a => a !== agent)));
+	};
+
 	const record = (ev: Omit<Ev, "ts">, ctx?: Ctx) => {
 		append(ev);
 		// 替补负责人只在本任务成功落盘后接手，保留工具开始时的回合记账。
 		if (ctx && !isMain(ctx) && ev.line && !(ev.kind === "task" && ev.agent !== undefined)) {
 			const agent = ctx.agent?.id?.split(".")[0] ?? "";
-			fresh.delete(agent); // 记账成功了才停发交接包，被拒的不算
+			setFresh(ctx, agent, false); // 记账成功了才停发交接包，被拒的不算
 			const task = takeover(readTable(), agent);
 			if (task?.name === ev.line) append({ sid: ev.sid, kind: "task", line: task.name, agent });
 		}
@@ -511,7 +526,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (owned) {
 				text += `<dispatch-desk-owner-rules>\n${renderRules(PROMPTS.owner, settings())}</dispatch-desk-owner-rules>\n${writingRules()}${taskCard(owned, l)}`;
 				// 新派来接手有历史的任务（原会话没了，同名或带 -N 后缀）：补上交接包，直到它第一次记任务表（带后缀的登记名同时改成它）
-				if (fresh.has(id) || (owned.agent && owned.agent !== id)) text += `\n${handoff(owned, l, id)}`;
+				if (readFresh(ctx).includes(id) || (owned.agent && owned.agent !== id)) text += `\n${handoff(owned, l, id)}`;
 				// 主会话派出的审查者还在跑：这份结果先别往外发，免得审查不通过还得再去更正
 				const r = readReviewing(sessionOf(ctx))[owned.name];
 				if (r)
@@ -601,7 +616,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		}
 		if (!task && !taskOfReviewer(l, e.spawnKey)) return;
 		// 放行的新负责 agent（同名、原会话文件不在；或带 -N 后缀）：任务已有历史就带交接包，直到它第一次记任务表
-		if (task && (l.items.get(task.name)?.size || l.actions.some(a => a.line === task.name) || l.decisions.some(d => d.line === task.name))) fresh.add(e.spawnKey);
+		if (task && (l.items.get(task.name)?.size || l.actions.some(a => a.line === task.name) || l.decisions.some(d => d.line === task.name))) setFresh(ctx, e.spawnKey, true);
 		const configured = task ? settings().owner_model : "";
 		if (configured) return { model: configured };
 		const m = ctx.models?.current?.();

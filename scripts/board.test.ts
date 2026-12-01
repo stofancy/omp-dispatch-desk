@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { askDetail, buildBoard, docPath, kindOf, vendorPath } from "./board";
+import { askDetail, buildBoard, dataPath, fileResponse, kindOf, linesStamp, mentionedFiles, taskFiles, vendorPath } from "./board";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -62,20 +62,62 @@ test("结构化 state 优先于自由文本；等谁从 waiting_on 取，旧数�
 	expect(d.tidy.find(i => i.id === "T2")?.tidyKind).toBe("waitingGap");
 });
 
-test("提问说明：有 asks/<编号>.md 就带上；材料链接只认任务目录下一层的 .md", () => {
+test("提问说明：有 asks/<编号>.md 就带上", () => {
 	const { mkdtempSync, mkdirSync, writeFileSync } = require("node:fs");
 	const { join } = require("node:path");
 	const root = mkdtempSync(join(require("node:os").tmpdir(), "board-"));
 	mkdirSync(join(root, "PROJ-1", "asks"), { recursive: true });
 	writeFileSync(join(root, "PROJ-1", "asks", "4.md"), "**建议：A。**");
-	writeFileSync(join(root, "PROJ-1", "bug.md"), "x");
 	expect(askDetail("PROJ-1", 4, root)).toBe("**建议：A。**");
 	expect(askDetail("PROJ-1", 5, root)).toBeUndefined();
-	expect(docPath("PROJ-1", "bug.md", root)).toBe(join(root, "PROJ-1", "bug.md"));
-	expect(docPath("PROJ-1", "../x.md", root)).toBeUndefined();
-	expect(docPath("..", "bug.md", root)).toBeUndefined();
-	expect(docPath("PROJ-1", "rules.txt", root)).toBeUndefined();
-	expect(docPath("PROJ-1", ".hidden.md", root)).toBeUndefined();
+});
+
+test("任务文件：只开数据目录里的普通文件；越界、点开头、符号链接出界都拒绝", async () => {
+	const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync } = require("node:fs");
+	const { join } = require("node:path");
+	const tmp = realpathSync(mkdtempSync(join(require("node:os").tmpdir(), "board-files-")));
+	const root = join(tmp, "data");
+	mkdirSync(join(root, "lines", "P", "docs"), { recursive: true });
+	mkdirSync(join(root, "lines", "P", "asks"), { recursive: true });
+	mkdirSync(join(root, "lines", "P", ".git"), { recursive: true });
+	writeFileSync(join(root, "lines", "P", "summary.md"), "# 标题");
+	writeFileSync(join(root, "lines", "P", "docs", "a.png"), "png");
+	writeFileSync(join(root, "lines", "P", "asks", "1.md"), "x");
+	writeFileSync(join(root, "lines", "P", ".git", "config"), "x");
+	writeFileSync(join(root, "lines", "P", "run.bin"), "x");
+	writeFileSync(join(root, "lines", "P", "summary.md.bak-20261201"), "old");
+	writeFileSync(join(root, "lines", "P", "crontab.bak.orig"), "old");
+	writeFileSync(join(root, "config.json"), "{}");
+	mkdirSync(join(root, "inbox", "new"), { recursive: true });
+	writeFileSync(join(root, "inbox", "new", "1-slack-x.json"), "{}");
+	writeFileSync(join(tmp, "secret.md"), "secret");
+	symlinkSync(join(tmp, "secret.md"), join(root, "lines", "P", "link.md"));
+	expect(dataPath("lines/P/summary.md", root)).toBe(join(root, "lines", "P", "summary.md"));
+	expect(dataPath(join(root, "lines/P/summary.md"), root)).toBe(join(root, "lines", "P", "summary.md"));
+	for (const bad of ["config.json", join(root, "config.json"), "inbox/new/1-slack-x.json", "lines/x.md", "../secret.md", join(tmp, "secret.md"), "lines/P/link.md", "lines/P/.git/config", "lines/P", "lines/P/nope.md", "/etc/passwd"]) expect(dataPath(bad, root)).toBeUndefined();
+	expect(mentionedFiles(`见 ${root}/lines/P/summary.md；另见 lines/P/docs/a.png、/etc/passwd`, root).map(f => f.path)).toEqual(["lines/P/summary.md", "lines/P/docs/a.png"]);
+	const files = taskFiles("P", [{ id: "T2", source: "lines/P/docs/a.png；lines/P/../../config.json" }], root);
+	expect(files.map(f => [f.path, f.items])).toEqual([["lines/P/docs/a.png", ["T2"]], ...files.slice(1).map(f => [f.path, []])]);
+	expect(files.map(f => f.path).sort()).toEqual(["lines/P/docs/a.png", "lines/P/run.bin", "lines/P/summary.md"]);
+	expect(fileResponse("config.json", false, root).status).toBe(404);
+	expect(fileResponse("inbox/new/1-slack-x.json", false, root).status).toBe(404);
+	// 材料新增、改名、删除都改变指纹，页面据此重画
+	const lines = join(root, "lines");
+	const s0 = linesStamp(lines);
+	writeFileSync(join(root, "lines", "P", "new.md"), "x");
+	const s1 = linesStamp(lines);
+	require("node:fs").renameSync(join(root, "lines", "P", "new.md"), join(root, "lines", "P", "renamed.md"));
+	const s2 = linesStamp(lines);
+	require("node:fs").unlinkSync(join(root, "lines", "P", "renamed.md"));
+	expect(new Set([s0, s1, s2]).size).toBe(3);
+	expect(linesStamp(lines)).not.toBe(s2);
+	expect((await fileResponse("../secret.md", false, root)).status).toBe(404);
+	const md = fileResponse("lines/P/summary.md", false, root);
+	expect(md.headers.get("content-type")).toContain("text/plain");
+	expect(await md.text()).toBe("# 标题");
+	expect(fileResponse("lines/P/run.bin", false, root).headers.get("content-disposition")).toContain("attachment");
+	writeFileSync(join(root, "lines", "P", "r.html"), "<script>alert(1)</script>");
+	expect(fileResponse("lines/P/r.html", false, root).headers.get("content-security-policy")).toContain("sandbox");
 });
 
 test("提问全记录：关了的也保留答复和对应事项，首页列最近已答", () => {

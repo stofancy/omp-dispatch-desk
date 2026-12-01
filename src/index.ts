@@ -24,7 +24,7 @@ import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow, readReviewing } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type AskOption, type Ev, GENERAL, STATES, type Table, agentTaken, append, checkItemState, doneBlocker, isReviewerName, logError, needsReview, openTasks, readTable, taskOfAgent, taskOfReviewer, today } from "./table";
+import { type AskOption, type Ev, GENERAL, STATES, type Table, agentTaken, append, checkItemState, doneBlocker, isReviewerName, logError, needsReview, openTasks, readTable, takeover, taskOfAgent, taskOfReviewer, today } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
@@ -174,10 +174,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		// 替补负责人只在本任务成功落盘后接手，保留工具开始时的回合记账。
 		if (ctx && !isMain(ctx) && ev.line && !(ev.kind === "task" && ev.agent !== undefined)) {
 			const agent = ctx.agent?.id?.split(".")[0] ?? "";
-			const task = taskOfAgent(readTable(), agent);
-			if (task?.agent && task.name === ev.line && task.agent !== agent) {
-				append({ sid: ev.sid, kind: "task", line: task.name, agent });
-			}
+			fresh.delete(agent); // 记账成功了才停发交接包，被拒的不算
+			const task = takeover(readTable(), agent);
+			if (task?.name === ev.line) append({ sid: ev.sid, kind: "task", line: task.name, agent });
 		}
 		renderViews();
 		if (ev.kind === "task" || ev.kind === "item") screen.writePlan(); // 盯办项、任务状态、事项变了：接收程序的监听范围和分拣用的任务清单跟着变
@@ -650,7 +649,6 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		const recorder = isMain(ctx) ? undefined : recorderOf(ctx.agent?.id ?? "", e.toolName);
 		if (recorder) {
 			recorded.add(recorder);
-			fresh.delete(recorder);
 		}
 		if (e.toolCallId && worthKeeping(e.toolName, e.args)) pending.set(e.toolCallId, { toolName: e.toolName, args: e.args });
 	});

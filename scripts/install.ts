@@ -6,7 +6,7 @@ import { createInterface, type Interface } from "node:readline/promises";
 import { HOME, PLUGIN_ROOT } from "../src/paths";
 import { hasFeishu, readConfig, runSetup, type SetupUI } from "../src/setup";
 import { writeAtomic } from "../src/table";
-import { DEFAULT_PORT, isOldBoard, isOldUnit, listenerPid, withoutPluginCron } from "./deploy";
+import { APP, DEFAULT_PORT, isOldBoard, isOldUnit, listenerPid, withoutPluginCron } from "./deploy";
 
 const DRY = process.argv.includes("--dry-run");
 const ROOT = realpathSync(PLUGIN_ROOT);
@@ -28,12 +28,12 @@ function checked(command: string, args: string[] = [], input?: string): string {
 }
 
 async function install(rl?: Interface) {
-	const packages = ["omp", "bun", "python3", "gh", "lark-cli"] as const;
+	const packages = ["omp", "bun", "python3", "gh", "flock", "lark-cli"] as const;
 	const binaries = Object.fromEntries(packages.map(command => [command, Bun.which(command)]));
 	console.log("检查命令：");
 	for (const command of packages) console.log(`  ${command}: ${binaries[command] ?? "未找到"}`);
-	const { omp, bun, python3, gh, "lark-cli": lark } = binaries;
-	if (!omp || !bun || !python3 || !gh) throw new Error("请先安装 omp、bun、python3、gh。");
+	const { omp, bun, python3, gh, flock, "lark-cli": lark } = binaries;
+	if (!omp || !bun || !python3 || !gh || !flock) throw new Error("请先安装 omp、bun、python3、gh、flock。");
 	const stamp = new Date().toISOString().replace(/:/g, "-");
 	const ask = async (title: string, message: string) => {
 		console.log(`${title}：${message}`);
@@ -88,7 +88,7 @@ async function install(rl?: Interface) {
 
 	const config = readConfig();
 	if (hasFeishu(config) && !lark && !DRY) throw new Error("飞书已配置，请先安装 lark-cli 再部署。");
-	const cronPaths = [dirname(omp), dirname(gh), dirname(python3), ...(lark ? [dirname(lark)] : []), "/usr/local/bin", "/usr/bin", "/bin"];
+	const cronPaths = [dirname(omp), dirname(gh), dirname(python3), dirname(flock), ...(lark ? [dirname(lark)] : []), "/usr/local/bin", "/usr/bin", "/bin"];
 	const path = [...new Set(cronPaths)].join(":");
 	const units = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "systemd", "user");
 	const unitQuote = (value: string) => JSON.stringify(value.replace(/%/g, "%%"));
@@ -121,13 +121,46 @@ async function install(rl?: Interface) {
 		checked("systemctl", ["--user", "restart", service]);
 	}
 
-	// 2. 旧的单独推送服务：并进统一服务后停用、删除（先备份）
+	// 运行身份只是清理的必要条件，不能证明消息源接管；健康文件也可能是旧进程写的。
+	// 不依赖本次是否部署：已验证的服务可以在下次运行时只清理、不重启。
+	const cleanupPid = () => {
+		if (!existsSync(file) || readFileSync(file, "utf8") !== unit) throw new Error("统一服务单元与本仓库、数据目录的部署内容不一致");
+		const props = Object.fromEntries(checked("systemctl", ["--user", "show", service,
+			"--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,FragmentPath,DropInPaths,NeedDaemonReload"])
+			.trim().split("\n").map(line => { const at = line.indexOf("="); return [line.slice(0, at), line.slice(at + 1)]; }));
+		if (props.LoadState !== "loaded" || props.ActiveState !== "active" || props.SubState !== "running" || props.UnitFileState !== "enabled"
+			|| props.FragmentPath !== file || props.DropInPaths !== "" || props.NeedDaemonReload !== "no") {
+			throw new Error("统一服务须已启用且正在运行，加载当前单元且没有 drop-in 覆盖");
+		}
+		const pid = Number(props.MainPID);
+		const state = JSON.parse(readFileSync(join(DATA, "state", "service.json"), "utf8"));
+		if (!Number.isSafeInteger(pid) || pid <= 0 || state.app !== APP || state.pid !== pid) throw new Error("统一服务 MainPID 与当前数据目录的 state/service.json 不匹配");
+		if (JSON.stringify(readConfig()) !== JSON.stringify(config)) throw new Error("配置在安装期间改变，请重新运行安装程序");
+		return pid;
+	};
+	let verifiedPid: number | undefined;
+	let cleanupConfirmed = false;
+	if (!DRY) {
+		try {
+			verifiedPid = cleanupPid();
+			cleanupConfirmed = await ask("确认消息源已接管", `仅确认了 ${service} 的运行身份（PID ${verifiedPid}），尚未证明接管。请按 docs/unified-service.md 完成受控切换：旧推送和 cron 已暂停，核对旧入口对应的源均在当前配置启用，并检查统一服务日志及实际工作；配置的 Slack／飞书（每个账号）、PR、提醒和补读均已接管。/health 和共享健康文件不能单独证明接管。未验证或有失败请答否，保留旧单元和 cron。是否已完成验证，允许继续逐项清理？`);
+		} catch (err) {
+			console.log(`跳过旧服务和 crontab 清理：${err instanceof Error ? err.message : String(err)}。旧入口保留；部署或排障并验证接管后可重新运行。`);
+		}
+		if (!cleanupConfirmed) return;
+	}
+	const recheckCleanup = () => {
+		if (!cleanupConfirmed || cleanupPid() !== verifiedPid) throw new Error("统一服务在确认后发生变化，停止清理；请重新验证接管");
+	};
+
+	// 2. 旧的单独推送服务：明确确认接管后才停用、删除（先备份）
 	for (const old of ["dispatch-desk-slack.service", "dispatch-desk-feishu.service"]) {
 		const oldFile = join(units, old);
 		const text = existsSync(oldFile) ? readFileSync(oldFile, "utf8") : undefined;
 		if (!text || !isOldUnit(text)) continue;
 		const backup = join(DATA, `${old}.bak.${stamp}`);
-		if (await ask("移除旧的推送服务", `已并进 ${service}。备份 ${oldFile} 到 ${backup}，停用并删除。`)) {
+		if (await ask("移除旧的推送服务", `仅在统一服务身份检查通过且已确认实际接管后执行。备份 ${oldFile} 到 ${backup}，停用并删除。`)) {
+			recheckCleanup();
 			writeFileSync(backup, text, { mode: 0o600, flag: "wx" });
 			checked("systemctl", ["--user", "disable", "--now", old]);
 			rmSync(oldFile);
@@ -143,7 +176,8 @@ async function install(rl?: Interface) {
 	const { crontab: newCron, removed } = withoutPluginCron(oldCron);
 	const backup = join(DATA, `crontab.bak.${stamp}`);
 	if (!removed.length) console.log("crontab 里没有插件的定时补读，跳过。");
-	else if (await ask("移除 crontab 里的定时补读", `改由常驻服务跑。备份当前内容到 ${backup}，只删下列行，其余不动：\n${removed.join("\n")}`)) {
+	else if (await ask("移除 crontab 里的定时补读", `仅在统一服务身份检查通过且已确认实际接管后执行。备份当前内容到 ${backup}，只删下列行，其余不动：\n${removed.join("\n")}`)) {
+		recheckCleanup();
 		writeFileSync(backup, oldCron, { mode: 0o600, flag: "wx" });
 		checked("crontab", ["-"], newCron);
 	}

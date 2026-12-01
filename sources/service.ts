@@ -24,7 +24,7 @@ function writeState(state: Record<string, unknown>): void {
 
 const log = (msg: string) => console.log(`${new Date().toLocaleString("sv-SE")} ${msg}`);
 
-// 一次补读：锁和日志沿用原来 cron 的路径（logs/<源>.lock、logs/<源>.log），迁移期间和旧 cron 同时在也不会双跑
+// 一次补读：flock logs/<源>.lock 防止同一个源同时跑两次。旧安装器生成的 cron 锁在 /tmp/dispatch-desk-<源>.lock，互不排斥，迁移时须先停旧 cron
 function poll(name: string): void {
 	mkdirSync(LOGS, { recursive: true });
 	const out = openSync(join(LOGS, `${name}.log`), "a");

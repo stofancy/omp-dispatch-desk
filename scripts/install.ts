@@ -6,7 +6,7 @@ import { createInterface, type Interface } from "node:readline/promises";
 import { HOME, PLUGIN_ROOT } from "../src/paths";
 import { hasFeishu, readConfig, runSetup, type SetupUI } from "../src/setup";
 import { writeAtomic } from "../src/table";
-import { APP, DEFAULT_PORT, isOldBoard, isOldUnit, listenerPid, withoutPluginCron } from "./deploy";
+import { APP, DEFAULT_PORT, isOldBoard, isOldUnit, isOurs, listenerPid, withoutPluginCron } from "./deploy";
 
 const DRY = process.argv.includes("--dry-run");
 const ROOT = realpathSync(PLUGIN_ROOT);
@@ -107,7 +107,8 @@ async function install(rl?: Interface) {
 	const holder = ss.status === 0 ? listenerPid(ss.stdout, DEFAULT_PORT) : undefined;
 	if (holder && isOldBoard(holder)) {
 		if (await ask("结束旧看板", `进程 ${holder}（bun scripts/board.ts）占着 ${DEFAULT_PORT}。结束它，让常驻服务用 ${DEFAULT_PORT}？不结束的话服务换到下一个空端口，状态栏显示实际端口。`)) process.kill(holder, "SIGTERM");
-	} else if (holder) console.log(`端口 ${DEFAULT_PORT} 被进程 ${holder} 占着（不是旧看板）：常驻服务会自己换端口。`);
+	} else if (holder && await isOurs(DEFAULT_PORT)) console.log(`端口 ${DEFAULT_PORT} 由正在运行的常驻服务（进程 ${holder}）使用，无需处理。`);
+	else if (holder) console.log(`端口 ${DEFAULT_PORT} 被进程 ${holder} 占着（不是本插件的服务或旧看板）：常驻服务会自己换端口。`);
 
 	const backupInfo = oldUnit !== undefined && oldUnit !== unit ? `先备份旧文件到 ${join(DATA, `${service}.bak.${stamp}`)}。` : "";
 	if (await ask("部署统一常驻服务", `${file}。${backupInfo}启用并重启 ${service}：\n${unit.trimEnd()}`)) {

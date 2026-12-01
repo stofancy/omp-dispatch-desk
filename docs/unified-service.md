@@ -1,60 +1,65 @@
 # 插件统一常驻服务
 
-## 为什么
-
-原来插件在本机起了几样东西，各管各的：Slack 实时推送是一个 systemd 单元，Slack、PR、提醒三个补读是 cron 每 5 分钟跑一次，看板要手动 `bun run board`。端口、pid、日志散在各处，看板不随机器起来，开了几个会话就可能起几个看板。
-
-现在只留一个常驻服务：一个进程、一个 systemd 单元 `dispatch-desk.service`。
-
 ## 结构
 
-- 入口 `sources/service.ts`，单元模板 `deploy/dispatch-desk.service`，由 `bun scripts/install.ts` 渲染安装。
-- 里面放：看板 HTTP（`scripts/board.ts` 的 `boardResponse`）、Slack 实时推送（`slack_socket.ts` 的 `runSlackSocket`）、飞书推送（`feishu_socket.ts` 的 `runFeishuSocket`）、定时补读（每 5 分钟调一次 `<源>_poll.py`）。
-- 各部分出错互不拖累，各写各的健康文件 `state/health/<名>.json`；服务自己每 30 秒写 `state/health/service.json`。
-- 服务把 pid 和实际端口写进 `state/service.json`，提供 `/health`，回答 `{app:"dispatch-desk", pid, started}`。这只表示 HTTP 进程在响应，不表示 Slack／飞书连通或补读成功。插件状态栏读 `service.json` 显示看板地址。
-- 端口默认 8768。被占时先问 `/health`：是本插件的服务就只复用看板 HTTP；当前进程仍会启动推送和补读，并不是整个服务的单实例锁。不是就往后换（最多试 20 个），记下实际端口。服务从不结束别的进程。
-- 补读的锁和日志使用 `<数据目录>/logs/<源>.lock`、`logs/<源>.log`。只有使用相同锁路径的 cron 才会互斥，而且互斥只防同时执行，不防先后重复调度。早期安装器生成的 cron 使用 `/tmp/dispatch-desk-<源>.lock`，不与新服务互斥。一次补读设置 270 秒超时；迁移时还需确认旧轮询及其子进程已退出。
+插件在本机只跑一个常驻进程：systemd 用户单元 `dispatch-desk.service`，入口 `sources/service.ts`，单元模板 `deploy/dispatch-desk.service`，由 `bun scripts/install.ts` 渲染安装。进程里有四部分：
 
-## 迁移
+| 部分 | 来源 | 健康文件 |
+|---|---|---|
+| 看板 HTTP | `scripts/board.ts` 的 `boardResponse` | — |
+| Slack 实时推送 | `slack_socket.ts` 的 `runSlackSocket` | `state/health/slack-socket.json` |
+| 飞书机器人长连接 | `feishu_socket.ts` 的 `runFeishuSocket` | `state/health/feishu-socket.json` |
+| 定时补读，每 5 分钟 | 按配置调用 `pr`、`reminders`、`slack`、`feishu` 的 `<源>_poll.py` | `state/health/pr-poll.json`、`reminders.json`、`slack-poll.json`、`feishu-poll.json` |
 
-线上 crontab 的补读是手写的三行（slack、pr、reminders），没有安装程序的 BEGIN/END 标记；同一份 crontab 里还有 `ado-ssh-key-rotate`、`np_track` 和 `PATH=`，这些不归插件，一律不动。
+- 各部分出错互不影响。服务每 30 秒写一次 `state/health/service.json`。
+- 服务把 pid 和实际端口写进 `state/service.json`，插件状态栏据此显示看板地址。`/health` 返回 `{app:"dispatch-desk", pid, started}`，只说明 HTTP 进程在响应，不说明 Slack、飞书或补读正常。
+- 端口默认 8768。被占时先请求该端口的 `/health`：是本插件的服务就复用它的看板，本进程照常启动推送和补读；是别的程序就试下一个端口，最多 20 个。服务从不结束别的进程。端口复用不防止重复运行，两份 `sources/service.ts` 会建立两套推送。
+- 补读用 `flock -n <数据目录>/logs/<源>.lock` 防止同一个源同时跑两次，输出写 `logs/<源>.log`，一次最长 270 秒。服务自身的输出在 `journalctl --user -u dispatch-desk.service`。
 
-### 安装与清理的边界
+## 安装器的清理规则
 
-旧安装流程在拒绝部署统一服务后仍独立询问删除旧服务和 cron；答应清理可能切断唯一入口。即使 `systemctl restart` 成功，也可能马上进入失败重启，或仅 HTTP 正常而某个消息源失败。共享的 `state/health/*.json` 没有进程身份，旧推送或 cron 也能写，不能据此自动授权清理。
+旧版本用多个入口：`dispatch-desk-slack.service`、`dispatch-desk-feishu.service` 两个推送单元，加上 crontab 里每 5 分钟一次的补读。迁移到统一服务后要删掉它们，否则会重复推送、重复补读。
 
-`bun scripts/install.ts` 仍按每项确认部署、备份和删除，但清理增加两层门槛：
+安装器按以下顺序逐项询问，每项默认否：链接插件 → 建数据目录 → 配置向导 → 结束占用 8768 的旧看板（只在端口被 `bun scripts/board.ts` 占用时问）→ 部署并重启统一服务 → 确认消息源已接管 → 删除旧推送单元 → 删除 crontab 补读。安装器要在终端里逐题作答；用管道一次性送入多行答案时，实测部署这一题收不到答案。
 
-1. 自动检查当前仓库、数据目录和命令路径渲染的单元与磁盘内容完全一致；systemd 已加载该文件、没有 drop-in 或待 reload 修改，且服务 `enabled`、`active/running`；其 `MainPID` 必须与当前数据目录 `state/service.json` 的应用和 PID 对应。缺失、查询失败或不匹配都保留旧入口并说明原因。自定义单元或 drop-in 需要另行人工迁移，不会自动清理。
-2. 明确询问是否已按下述步骤验证**实际消息源接管**，默认否。这是操作人确认，不是自动就绪检测。通过后才分别询问删除旧 Slack／飞书单元和 cron；每次写备份、删除前重查同一 PID、单元和配置，变化就停止。
+清理旧入口有两道检查，任一不过就保留旧入口并打印原因：
 
-本次同意部署不是清理凭据，本次拒绝部署也不是永久禁止清理：已有服务通过检查并验证接管后，可重跑安装器、拒绝部署、不重启服务，只完成清理。首次启动尚未写好状态时会跳过清理，稍后再跑即可。配置或代码改动后要重新部署并验证，不能拿旧运行实例的验证结论沿用。各步骤非事务；中途失败保留已完成的备份，按输出检查后续项，不会自动恢复已清理项。
+1. 自动检查运行身份：磁盘上的单元文件与本仓库、数据目录渲染的结果一致；systemd 已加载该文件，没有 drop-in，不需要 `daemon-reload`；服务 `enabled` 且 `active/running`；`MainPID` 等于 `state/service.json` 里的 pid。
+2. 人工确认接管：安装器询问是否已按下文验证消息源确实由新服务接收。这一项只能由操作人判断，`/health` 和健康文件都不能代替。
 
-`--dry-run` 展示部署和**有条件**的清理计划，不要求当前服务已存在、不询问接管、不改任何东西。没有可验证的统一服务时，正常安装只跳过清理，并不因此撤销其他已确认的安装步骤。
+注意：
 
-### 受控切换（由操作人执行）
+- 首次部署时服务刚重启，还没写出 `state/service.json`，第 1 道检查必然失败，这次不会出现接管确认。验证后再跑一次安装器：部署答否，接管答是，然后逐项确认删除。
+- 第 1 道检查不依赖本次是否部署，所以重跑时可以不重启服务，只做清理。改了配置或代码后要重新部署、重新验证，旧的验证结论不再有效。
+- 每次写备份、删除前，安装器重新检查同一个 PID、单元和配置，有变化就停止。各步骤之间没有事务，中途失败时已做的备份保留，已删的不会自动恢复。
+- 识别范围：内容含 `omp-dispatch-desk` 的 `dispatch-desk-slack.service`、`dispatch-desk-feishu.service`；crontab 里 `# BEGIN omp-dispatch-desk` 到 `# END omp-dispatch-desk` 的整块、块外含 `/sources && … <源>_poll.py` 的手写行（包括被注释掉的）和 `# 调度台外部消息源` 说明行。其他 crontab 条目原样保留。更名前的 `chengxiangfu-slack.service`、自定义单元或 drop-in 不在范围内，需要手工处理。
+- 旧安装器生成的 cron 使用 `/tmp/dispatch-desk-<源>.lock` 和 `logs/<源>_poll.log`，和新服务的锁不同，两边会同时补读。所以切换时必须先暂停旧 cron。
 
-不要为证明新服务可用而同时启动真实的新旧推送。尤其飞书同账号可能报 `another event bus is already connected`，新进程会等待重连；Slack 并行连接也不能作为可靠的交接证明。
+`--dry-run` 只按当前配置打印部署计划和有条件的清理计划，不检查服务、不询问、不写任何东西。
 
-1. 在维护窗口先保存完整 crontab 和旧单元、记录原来的启用／运行状态；保存此时的数据目录、配置、账号和补读列表。核对新配置覆盖旧入口负责的全部消息源、飞书账号和轮询任务，确认 `flock`、凭据及其他依赖可用。移除配置中的某个源不等于它已被接管。
-2. 暂停旧推送：对实际存在的旧单元执行 `systemctl --user stop dispatch-desk-slack.service dispatch-desk-feishu.service`（只列存在的单元），保留文件和原来的启用状态。将 crontab 中插件补读行临时注释，保持其他任务不动；等待已在跑的补读及子进程退出。不要停整个 cron，也不要删除备份。新统一服务若已在运行，先停它再做这一步，避免并行连接。
-3. 运行安装器并同意部署统一服务；此时尚未验证接管，接管确认答否。不要另起 `bun sources/service.ts` 做探测。只观察 systemd 管理的这一实例。
-4. 核对 `systemctl --user status dispatch-desk.service`、`journalctl --user -u dispatch-desk.service` 和当前数据目录。检查启动后的日志及各源工作结果：Slack 连接、每个飞书 bot 账号 ready、PR／提醒／配置的 Slack 和飞书补读完成且无错误。至少观察一个补读周期（5 分钟），确认预期输入实际进入对应收件箱。健康文件只能作为辅助证据，须是在旧入口已暂停后新产生的记录；缺少某个源的记录、旧时间戳或任何错误都不能确认接管。没有业务输入时，约定受控验证输入或推迟清理，不凭空宣称成功。
-5. 验证成功后重跑安装器，拒绝重新部署、确认接管，再逐项确认清理。旧单元先备份成 `<数据目录>/<单元名>.bak.<时间戳>` 再停用删除；cron 整份备份成 `<数据目录>/crontab.bak.<时间戳>`，仅删插件条目（包括临时注释的补读行）。其余逐字保留。此时的 cron 备份可能含暂停注释，**最初运行状态要靠第 1 步的备份恢复**。
-6. 验证失败时不清理；按下一节先停新、再恢复旧入口。切换期间存在停收窗口，补读范围、凭据或推送独有事件决定能否补齐，不能保证固定 10 秒恢复或绝不丢消息。
+## 迁移步骤
+
+新旧两套推送不能同时连接：同一飞书应用只允许一条事件总线，第二条会报 `another event bus is already connected` 并一直等待重连；Slack 同时连两条也无法判断是谁收到了消息。所以先停旧、再起新。
+
+1. **备份。** 建一个备份目录，保存 `crontab -l` 的输出、`~/.config/systemd/user/dispatch-desk-*.service`、`config.json`，并记下每个旧单元的 `is-enabled`、`is-active` 状态。核对新配置覆盖了旧入口负责的所有消息源、飞书账号和补读。从配置里删掉某个源，它的消息就不再有人接收。
+2. **停旧入口。** 对存在的旧单元执行 `systemctl --user disable --now <单元>`。需要停用开机自启：只 `stop` 的话，验证期间机器重启，旧单元会和新服务一起启动。在 crontab 里注释掉插件的补读行，例如加前缀 `#PAUSED `，其他条目不动；等正在跑的 `*_poll.py` 退出（`pgrep -af _poll.py` 无输出）。如果统一服务已经在跑，先停它。
+3. **部署。** 运行 `bun scripts/install.ts`，部署统一服务答是。这一次不会出现接管确认（见上节）。不要另外手动运行 `bun sources/service.ts`。
+4. **验证。** 查看 `systemctl --user status dispatch-desk.service` 和 `journalctl --user -u dispatch-desk.service`：Slack 已连接，每个飞书机器人账号打印 `ready`，没有错误，没有反复重启。至少等一个补读周期（5 分钟），确认每个启用的补读在 `logs/<源>.log` 里没有报错，健康文件的时间在第 2 步之后。最后让一条真实消息进来，例如私聊飞书机器人或在 Slack @自己，确认它出现在 `inbox/` 或调度会话里。没有真实消息就不要清理。
+5. **清理。** 再运行一次安装器：部署答否，接管答是，逐项确认删除旧单元和 crontab 条目。安装器先把旧单元备份成 `<数据目录>/<单元名>.bak.<时间戳>`，把整份 crontab 备份成 `<数据目录>/crontab.bak.<时间戳>`；这份 cron 备份里的补读行是第 2 步注释过的，要恢复最初状态请用第 1 步的备份。
+6. **收尾。** 旧 cron 留下的 `logs/<源>_poll.log` 和 `/tmp/dispatch-desk-<源>.lock` 不再使用，可以删除。
+
+验证失败时不要清理，按下节回退。从停旧到新服务接管之间会有一段停收时间，补读能补回多少取决于各源的补读范围和凭据；实时推送独有的事件可能丢失。
 
 ## 回退
 
-先 `systemctl --user disable --now dispatch-desk.service`，确认其推送和补读子进程已退出，再恢复旧入口，避免同时连接或调度。
+先 `systemctl --user disable --now dispatch-desk.service`，确认它的推送和补读子进程都已退出，再恢复旧入口，避免两套同时运行。
 
-- 未清理时：恢复维护前的 cron 插件行，按记录启动原来在运行的旧推送单元。
-- 已清理时：将安装器备份的旧单元复制回原来的用户单元目录（尊重 `XDG_CONFIG_HOME`，默认 `~/.config/systemd/user`），执行 `systemctl --user daemon-reload`，按之前记录恢复启用／运行状态。不要无条件启用原来停用的单元。
-- cron：优先使用维护前的备份。`crontab <备份文件>` 会整份覆盖；若此后其他任务已变化，先对比当前内容，只恢复插件的条目，避免覆盖别人的修改。安装器的备份可能仍是暂停状态，需按最初记录取消对应注释。
-- 安装器若覆盖过统一单元，会备份到 `<数据目录>/dispatch-desk.service.bak.<时间戳>`；需要恢复时先停服务、还原文件并 reload，再按目标运行方式启动。不要同时恢复两套入口。
+- 旧单元：未清理时，按第 1 步记下的状态重新 `enable`、`start`；已清理时，把备份复制回 `${XDG_CONFIG_HOME:-~/.config}/systemd/user/`，执行 `systemctl --user daemon-reload`，再按记下的状态恢复。原来就停用的单元不要启用。
+- crontab：用第 1 步的备份。`crontab <文件>` 会覆盖整份 crontab；如果此后别的条目有变化，先对比，只恢复插件的行。
+- 统一单元：安装器覆盖过它时，旧文件在 `<数据目录>/dispatch-desk.service.bak.<时间戳>`。恢复时先停服务，还原文件，执行 `daemon-reload`，再启动。
 
-## 风险和对策
+## 已知限制
 
-1. 安装器没有自动切换事务或消息源就绪协议；运行身份检查和人工接管确认只保护清理边界，不保证无停机迁移。自动化端到端接管需要各源上报可归属于新实例的状态，本次没有引入这套协议。
-2. 8768 被旧看板或别的程序占着：只在安装时、问过才结束旧看板；默认不结束，服务换端口，状态栏显示实际端口。复用 HTTP 不阻止第二套推送，迁移时必须确认没有手动运行的另一份 `sources/service.ts`。
-3. 进程卡住没退出，`Restart=always` 不会触发：服务和各部分写心跳，插件在会话里（`src/health.ts`）发现超过 3 个周期没更新就在状态栏报故障。它只检查存在的健康文件，不是完整的启动就绪检查；systemd 的 WatchdogSec 先不做。
-4. 补读搬进进程后没有 cron 这层独立保险：需继续观察各源健康和日志。清理后不保留启用的 cron 作后备，避免重复调度。
+1. 安装器只把守清理这一步，不做自动切换，也不检测各消息源是否真正就绪。要实现自动接管，需要各消息源上报可以归属到新进程的状态，目前没有这套机制。
+2. 进程卡死时 `Restart=always` 不会触发。服务和各部分定期写健康文件，插件会话里的 `src/health.ts` 发现超过 3 个周期没更新就在状态栏报故障。它只检查已有的健康文件，不能确认启动是否完成。没有用 systemd 的 `WatchdogSec`。
+3. 补读移进服务后，没有 cron 作为后备。清理后不要保留启用的 cron，否则会重复补读；需要持续关注健康状态和日志。

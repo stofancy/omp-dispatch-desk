@@ -115,7 +115,9 @@ cd ~/src/omp-dispatch-desk
 bun scripts/install.ts
 ```
 
-安装程序在每次改动前显示内容并请你确认：链接插件、建立数据目录、配置分拣和消息源、安装统一常驻服务 `dispatch-desk.service`（看板、实时推送、定时补读都在里面），清理旧的单独推送服务和插件 cron 前，先检查统一服务运行身份，再要求明确确认实际消息源已接管（先备份，其他条目不动）。未部署、检查失败或未确认接管时保留旧入口；已有服务验证通过后可重跑、拒绝重新部署，仅做清理。`/health` 正常不代表接管成功，受控切换和回退步骤见 [统一服务迁移说明](docs/unified-service.md)。先看预览可用 `bun scripts/install.ts --dry-run`，它按现有配置生成计划，不写任何文件。
+安装程序逐项显示要做的改动，每项问你确认，默认否：链接插件、建立数据目录、配置分拣和消息源、部署统一常驻服务 `dispatch-desk.service`（看板、实时推送、定时补读都在里面）。请在终端里逐题作答，不要用管道送答案。先看计划可用 `bun scripts/install.ts --dry-run`，它按现有配置打印计划，不写任何文件。
+
+从旧版升级时，机器上可能还有旧的推送单元 `dispatch-desk-slack.service`、`dispatch-desk-feishu.service` 和 crontab 里的补读，它们和统一服务同时运行会重复推送、重复补读。安装器只在统一服务通过运行身份检查、并且你确认消息源已经接管后，才备份并删除它们。首次部署不会出现这一步，验证后要再跑一次安装器。完整的切换、验证和回退步骤见 [统一服务迁移说明](docs/unified-service.md)。
 
 在 omp 内用 `/调度配置`（别名 `/dispatch-setting`）也能改分拣、飞书和 Slack。保存后如需部署消息源或使常驻服务载入新配置，再运行安装程序；它使用与 omp 相同的 `DISPATCH_DESK_HOME`。改了 `src/` 或 `prompts/`，重启会话（`omp -c`）后生效，固定区会提示重启。
 
@@ -131,7 +133,7 @@ bun scripts/install.ts
 | `state/triage.jsonl` | 接收程序分拣过的消息（谁、在哪、链接、分到哪类、一句摘要）；拦下的无关消息只在这里查得到。超过约 2 MB 换新文件，旧的留一份 `.1` |
 | `state/watch.json` | 未完成任务的监听范围和分拣用的任务摘要，由插件写给各消息源 |
 | `state/feishu-cursor-<profile>.json` | 飞书补读的会话与 @我 游标，每个 profile 一份 |
-| `state/health/feishu-poll.json`、`state/health/feishu-socket.json` | 飞书补读和实时推送的健康状态 |
+| `state/health/<名>.json` | 常驻服务和各消息源的健康状态（`service`、`feishu-socket`、`feishu-poll`、`slack-socket`、`slack-poll`、`pr-poll`、`reminders`） |
 | `state/feishu-owner-chat.json` | 按 profile 记录使用者与机器人的单聊，用于推送待决定事项 |
 | `inbox/new/`、`inbox/claimed/` | 外部消息：会话外的程序写进 `new/`，认领后移到 `claimed/` |
 | `inbox/operator/new/`、`inbox/operator/claimed/` | 使用者发给飞书机器人的指令，由绑定了对应账号的调度会话认领 |
@@ -150,7 +152,7 @@ bun scripts/install.ts
 1. 停掉旧的 Slack 推送服务：`systemctl --user disable --now chengxiangfu-slack.service`，删掉它的 unit 文件。
 2. 挪数据目录：`mv ~/.local/share/chengxiangfu ~/.local/share/dispatch-desk`。设过 `CHENGXIANGFU_HOME` 的，改成 `DISPATCH_DESK_HOME`。
 3. 换插件链接：`omp plugin uninstall omp-chengxiangfu`（只删链接，不动仓库），把仓库的 remote 改成 `https://github.com/stofancy/omp-dispatch-desk` 并拉最新代码，再 `omp plugin link <仓库路径>`。
-4. 用 `bun scripts/install.ts` 重装常驻服务。
+4. 用 `bun scripts/install.ts` 部署常驻服务，按 [统一服务迁移说明](docs/unified-service.md) 验证后再跑一次安装器，清理旧的单元和 crontab 补读。
 5. 重启 omp 会话（`omp -c`）。哪些会话开着调度器模式记在数据目录里，挪过去后照旧。
 
 ## 外部消息

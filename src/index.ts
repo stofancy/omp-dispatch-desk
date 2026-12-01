@@ -55,7 +55,7 @@ interface Ctx {
 		rerenderMessage?(timestamp: number): void;
 	};
 }
-interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; status?: string; next?: string; chase?: string; pr?: string; source?: string }
+interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; status?: string; next?: string; chase?: string; pr?: string; source?: string; artifacts_add?: string[]; artifacts_remove?: string[] }
 const NEXT_MAX = 120; // 下一步只写一步；历史和证据放 source
 interface AskParams { action: "open" | "close" | "decide"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string }
 // 登记提问缺了结构化字段：返回拒收原因（给模型看，英文），齐了返回 undefined
@@ -742,6 +742,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			chase: z.string().optional().describe("Chase date YYYY-MM-DD for waiting items."),
 			pr: z.string().optional().describe("PR link once one exists."),
 			source: z.string().optional().describe("Evidence link or place."),
+			artifacts_add: z.array(z.string()).optional().describe("Deliverables of this item to attach: files (absolute path or path under the data dir, normally <data_dir>/lines/<task>/...) or links. The board lists them on the item and on the task's artifacts page so the operator can open them; attach every deliverable here, not only in next or source."),
+			artifacts_remove: z.array(z.string()).optional().describe("Artifacts to detach (exactly as attached)."),
 		}),
 		async execute(_id: string, p: UpdateParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);

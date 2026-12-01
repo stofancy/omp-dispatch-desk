@@ -58,20 +58,29 @@ export const waitingOn = (i: { status: string; waiting_on?: string }) => i.waiti
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const HINT = `Fixed states: ${STATES.join(" / ")}. Pass state; put any note in status as 「状态（说明）」, e.g. state="搁置" status="搁置（等 #369 合并）". 搁置 = parked on purpose, not waiting on anyone (低优先级 → 搁置); 不归我们 = someone else owns it, say who in waiting_on; 审查通过/知会 → 完成; 待验收 → 待审查.`;
 // 记事项时的校验（tasktable_update）：状态只收固定写法，只给 status 时从开头认出 state 一并记下；两个都给时 status 要以 state 开头；
-// 等别人要写等谁和催办日期，不归我们要写谁在跟（旧事项括号里写过的也算）。chase 传空串是清掉催办日期。返回要记的 state，或给模型看的错误（英文，带正确写法）
-export function checkItemState(p: { state?: string; status?: string; waiting_on?: string; chase?: string }, old?: Item): { state?: State; error?: string } {
-	if (p.chase !== undefined && p.chase.trim() && !DATE.test(p.chase.trim())) return { error: `chase must be a date YYYY-MM-DD (or "" to clear it), got "${p.chase}"` };
-	if (p.state === undefined && p.status === undefined) return {};
-	if (p.state !== undefined && p.status !== undefined && !p.status.trim().startsWith(p.state)) return { error: `status "${p.status}" must start with state "${p.state}", e.g. status="${p.state}（说明）". ${HINT}` };
-	const state = stateOf(p.status ?? "", p.state);
-	if (!state) return { error: `status "${p.status}" does not start with a fixed state. ${HINT}` };
-	const who = p.waiting_on?.trim() || (p.status ? waitingOn({ status: p.status }) : "") || (old ? waitingOn(old).trim() : "");
-	if (state === "等别人") {
-		if (!who) return { error: `state 等别人 needs waiting_on: who, and where the reply will come from. ${HINT}` };
-		if (!(p.chase ?? old?.chase)?.trim()) return { error: "state 等别人 needs chase: a YYYY-MM-DD date to check again" };
+// 等别人要写等谁和催办日期，不归我们要写谁在跟（旧事项括号里写过的也算，并补记进 waiting_on，下次不再缺）。
+// chase 去掉首尾空白，空的是清掉催办日期；只改 chase 或 waiting_on 时按事项原来的状态校验，等别人的催办日期清不掉。
+// 返回要覆盖记下的字段，或给模型看的错误（英文，带正确写法）
+export type ItemFix = { state?: State; waiting_on?: string; chase?: string; error?: string };
+export function checkItemState(p: { state?: string; status?: string; waiting_on?: string; chase?: string }, old?: Item): ItemFix {
+	const out: ItemFix = {};
+	if (p.chase !== undefined) {
+		out.chase = p.chase.trim();
+		if (out.chase && !DATE.test(out.chase)) return { error: `chase must be a date YYYY-MM-DD (or "" to clear it), got "${p.chase}"` };
 	}
-	if (state === "不归我们" && !who) return { error: `state 不归我们 needs waiting_on: who owns it now, e.g. waiting_on="Andy 和 Booking.com 在跟". ${HINT}` };
-	return { state };
+	let state: State | undefined;
+	if (p.state !== undefined || p.status !== undefined) {
+		if (p.state !== undefined && p.status !== undefined && !p.status.trim().startsWith(p.state)) return { error: `status "${p.status}" must start with state "${p.state}", e.g. status="${p.state}（说明）". ${HINT}` };
+		state = stateOf(p.status ?? "", p.state);
+		if (!state) return { error: `status "${p.status}" does not start with a fixed state. ${HINT}` };
+		out.state = state;
+	} else if (p.chase !== undefined || p.waiting_on !== undefined) state = old && stateOf(old.status, old.state);
+	if (state !== "等别人" && state !== "不归我们") return out;
+	const who = p.waiting_on !== undefined ? p.waiting_on.trim() : (p.status ? waitingOn({ status: p.status }) : "") || (old ? waitingOn(old).trim() : "");
+	if (!who) return { error: `state ${state} needs waiting_on: ${state === "等别人" ? "who, and where the reply will come from" : 'who owns it now, e.g. waiting_on="Andy 和 Booking.com 在跟"'}. ${HINT}` };
+	out.waiting_on = who;
+	if (state === "等别人" && !(out.chase ?? old?.chase?.trim())) return { error: "state 等别人 needs chase: a YYYY-MM-DD date to check again (it cannot be cleared while waiting)" };
+	return out;
 }
 
 // 需要整理：只收要负责 agent 动手补的三类，每条带怎么处理。等你、催办已过各在看板的「等我」「今天该催」里，不重复列

@@ -181,9 +181,26 @@ test("state 和 status 说法要一致；旧事项括号里写过等谁，只补
 	expect(checkItemState({ state: "完成", status: "等别人（x）" }).error).toContain("must start with state");
 	expect(checkItemState({ state: "完成", status: "完成（审查通过）" }).state).toBe("完成");
 	const old = foldEvents([ev("item", "P", { id: "T10", status: "等别人（Cloud）" })]).items.get("P")?.get("T10");
-	expect(checkItemState({ state: "等别人", chase: "2026-12-05" }, old)).toEqual({ state: "等别人" });
-	expect(checkItemState({ chase: "" })).toEqual({});
+	expect(checkItemState({ state: "等别人", chase: "2026-12-05" }, old)).toEqual({ state: "等别人", waiting_on: "Cloud", chase: "2026-12-05" });
+	expect(checkItemState({ chase: "" })).toEqual({ chase: "" });
 	const withChase = foldEvents([ev("item", "P", { id: "T1", state: "进行中", chase: "2026-12-05" }), ev("item", "P", { id: "T1", chase: "" })]).items.get("P")?.get("T1");
 	expect(withChase?.chase).toBe("");
 	expect(checkItemState({ state: "等别人", chase: "" }, old).error).toContain("chase");
+});
+
+test("补催办日期时把括号里的等谁记进 waiting_on；只改 chase 也按原状态校验；空白 chase 当清空", () => {
+	const old = foldEvents([ev("item", "P", { id: "T10", status: "等别人（Cloud）" })]).items.get("P")?.get("T10");
+	const fix = checkItemState({ state: "等别人", chase: "2026-12-05" }, old);
+	expect(fix).toEqual({ state: "等别人", waiting_on: "Cloud", chase: "2026-12-05" });
+	const after = foldEvents([ev("item", "P", { id: "T10", status: "等别人（Cloud）" }), ev("item", "P", { id: "T10", ...fix })]);
+	const item = after.items.get("P")?.get("T10");
+	expect(item).toMatchObject({ status: "等别人", waiting_on: "Cloud", chase: "2026-12-05" });
+	expect(tidyItems(after, "P", "2026-12-01")).toEqual([]);
+	expect(checkItemState({ state: "等别人" }, item).error).toBeUndefined();
+	expect(checkItemState({ chase: "" }, item).error).toContain("chase");
+	expect(checkItemState({ chase: "   " }, item).error).toContain("chase");
+	expect(checkItemState({ waiting_on: " " }, item).error).toContain("waiting_on");
+	const doing = foldEvents([ev("item", "P", { id: "T1", state: "进行中", chase: "2026-12-05" })]).items.get("P")?.get("T1");
+	expect(checkItemState({ chase: "  " }, doing)).toEqual({ chase: "" });
+	expect(checkItemState({ chase: " 2026-12-09 " }, item)).toMatchObject({ chase: "2026-12-09" });
 });

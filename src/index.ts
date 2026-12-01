@@ -678,10 +678,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const s = sidOf(ctx);
 			const line = taskOr(p.task);
 			if (p.next && p.next.length > NEXT_MAX) throw new Error(`next is ${p.next.length} characters; keep it to one step within ${NEXT_MAX}, put history and evidence in source`);
-			const checked = checkItemState(p, readTable().items.get(line)?.get(p.id));
-			if (checked.error) throw new Error(checked.error);
+			const { error, ...fix } = checkItemState(p, readTable().items.get(line)?.get(p.id));
+			if (error) throw new Error(error);
 			const { task: _task, ...fields } = p;
-			record({ sid: s, kind: "item", line, ...fields, ...(checked.state ? { state: checked.state } : {}), by: isMain(ctx) ? "main" : (ctx.agent?.id ?? "subagent") });
+			record({ sid: s, kind: "item", line, ...fields, ...fix, by: isMain(ctx) ? "main" : (ctx.agent?.id ?? "subagent") });
 			return { content: [{ type: "text", text: `recorded ${line}/${p.id}` }] };
 		},
 	};

@@ -117,7 +117,7 @@ bun scripts/install.ts
 
 安装程序逐项显示要做的改动，每项问你确认，默认否：链接插件、建立数据目录、配置分拣和消息源、部署统一常驻服务 `dispatch-desk.service`（看板、实时推送、定时补读都在里面）。请在终端里逐题作答，不要用管道送答案。先看计划可用 `bun scripts/install.ts --dry-run`，它按现有配置打印计划，不写任何文件。
 
-从旧版升级时，机器上可能还有旧的推送单元 `dispatch-desk-slack.service`、`dispatch-desk-feishu.service` 和 crontab 里的补读，它们和统一服务同时运行会重复推送、重复补读。安装器只在统一服务通过运行身份检查、并且你确认消息源已经接管后，才备份并删除它们。首次部署不会出现这一步，验证后要再跑一次安装器。完整的切换、验证和回退步骤见 [统一服务迁移说明](docs/unified-service.md)。
+从旧版升级时，机器上可能还有旧的推送单元 `dispatch-desk-slack.service`、`dispatch-desk-feishu.service` 和 crontab 里的补读，它们和统一服务同时运行会重复推送、重复补读。安装器只在统一服务通过运行身份检查、并且你确认消息源已经接管后，才备份并删除它们。首次部署时如果出现接管确认，还没验证就答否；验证后再跑一次安装器做清理。完整的切换、验证和回退步骤见 [统一服务迁移说明](docs/unified-service.md)。
 
 在 omp 内用 `/调度配置`（别名 `/dispatch-setting`）也能改分拣、飞书和 Slack。保存后如需部署消息源或使常驻服务载入新配置，再运行安装程序；它使用与 omp 相同的 `DISPATCH_DESK_HOME`。改了 `src/` 或 `prompts/`，重启会话（`omp -c`）后生效，固定区会提示重启。
 

@@ -1,7 +1,8 @@
 // 任务表的只读看板：每次请求从 tasks/events.jsonl 现折叠出 JSON，页面在 scripts/board/ 里渲染。
 // 用法：bun scripts/board.ts [端口]，默认 127.0.0.1:8768。只读，不写数据目录。
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { type AskOption, EVENTS, type Ev, GENERAL, type Item, type Review, type State, TIDY_KINDS, type Task, foldEvents, isDone, openTasks, pendingByTask, stateOf, tidyItems, today, waitingOn } from "../src/table";
 import { HOME } from "../src/paths";
 
@@ -11,12 +12,94 @@ export const askDetail = (line: string, n: number, root: string = LINES): string
 	const f = join(root, line, "asks", `${n}.md`);
 	return existsSync(f) ? readFileSync(f, "utf8") : undefined;
 };
-// 说明里链到的任务材料：只认 lines/<任务>/ 下一层的 .md，防止读到别处
-const SAFE = /^[\w.\-\u4e00-\u9fff]+$/;
-export function docPath(task: string, file: string, root: string = LINES): string | undefined {
-	if (!SAFE.test(task) || !SAFE.test(file) || !file.endsWith(".md") || task.startsWith(".") || file.startsWith(".")) return undefined;
-	const f = join(root, task, file);
-	return existsSync(f) ? f : undefined;
+
+// ---------- 任务的相关文件 ----------
+// 看板只开数据目录里的文件：绝对路径、~/ 开头、相对数据目录（lines/…）都认；解开符号链接后必须还在数据目录里，
+// 路径上不能有点开头的段（.git、.env 之类），必须是普通文件。不满足返回 undefined
+export function dataPath(p: string, root: string = HOME): string | undefined {
+	let s = p.trim().replace(/^file:\/\//, "");
+	if (!s) return undefined;
+	if (s.startsWith("~/")) s = join(homedir(), s.slice(2));
+	try {
+		const base = realpathSync(root);
+		const real = realpathSync(isAbsolute(s) ? resolve(s) : resolve(base, s));
+		const rel = relative(base, real);
+		if (!rel || rel.startsWith("..") || isAbsolute(rel) || rel.split(sep).some(x => x.startsWith("."))) return undefined;
+		return statSync(real).isFile() ? real : undefined;
+	} catch {
+		return undefined;
+	}
+}
+const relOf = (abs: string, root: string) => relative(realpathSync(root), abs).split(sep).join("/");
+
+// 事项的 source、next 里写到的本地路径（数据目录里的才算）：ref 是原文里的写法，path 是相对数据目录的路径
+const PATH_TOKEN = /(?:~\/|\/|(?<![\w./-])lines\/)[^\s"'`，,；;。、）)」<>|]+/g;
+export function mentionedFiles(text: string | undefined, root: string = HOME): Array<{ ref: string; path: string }> {
+	const out: Array<{ ref: string; path: string }> = [];
+	for (const m of (text ?? "").matchAll(PATH_TOKEN)) {
+		const ref = m[0].replace(/[.:]+$/, "");
+		const abs = dataPath(ref, root);
+		if (abs && !out.some(f => f.ref === ref)) out.push({ ref, path: relOf(abs, root) });
+	}
+	return out;
+}
+
+export interface BoardFile { path: string; name: string; size: number; mtime: string; items: string[] }
+const FILES_MAX = 200;
+const FILES_DEPTH = 3;
+// 一个任务的相关文件：lines/<任务>/ 下的文件（往下三层；asks/ 是提问说明，已在提问里显示，不重复列），
+// 再加事项里写到的、放在数据目录别处的文件。事项提到的排前面，其余按修改时间新的在前
+export function taskFiles(task: string, items: Array<{ id: string; source?: string; next?: string }>, root: string = HOME): BoardFile[] {
+	const files = new Map<string, BoardFile>();
+	const add = (abs: string) => {
+		const path = relOf(abs, root);
+		if (files.has(path) || files.size >= FILES_MAX) return files.get(path);
+		const st = statSync(abs);
+		const f = { path, name: path.split("/").slice(2).join("/") || path, size: st.size, mtime: st.mtime.toISOString(), items: [] };
+		files.set(path, f);
+		return f;
+	};
+	const walk = (dir: string, depth: number) => {
+		let names: string[];
+		try {
+			names = readdirSync(dir).filter(n => !n.startsWith(".")).sort();
+		} catch {
+			return;
+		}
+		for (const n of names) {
+			const abs = join(dir, n);
+			if (depth === 0 && n === "asks") continue;
+			const real = dataPath(abs, root);
+			if (real) add(real);
+			else if (depth < FILES_DEPTH - 1 && statSync(abs, { throwIfNoEntry: false })?.isDirectory()) walk(abs, depth + 1);
+		}
+	};
+	if (/^[^/\\.][^/\\]*$/.test(task)) walk(join(root, "lines", task), 0);
+	for (const i of items)
+		for (const m of [...mentionedFiles(i.source, root), ...mentionedFiles(i.next, root)]) {
+			const abs = dataPath(m.path, root);
+			const f = abs && (files.get(m.path) ?? add(abs));
+			if (f && !f.items.includes(i.id)) f.items.push(i.id);
+		}
+	return [...files.values()].sort((a, b) => Number(!a.items.length) - Number(!b.items.length) || b.mtime.localeCompare(a.mtime));
+}
+
+// 文件怎么交给浏览器：md 和各种文本按纯文本给（页面里渲染 md）；html、svg 加沙盒（不跑脚本、不带看板的来源）；
+// 图片、pdf 照原样；其余只给下载
+const TEXT_EXT = new Set([".md", ".txt", ".json", ".jsonl", ".log", ".csv", ".tsv", ".yaml", ".yml", ".sh", ".sql", ".py", ".ts", ".js", ".jq", ".xml", ".diff", ".patch"]);
+const RAW_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".pdf": "application/pdf", ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".svg": "image/svg+xml" };
+export function fileResponse(rel: string, download: boolean, root: string = HOME): Response {
+	const abs = dataPath(rel, root);
+	if (!abs) return new Response("not found", { status: 404 });
+	const ext = extname(abs).toLowerCase();
+	const name = encodeURIComponent(abs.split(sep).pop() ?? "file");
+	const headers: Record<string, string> = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
+	if (download || !(TEXT_EXT.has(ext) || RAW_TYPES[ext])) {
+		headers["content-type"] = "application/octet-stream";
+		headers["content-disposition"] = `attachment; filename*=UTF-8''${name}`;
+	} else headers["content-type"] = TEXT_EXT.has(ext) ? "text/plain; charset=utf-8" : RAW_TYPES[ext];
+	if (ext === ".html" || ext === ".htm" || ext === ".svg") headers["content-security-policy"] = "sandbox; default-src 'none'; img-src data: 'self'; style-src 'unsafe-inline' 'self'; font-src data:";
+	return new Response(readFileSync(abs), { headers });
 }
 
 // 照固定状态分类（state 优先，旧数据认 status 开头）；认不出的旧写法按字面粗分，分不出的算进行中（这些会列进「需要整理」）
@@ -112,6 +195,7 @@ export function buildBoard(lines: string[], day: string = today()) {
 			timeline: events.filter(e => e.line === t.name && TIMELINE_KINDS[e.kind]).slice(-TIMELINE_MAX).reverse(),
 			history,
 			tidy,
+			files: taskFiles(t.name, items),
 			unrecorded: missed ? { at: missed.ts, agent: String(missed.agent ?? ""), handback: String(missed.handback ?? "") } : undefined,
 		};
 	};
@@ -166,11 +250,9 @@ export function boardResponse(req: Request): Response | undefined {
 		const lines = existsSync(EVENTS) ? readFileSync(EVENTS, "utf8").split("\n") : [];
 		return Response.json(buildBoard(lines), { headers: { "cache-control": "no-store" } });
 	}
-	if (path === "/doc") {
+	if (path === "/file") {
 		const q = new URL(req.url).searchParams;
-		const f = docPath(q.get("task") ?? "", q.get("file") ?? "");
-		if (!f) return new Response("not found", { status: 404 });
-		return new Response(readFileSync(f), { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+		return fileResponse(q.get("path") ?? "", q.has("download"));
 	}
 	if (path.startsWith("/vendor/")) {
 		const f = vendorPath(path.slice("/vendor/".length));

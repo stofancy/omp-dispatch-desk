@@ -1,6 +1,6 @@
 /* 任务看板：只渲染 /data.json（scripts/board.ts 每次请求从任务表现算）。
  * 路由：#/ 待办（总览）  #/map 全局进度图  #/tidy 需要整理  #/log 动态
- *       #/t/<任务> 看板  #/t/<任务>/map 进度图  #/t/<任务>/info 背景与审查  #/t/<任务>/log 时间线
+ *       #/t/<任务> 看板  #/t/<任务>/map 进度图  #/t/<任务>/info 背景与审查  #/t/<任务>/log 时间线  #/t/<任务>/files 文件  #/f/<数据目录里的路径> 读文件
  *       #/s/<任务> 一屏摘要（截图用）
  * 点事项在右侧抽屉看详情，不跳页。键盘：? 看全部快捷键。 */
 "use strict";
@@ -80,7 +80,7 @@ function group(key, kcls, title, hint, list, o = {}) {
 // ---------- 白话说明（markdown 子集，保持原有写法） ----------
 function md(src, task) {
   const inline = s => esc(s).replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
-    .replace(/\[([^\]]+)\]\(doc:([^)]+)\)/g, (_, t, f) => `<a href="doc?task=${enc(task)}&file=${enc(f)}" target="_blank">${t}</a>`);
+    .replace(/\[([^\]]+)\]\(doc:([^)]+)\)/g, (_, t, f) => `<a href="#/f/${enc(`lines/${task}/${f}`)}">${t}</a>`);
   const out = [];
   let list = null;
   const flush = () => { if (list) out.push(`<${list.tag}>${list.li.join("")}</${list.tag}>`); list = null; };
@@ -94,6 +94,95 @@ function md(src, task) {
     }
     flush();
     if (h) out.push(`<h4>${inline(h[1])}</h4>`);
+    else if (line.trim()) out.push(`<p>${inline(line)}</p>`);
+  }
+  flush();
+  return out.join("");
+}
+
+// ---------- 任务的相关文件 ----------
+// 文件由 /file?path=<相对数据目录的路径> 给出（服务端只认数据目录里的文件）；#/f/<路径> 是看板里的阅读页
+const fileUrl = (p, dl) => `file?path=${enc(p)}${dl ? "&download" : ""}`;
+const extOf = p => (/\.([^./]+)$/.exec(p)?.[1] ?? "").toLowerCase();
+const TEXT = new Set(["txt", "json", "jsonl", "log", "csv", "tsv", "yaml", "yml", "sh", "sql", "py", "ts", "js", "jq", "xml", "diff", "patch"]);
+const IMG = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg"]);
+const viewable = p => { const x = extOf(p); return x === "md" || x === "html" || x === "htm" || x === "pdf" || TEXT.has(x) || IMG.has(x); };
+const size = n => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+function fileRow(f) {
+  const open = viewable(f.path) ? `<a class="u" href="#/f/${enc(f.path)}">${esc(f.name)}</a>` : `<a class="u" href="${fileUrl(f.path, true)}">${esc(f.name)}</a>`;
+  return `<li>${open}<span class="muted mono">${size(f.size)} · ${when(f.mtime)}</span>${f.items.length ? f.items.map(id => tag("plain mono", id)).join("") : ""}<a class="dl" href="${fileUrl(f.path, true)}" title="下载">↓</a></li>`;
+}
+function filesTab(t) {
+  if (!t.files.length) return `<p class="empty">这个任务目录下没有文件，事项里也没写到数据目录里的文件</p>`;
+  const linked = t.files.filter(f => f.items.length), rest = t.files.filter(f => !f.items.length);
+  return (linked.length ? `<div class="panel"><h3>事项里提到的 <small class="muted mono">${linked.length}</small></h3><ul class="files">${linked.map(fileRow).join("")}</ul></div>` : "")
+    + (rest.length ? `<div class="panel"><h3>任务目录里的其他文件 <small class="muted mono">${rest.length}</small> <span class="muted" style="font-weight:400;font-size:12px">新的在前</span></h3><ul class="files">${rest.map(fileRow).join("")}</ul></div>` : "");
+}
+// 事项文字里的数据目录路径变成链接（服务端已认出的才变）
+function pathLinks(s) {
+  const known = new Map();
+  for (const t of data.tasks) for (const f of t.files) known.set(f.path, f);
+  return esc(s).replace(/(?:~\/|\/|(?<![\w./-])lines\/)[^\s"'`，,；;。、）)」<>|&]+/g, m => {
+    const ref = m.replace(/[.:]+$/, "");
+    const hit = [...known.keys()].find(p => ref === p || ref.endsWith(`/${p}`));
+    return hit ? `<a class="u" href="#/f/${enc(hit)}">${ref}</a>${m.slice(ref.length)}` : m;
+  }).replace(/https?:\/\/[^\s<]+/g, u => `<a class="u" href="${u}" target="_blank" rel="noreferrer">${u}</a>`);
+}
+function fileView(p) {
+  const owner = data.tasks.find(t => t.files.some(f => f.path === p));
+  return `<div class="top"><div class="eyebrow"><a href="#/">总览</a>${owner ? ` / <a href="#/t/${enc(owner.name)}/files">${esc(owner.name)} · 文件</a>` : ""}</div>
+    <div class="phead"><div><h1 class="mono" style="font-size:20px">${esc(p.split("/").pop())}</h1><p class="sub mono">${esc(p)}</p></div>
+    <div class="pact"><a class="btn" href="${fileUrl(p)}" target="_blank">新标签打开</a><a class="btn" href="${fileUrl(p, true)}">下载</a></div></div></div>
+    <div class="body"><div class="fileview" id="fv"><p class="muted">载入中…</p></div></div>`;
+}
+async function loadFile(p) {
+  const el = $("#fv"), x = extOf(p);
+  if (IMG.has(x)) { el.innerHTML = `<img src="${fileUrl(p)}" alt="${esc(p)}">`; return; }
+  if (x === "html" || x === "htm" || x === "pdf") { el.innerHTML = `<iframe src="${fileUrl(p)}" sandbox title="${esc(p)}"></iframe>`; return; }
+  if (!viewable(p)) { el.innerHTML = `<p>这种文件不在看板里显示，<a class="u" href="${fileUrl(p, true)}">下载</a>后用本机程序打开。</p>`; return; }
+  const res = await fetch(fileUrl(p), { cache: "no-store" });
+  if (!res.ok) { el.innerHTML = `<p class="err">打不开：${res.status === 404 ? "文件不在数据目录里，或已经被删了" : `HTTP ${res.status}`}</p>`; return; }
+  const text = await res.text();
+  if ($("#fv") !== el) return;
+  el.innerHTML = x === "md" ? `<div class="doc">${mdDoc(text)}</div>` : `<pre class="raw">${esc(text)}</pre>`;
+}
+// 文档用的 markdown：标题、列表、表格、代码块、链接
+function mdDoc(src) {
+  const inline = s => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a class="u" href="$2" target="_blank" rel="noreferrer">$1</a>')
+    .replace(/(^|[\s(（])(https?:\/\/[^\s<)）]+)/g, '$1<a class="u" href="$2" target="_blank" rel="noreferrer">$2</a>');
+  const out = [], lines = src.split("\n");
+  let list = null;
+  const flush = () => { if (list) out.push(`<${list.tag}>${list.li.join("")}</${list.tag}>`); list = null; };
+  for (let n = 0; n < lines.length; n++) {
+    const line = lines[n];
+    if (/^```/.test(line)) {
+      flush();
+      const code = [];
+      while (++n < lines.length && !/^```/.test(lines[n])) code.push(lines[n]);
+      out.push(`<pre class="raw">${esc(code.join("\n"))}</pre>`);
+      continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[n + 1] ?? "")) {
+      flush();
+      const cells = l => l.trim().replace(/^\||\|$/g, "").split("|").map(c => inline(c.trim()));
+      const head = cells(line);
+      const rows = [];
+      n++;
+      while (n + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[n + 1])) rows.push(cells(lines[++n]));
+      out.push(`<table class="t"><tr>${head.map(c => `<th>${c}</th>`).join("")}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`);
+      continue;
+    }
+    const ul = /^\s*[-*] (.*)/.exec(line), ol = /^\s*\d+\. (.*)/.exec(line), h = /^(#{1,4}) (.*)/.exec(line);
+    if (ul || ol) {
+      const tg = ul ? "ul" : "ol";
+      if (list?.tag !== tg) { flush(); list = { tag: tg, li: [] }; }
+      list.li.push(`<li>${inline((ul || ol)[1])}</li>`);
+      continue;
+    }
+    flush();
+    if (h) out.push(`<h${h[1].length + 1}>${inline(h[2])}</h${h[1].length + 1}>`);
+    else if (/^>\s?/.test(line)) out.push(`<blockquote>${inline(line.replace(/^>\s?/, ""))}</blockquote>`);
     else if (line.trim()) out.push(`<p>${inline(line)}</p>`);
   }
   flush();
@@ -259,8 +348,8 @@ function detail(d) {
   const t = d.tasks.find(x => x.name === rt.task);
   if (!t) return `<div class="body"><p class="err">没有未关闭的任务「${esc(rt.task)}」。</p><p><a href="#/">回总览</a></p></div>`;
   const base = `#/t/${enc(t.name)}`;
-  const tabs = [["board", "看板", ""], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
-  const body = rt.tab === "map" ? mmBox(`task:${t.name}`, "事项进度流程", "卡点 → 进行中 → 待审查 → 完成；点事项看详情", t) : rt.tab === "asks" ? asksTab(t) : rt.tab === "info" ? infoTab(t) : rt.tab === "log" ? logTab(t) : boardTab(t);
+  const tabs = [["board", "看板", ""], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["files", "文件", t.files.length], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
+  const body = rt.tab === "map" ? mmBox(`task:${t.name}`, "事项进度流程", "卡点 → 进行中 → 待审查 → 完成；点事项看详情", t) : rt.tab === "asks" ? asksTab(t) : rt.tab === "files" ? filesTab(t) : rt.tab === "info" ? infoTab(t) : rt.tab === "log" ? logTab(t) : boardTab(t);
   const open = t.items.filter(isOpen);
   const rv = t.review ? (t.review.verdict === "pass" ? '<b class="verdict pass">通过</b>' : '<b class="verdict fail">不通过</b>') : "无";
   return `<div class="top">
@@ -333,14 +422,15 @@ function drawer() {
     i.waitingOn && ["等谁", esc(i.waitingOn)],
     i.chase && ["催办", `<span class="${due(i) ? "due" : ""}">${esc(i.chase)}${isOpen(i) ? ` · ${dueText(i)}` : ""}</span>`],
     i.pr && ["PR", link(i.pr)],
-    src.length && ["来源", src.map(link).join("<br>")],
+    src.length && ["来源", src.map(pathLinks).join("<br>")],
     ["更新", `${when(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`],
     tidy && ["需要整理", `${tag("k-chase", tidy.tidyLabel)} ${tidy.reasons.map(r => esc(r)).join("；")}<br>${esc(tidy.fix)}`],
   ].filter(Boolean);
   el.innerHTML = `<div class="dr-h"><span class="mono muted">${esc(t.name)} / ${esc(i.id)}</span>${statusTag(i)}<button class="ghost x" data-act="close" title="关闭 (Esc)">×</button></div>
     <div class="dr-b"><h2>${esc(i.title)}</h2>
     <dl class="kv">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
-    ${i.next ? `<h4>下一步 / 现状</h4><div class="next">${esc(i.next)}</div>` : ""}
+    ${i.next ? `<h4>下一步 / 现状</h4><div class="next">${pathLinks(i.next)}</div>` : ""}
+    ${t.files.some(f => f.items.includes(i.id)) ? `<h4>这个事项提到的文件</h4><ul class="files">${t.files.filter(f => f.items.includes(i.id)).map(fileRow).join("")}</ul>` : ""}
     ${i.review ? `<h4>审查</h4>${reviewHtml(`${i.id}`, i.review)}` : ""}
     ${(t.askLog.filter(a => a.item === i.id)).length ? `<h4>挂在这个事项上的提问</h4><div class="asks">${t.askLog.filter(a => a.item === i.id).map(askCard).join("")}</div>` : ""}
     <h4>修改历史 · ${hist.length}</h4>
@@ -476,6 +566,7 @@ async function paintMaps() {
 function parseRoute() {
   const p = location.hash.replace(/^#\/?/, "").split("/");
   if (p[0] === "s") return { page: "s", task: dec(p[1] ?? "") };
+  if (p[0] === "f") return { page: "f", path: dec(p.slice(1).join("/")) };
   if (p[0] === "t") return { page: "t", task: dec(p[1] ?? ""), tab: p[2] || "board" };
   return { page: "home", tab: ["map", "tidy", "log"].includes(p[0]) ? p[0] : "todo" };
 }
@@ -486,7 +577,8 @@ function paint(keep) {
   rt = parseRoute();
   document.body.classList.toggle("shotmode", rt.page === "s");
   $("#side").innerHTML = rt.page === "s" ? "" : side(data);
-  main.innerHTML = rt.page === "s" ? summary(data) : rt.page === "t" ? detail(data) : home(data);
+  main.innerHTML = rt.page === "s" ? summary(data) : rt.page === "f" ? fileView(rt.path) : rt.page === "t" ? detail(data) : home(data);
+  if (rt.page === "f") loadFile(rt.path);
   const nb = $(".body", main);
   if (nb) nb.scrollTop = y;
   $("#side").scrollTop = sy;

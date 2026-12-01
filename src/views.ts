@@ -215,7 +215,7 @@ export function handoff(t: Task, l: Table, now: string): string {
 	const acts = l.actions.filter(a => a.line === t.name).slice(-30);
 	return [
 		`<handoff task="${t.name}" from="${t.agent}">`,
-		`你（${now}）接手 ${t.name}：之前的负责 agent 是 ${t.agent}，它的会话已经续不上了。先读 history://${t.agent}（读得到的话），找它最后一次交回；读不到就以下面的记录和看板 ${join(VIEWS, fileOf(t.name))} 为准，不凭空补。你第一次记任务表时，程序把登记的负责 agent 改成你。`,
+		`你（${now}）接手 ${t.name}：之前的负责 agent ${t.agent === now ? "和你同名" : `是 ${t.agent}`}，它的会话已经续不上了，你没有它的记忆。先读 history://${t.agent}（读得到的话），找它最后一次交回；读不到就以下面的记录和看板 ${join(VIEWS, fileOf(t.name))} 为准，不凭空补。你第一次记任务表时，程序把登记的负责 agent 改成你。`,
 		...(decided.length ? ["已定的事：", ...decided.map(d => `- ${String(d.date ?? d.ts.slice(0, 10))}：${tail(String(d.text), 200)}`)] : []),
 		...(acts.length ? ["最近动作（远端写入先核对实际状态再决定要不要重做）：", ...acts.map(a => `- ${describeAction(l, a, false)}`)] : []),
 		"</handoff>",

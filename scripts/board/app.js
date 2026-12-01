@@ -113,7 +113,6 @@ function askCard(a) {
   const open = gopen.has(`ask${a.n}`) ? gopen.get(`ask${a.n}`) : !closed;
   return `<details class="${cls}" data-g="ask${a.n}"${open ? " open" : ""}><summary>${head}</summary>${ans}<div class="ask-body">${md(a.detail, a.line)}</div></details>`;
 }
-const asksBlock = list => (list.length ? `<section class="grp pri k-ask"><div class="gh"><h2>待我决定</h2><span class="ct">${list.length}</span><span class="hn">回复对应编号即可</span></div><div class="asks">${list.map(askCard).join("")}</div></section>` : "");
 // 待定栏：和 omp 输入框上方的卡片同源，按任务合并
 const pendingBlock = groups => {
   const n = groups.reduce((s, g) => s + g.asks.length, 0);

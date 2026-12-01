@@ -122,6 +122,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	let urgentSinceInput = 0;
 	const pending = new Map<string, { toolName: string; args: Input | undefined }>(); // toolCallId → 调用参数，结果回来时按回执判断
 	const recorded = new Set<string>(); // 这一轮调过任务表工具的子代理
+	const fresh = new Set<string>(); // 接手有历史的任务、还没记过任务表的新派负责 agent：给它注入交接包
 	let replyNote: string | undefined; // 上一次回复的检查结果，下一次请求提醒模型
 	let awayNote: string | undefined; // 用户离开一段时间后回来：这期间的变化
 	let awayDelivered = false; // 离开提示已随用户那条消息交付，那一轮答完就清掉
@@ -502,8 +503,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const reviewed = taskOfReviewer(l, id);
 			if (owned) {
 				text += `<dispatch-desk-owner-rules>\n${renderRules(PROMPTS.owner, settings())}</dispatch-desk-owner-rules>\n${writingRules()}${taskCard(owned, l)}`;
-				// 名字对不上登记名（带了 -N 后缀）：原来的负责 agent 会话没了才会这样新派，补上交接包，直到它第一次记任务表、登记名改成它
-				if (owned.agent && owned.agent !== id) text += `\n${handoff(owned, l, id)}`;
+				// 新派来接手有历史的任务（原会话没了，同名或带 -N 后缀）：补上交接包，直到它第一次记任务表（带后缀的登记名同时改成它）
+				if (fresh.has(id) || (owned.agent && owned.agent !== id)) text += `\n${handoff(owned, l, id)}`;
 				// 主会话派出的审查者还在跑：这份结果先别往外发，免得审查不通过还得再去更正
 				const r = readReviewing(sessionOf(ctx))[owned.name];
 				if (r)
@@ -592,6 +593,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				};
 		}
 		if (!task && !taskOfReviewer(l, e.spawnKey)) return;
+		// 放行的新负责 agent（同名、原会话文件不在；或带 -N 后缀）：任务已有历史就带交接包，直到它第一次记任务表
+		if (task && (l.items.get(task.name)?.size || l.actions.some(a => a.line === task.name) || l.decisions.some(d => d.line === task.name))) fresh.add(e.spawnKey);
 		const configured = task ? settings().owner_model : "";
 		if (configured) return { model: configured };
 		const m = ctx.models?.current?.();
@@ -639,6 +642,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		const recorder = isMain(ctx) ? undefined : recorderOf(ctx.agent?.id ?? "", e.toolName);
 		if (recorder) {
 			recorded.add(recorder);
+			fresh.delete(recorder);
 			// 带 -N 后缀新派出来的负责 agent 第一次记任务表：登记名改成它，之后主会话写 agent://<登记名> 就是它
 			const l = readTable();
 			const task = taskOfAgent(l, recorder);

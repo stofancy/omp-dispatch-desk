@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { agentTaken, checkItemState, isDone, tidyItems, doneBlocker, foldEvents, isReviewerName, needsReview, openTasks, pendingByTask, taskOfAgent, taskOfReviewer } from "./table";
+import { agentTaken, checkItemState, isDone, tidyItems, doneBlocker, foldEvents, isReviewerName, needsReview, openTasks, pendingByTask, takeover, taskOfAgent, taskOfReviewer } from "./table";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -227,4 +227,13 @@ test("待定按任务合并：任务按最早一件提问排，任务内按编�
 	const g = pendingByTask(l);
 	expect(g.map(x => [x.task, x.title, x.asks.map(a => a.n)])).toEqual([["B", "", [1, 3]], ["A", "甲", [2]]]);
 	expect(g[1].asks[0]).toMatchObject({ background: "背景", options: opts, recommend: "做", why: "快" });
+});
+
+test("接手：带 -N 后缀的新负责 agent 记账成功后才改登记名；它已是别的未完成任务的负责 agent 就不改", () => {
+	const ev = (kind: string, line: string, extra: Record<string, unknown>) => JSON.stringify({ ts: "2026-12-01T00:00:00.000Z", sid: "s", kind, line, ...extra });
+	const l = foldEvents([ev("task", "P-1", { agent: "Owner", done_when: "x" }), ev("task", "P-2", { agent: "Other-2", done_when: "x" }), ev("task", "P-3", { agent: "Other", done_when: "x" })]);
+	expect(takeover(l, "Owner-2")?.name).toBe("P-1");
+	expect(takeover(l, "Owner")).toBeUndefined();
+	expect(takeover(l, "Other-2")).toBeUndefined();
+	expect(takeover(l, "Nobody-2")).toBeUndefined();
 });

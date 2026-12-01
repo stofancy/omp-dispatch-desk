@@ -284,6 +284,11 @@ const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 // 都对不上时去掉 omp 同名重派加的 -N 后缀再比一次（Proj123-2 → Proj123）：万一还是派出了带后缀的，规矩和任务卡照样给它。
 // 对不上或有歧义返回 undefined
 export const baseName = (name: string) => name.replace(/-\d+$/, "");
+// 带 -N 后缀新派的负责 agent 记账成功后要改登记名的任务：登记的是原名、它自己不是别的未完成任务的负责 agent
+export function takeover(l: Table, recorder: string): Task | undefined {
+	const task = taskOfAgent(l, recorder);
+	return task?.agent && task.agent !== recorder && !openTasks(l).some(t => t.agent === recorder) ? task : undefined;
+}
 export function taskOfAgent(l: Table, name: string): Task | undefined {
 	if (!name) return undefined;
 	const open = openTasks(l);

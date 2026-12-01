@@ -57,14 +57,15 @@ export const waitingOn = (i: { status: string; waiting_on?: string }) => i.waiti
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const HINT = `Fixed states: ${STATES.join(" / ")}. Pass state; put any note in status as 「状态（说明）」, e.g. state="搁置" status="搁置（等 #369 合并）". 搁置 = parked on purpose, not waiting on anyone (低优先级 → 搁置); 不归我们 = someone else owns it, say who in waiting_on; 审查通过/知会 → 完成; 待验收 → 待审查.`;
-// 记事项时的校验（tasktable_update）：状态只收固定写法，只给 status 时从开头认出 state 一并记下；
-// 等别人要写等谁和催办日期，不归我们要写谁在跟。返回要记的 state，或给模型看的错误（英文，带正确写法）
+// 记事项时的校验（tasktable_update）：状态只收固定写法，只给 status 时从开头认出 state 一并记下；两个都给时 status 要以 state 开头；
+// 等别人要写等谁和催办日期，不归我们要写谁在跟（旧事项括号里写过的也算）。chase 传空串是清掉催办日期。返回要记的 state，或给模型看的错误（英文，带正确写法）
 export function checkItemState(p: { state?: string; status?: string; waiting_on?: string; chase?: string }, old?: Item): { state?: State; error?: string } {
-	if (p.chase !== undefined && !DATE.test(p.chase.trim())) return { error: `chase must be a date YYYY-MM-DD, got "${p.chase}"` };
+	if (p.chase !== undefined && p.chase.trim() && !DATE.test(p.chase.trim())) return { error: `chase must be a date YYYY-MM-DD (or "" to clear it), got "${p.chase}"` };
 	if (p.state === undefined && p.status === undefined) return {};
+	if (p.state !== undefined && p.status !== undefined && !p.status.trim().startsWith(p.state)) return { error: `status "${p.status}" must start with state "${p.state}", e.g. status="${p.state}（说明）". ${HINT}` };
 	const state = stateOf(p.status ?? "", p.state);
 	if (!state) return { error: `status "${p.status}" does not start with a fixed state. ${HINT}` };
-	const who = p.waiting_on?.trim() || (p.status ? waitingOn({ status: p.status }) : "") || old?.waiting_on?.trim();
+	const who = p.waiting_on?.trim() || (p.status ? waitingOn({ status: p.status }) : "") || (old ? waitingOn(old).trim() : "");
 	if (state === "等别人") {
 		if (!who) return { error: `state 等别人 needs waiting_on: who, and where the reply will come from. ${HINT}` };
 		if (!(p.chase ?? old?.chase)?.trim()) return { error: "state 等别人 needs chase: a YYYY-MM-DD date to check again" };

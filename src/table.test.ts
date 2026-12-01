@@ -176,3 +176,14 @@ test("需要整理只收三类：写法不规范、等别人缺项、进行中�
 	expect(got).toEqual({ A: "badState", B: "waitingGap", C: "idle" });
 	expect(tidyItems(l, "P", "2026-12-01").find(x => x.item.id === "A")?.fix).toContain("完成");
 });
+
+test("state 和 status 说法要一致；旧事项括号里写过等谁，只补催办日期也收；空 chase 清掉催办日期", () => {
+	expect(checkItemState({ state: "完成", status: "等别人（x）" }).error).toContain("must start with state");
+	expect(checkItemState({ state: "完成", status: "完成（审查通过）" }).state).toBe("完成");
+	const old = foldEvents([ev("item", "P", { id: "T10", status: "等别人（Cloud）" })]).items.get("P")?.get("T10");
+	expect(checkItemState({ state: "等别人", chase: "2026-12-05" }, old)).toEqual({ state: "等别人" });
+	expect(checkItemState({ chase: "" })).toEqual({});
+	const withChase = foldEvents([ev("item", "P", { id: "T1", state: "进行中", chase: "2026-12-05" }), ev("item", "P", { id: "T1", chase: "" })]).items.get("P")?.get("T1");
+	expect(withChase?.chase).toBe("");
+	expect(checkItemState({ state: "等别人", chase: "" }, old).error).toContain("chase");
+});

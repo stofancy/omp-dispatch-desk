@@ -1,0 +1,79 @@
+// 分拣的代码直判（slack_hook）、同 thread 前几条（earlier_in_thread）、任务清单带盯办链接（task_list），和直判的不送模型（triage）。
+// 用临时数据目录和一个假的 omp（只回「irrelevant」并记下收到的消息和提示词）跑 sources/inbox.py。
+import { afterAll, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const home = mkdtempSync(join(tmpdir(), "cxf-triage-"));
+const fakeOmp = join(home, "omp");
+writeFileSync(fakeOmp, `#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+msgs = [json.loads(l) for l in open(next(a[1:] for a in args if a.startswith("@")))]
+open(${JSON.stringify(join(home, "seen.json"))}, "w").write(json.dumps({"prompt": args[args.index("--system-prompt") + 1], "msgs": msgs}))
+print(json.dumps({"results": [{"i": m["i"], "who": m["who"], "category": "irrelevant", "summary": "s", "reason": "r"} for m in msgs]}))
+`);
+chmodSync(fakeOmp, 0o755);
+writeFileSync(join(home, "config.json"), JSON.stringify({ triage: { about: "Parker", command: fakeOmp } }));
+mkdirSync(join(home, "state"));
+const L = "https://x.slack.com/archives/C1";
+writeFileSync(join(home, "state", "triage.jsonl"), [
+	{ category: "irrelevant", link: `${L}/p1700000000000100`, summary: "top" },
+	{ category: "relevant", link: `${L}/p1700000000000200?thread_ts=1700000000.000100`, summary: "a" },
+	{ category: "unsure", link: `${L}/p1700000000000300?thread_ts=1700000000.000100`, summary: "b" },
+	{ category: "irrelevant", link: `${L}/p1700000000000400?thread_ts=1700000000.000100`, summary: "c" },
+	{ category: "relevant", link: `${L}/p1700000000000500?thread_ts=1700000009.000100`, summary: "other thread" },
+].map(r => JSON.stringify(r)).join("\n"));
+afterAll(() => rmSync(home, { recursive: true, force: true }));
+
+function py(code: string): unknown {
+	const r = Bun.spawnSync(["python3", "-c", `import json, sys\nsys.path.insert(0, ${JSON.stringify(import.meta.dir)})\nfrom inbox import *\n${code}`], { env: { ...process.env, DISPATCH_DESK_HOME: home } });
+	if (r.exitCode) throw new Error(r.stderr.toString());
+	return JSON.parse(r.stdout.toString());
+}
+
+test("slack_hook: @channel/@here/@你的组、你发起的 thread、你说话后紧跟的 2 条直判；再往后带你说的话给模型；别的组和别人的 thread 不算", () => {
+	expect(py(`R = [{"ts": "1.0", "user": "U2"}, {"ts": "2.0", "user": "ME", "text": "my q"}, {"ts": "3.0", "user": "U3"}, {"ts": "4.0", "user": "U4"}, {"ts": "5.0", "user": "U5"}]
+other = {"user": "U2", "reply_users": ["U3", "ME"]}
+print(json.dumps([
+  slack_hook({"text": "Hi team (<!channel>)"}, None, "ME"),
+  slack_hook({"text": "<!here> look"}, None, "ME"),
+  slack_hook({"text": "<!subteam^G1> 各位"}, None, "ME", ["G1"]),
+  slack_hook({"text": "<!subteam^G2> 各位"}, None, "ME", ["G1"]),
+  slack_hook({"text": "x", "ts": "3.0"}, {"user": "ME"}, "ME"),
+  slack_hook({"text": "x", "ts": "3.0"}, other, "ME", (), R),
+  slack_hook({"text": "x", "ts": "4.0"}, other, "ME", (), R),
+  slack_hook({"text": "x", "ts": "5.0"}, other, "ME", (), R),
+  slack_hook({"text": "x", "ts": "1.5"}, other, "ME", (), R),
+  slack_hook({"text": "x", "ts": "3.0"}, other, "ME"),
+  slack_hook({"text": "x", "ts": "3.0"}, {"user": "U2", "reply_users": ["U3"]}, "ME"),
+  slack_hook({"text": "x"}, None, "ME"),
+]))`)).toEqual([["mentions the operator's group", {}], ["mentions the operator's group", {}], ["mentions the operator's group", {}], [null, {}],
+		["thread the operator started", {}], ["reply right after the operator in this thread", {}], ["reply right after the operator in this thread", {}],
+		[null, { operator_said: "my q", replies_since_operator: 2 }], [null, {}], ["thread the operator replied in", {}], [null, {}], [null, {}]]);
+});
+
+test("slack_thread_key: 父帖和它的回复同一个键", () => {
+	expect(py(`print(json.dumps([slack_thread_key("${L}/p1700000000000100"), slack_thread_key("${L}/p1700000000000200?thread_ts=1700000000.000100"), slack_thread_key("nope")]))`))
+		.toEqual(["C1/1700000000.000100", "C1/1700000000.000100", null]);
+});
+
+test("earlier_in_thread: 只取要的 thread，留最近 keep 条", () => {
+	expect(py(`print(json.dumps(earlier_in_thread(["C1/1700000000.000100"], keep=3)))`))
+		.toEqual({ "C1/1700000000.000100": ["relevant: a", "unsure: b", "irrelevant: c"] });
+});
+
+test("triage: 直判的不送模型、判相关并带理由；其余按原顺序回填；任务清单带盯办链接", () => {
+	const out = py(`print(json.dumps(triage([
+  {"who": "A", "where": "#t", "text": "one"},
+  {"who": "B", "where": "#t", "text": "two", "hook": "thread the operator started or replied in"},
+  {"who": "C", "where": "#t", "text": "three", "earlier": ["relevant: a"]},
+], [{"name": "T1", "title": "t", "goal": "g", "items": ["i1"]}], {"slack": [{"task": "T1", "channel": "C9", "thread": "1.2"}], "github": [{"task": "T1", "repo": "o/r", "number": 3}]})))`);
+	expect(out).toEqual([["irrelevant", null, "s", "r"], ["relevant", null, "two", "thread the operator started or replied in"], ["irrelevant", null, "s", "r"]]);
+	const seen = JSON.parse(readFileSync(join(home, "seen.json"), "utf8"));
+	expect(seen.msgs.map((m: { who: string }) => m.who)).toEqual(["A", "C"]);
+	expect(seen.msgs.some((m: object) => "hook" in m)).toBe(false);
+	expect(seen.msgs[1].earlier).toEqual(["relevant: a"]);
+	expect(seen.prompt).toContain("watches: slack C9 thread 1.2, PR o/r#3");
+});

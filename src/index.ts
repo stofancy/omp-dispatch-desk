@@ -18,7 +18,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { holdHandback, releaseHandback } from "./agents";
 import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, projectProfile, pushFeishuAsk, replyFeishu, rememberOwnerChat, runLark } from "./feishu";
 import { completedTurn, handbackKind, recorderOf } from "./heads";
-import { DISPATCH_RULES, HELD, HOME, INBOX_CLAIMED, INBOX_NEW, OPERATOR_NEW, ORDERS, OWNER_RULES, REVIEW_RULES, SERVICE_STATE, TRIAGE_LOG, USER_RULES } from "./paths";
+import { DISPATCH_RULES, HELD, HOME, INBOX_CLAIMED, INBOX_NEW, OPERATOR_NEW, ORDERS, OWNER_RULES, REVIEW_RULES, SERVICE_STATE, TRIAGE_LOG, USER_RULES, WRITING_RULES } from "./paths";
 import { receiptsOf, resultText, worthKeeping } from "./remote";
 import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow, readReviewing } from "./screen";
@@ -82,7 +82,9 @@ const read = (path: string) => {
 	}
 };
 // 插件自带的规则和代码一起加载：同一个进程里两者版本一致（磁盘上更新了，固定区提示重启）。用户自己的规则文件每次现读
-const PROMPTS = { dispatch: read(DISPATCH_RULES), orders: read(ORDERS), owner: read(OWNER_RULES), review: read(REVIEW_RULES) };
+const PROMPTS = { dispatch: read(DISPATCH_RULES), orders: read(ORDERS), owner: read(OWNER_RULES), review: read(REVIEW_RULES), writing: read(WRITING_RULES) };
+// 负责 agent 起草和审查者审对外文字用同一份规则和自检清单
+const writingRules = () => `<dispatch-desk-writing-rules>\n${renderRules(PROMPTS.writing, settings())}</dispatch-desk-writing-rules>\n`;
 const clock = (ms: number) => new Date(ms).toLocaleTimeString("sv-SE").slice(0, 5);
 
 // 外部消息归到哪个任务：先按任务登记的「要盯的外部输入」；没命中再用消息源自带的归属（频道配置、PR 标题里的卡号），但只认任务表里未完成的任务
@@ -482,13 +484,13 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const owned = id && !id.includes(".") ? taskOfAgent(l, id) : undefined;
 			const reviewed = taskOfReviewer(l, id);
 			if (owned) {
-				text += `<dispatch-desk-owner-rules>\n${renderRules(PROMPTS.owner, settings())}</dispatch-desk-owner-rules>\n${taskCard(owned, l)}`;
+				text += `<dispatch-desk-owner-rules>\n${renderRules(PROMPTS.owner, settings())}</dispatch-desk-owner-rules>\n${writingRules()}${taskCard(owned, l)}`;
 				// 主会话派出的审查者还在跑：这份结果先别往外发，免得审查不通过还得再去更正
 				const r = readReviewing(sessionOf(ctx))[owned.name];
 				if (r)
 					text += `\n<review-running>${r.by} has been reviewing your work on ${owned.name} since ${clock(r.since)}. Until its verdict is in, do not send this work's results, status reports, boards or summaries to anyone outside this session (Slack, PR or ticket comments, email); prepare them and send after the verdict. Answering a collaborator's direct question is fine if you say the result is still under review.</review-running>`;
 			}
-			if (reviewed) text += `<dispatch-desk-review-rules>\n${PROMPTS.review}</dispatch-desk-review-rules>\n${taskCard(reviewed)}`;
+			if (reviewed) text += `<dispatch-desk-review-rules>\n${PROMPTS.review}</dispatch-desk-review-rules>\n${writingRules()}${taskCard(reviewed)}`;
 		}
 		return { messages: [...e.messages, { role: "user", content: [{ type: "text", text }], timestamp: Date.now() }] };
 	});

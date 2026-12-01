@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from inbox import CONFIG, TRIAGE, health, load_state, log_triage, read_secret, save_state, seen, triage, triage_reason, watch_plan, write_event
+from inbox import CONFIG, TRIAGE, earlier_in_thread, health, load_state, log_triage, read_secret, save_state, seen, slack_hook, slack_thread_key, triage, triage_reason, watch_plan, write_event
 
 SLACK = CONFIG["slack"]
 ME = SLACK["me"]
@@ -186,10 +186,37 @@ def main():
     # 配置里没归到任务的频道：不紧急的先分拣（配了 triage 段就算开，空的也算，和推送那边一致）。分拣不了就全部送，宁可多打扰也不漏
     sort = [e for e in pending if TRIAGE is not None and not e["urgent"] and not e["line"]]
     if sort:
-        items = [{"who": e["who"], "where": e["where"], "text": readable(e["m"].get("text"), users)[:800],
-                  **({"thread": f"{display_name(e['top'].get('user', '?'), users)}: {readable(e['top'].get('text'), users)[:300]}"} if e["top"] else {})} for e in sort]
+        # 代码看得出的（@ 你所在的组、你发起的 thread、你在 thread 里说话后紧跟的回复）直接判相关；其余带上同一 thread 前几条的分拣结果、
+        # 你在这个 thread 里最后说的话给模型
+        earlier = earlier_in_thread([slack_thread_key(e["link"]) for e in sort])
+        threads_read = {}
+
+        def replies_of(e):
+            """你回复过的别人的 thread：读一次整条 thread（只读），读不到返回 None，由 slack_hook 按宁可多送处理。"""
+            top = e["top"]
+            if not top or top.get("user") == ME or ME not in (top.get("reply_users") or []):
+                return None
+            k = slack_thread_key(e["link"])
+            if k not in threads_read:
+                ch, ts = k.split("/")
+                try:
+                    threads_read[k] = api("conversations.replies", channel=ch, ts=ts, limit=200).get("messages", [])
+                except Exception:
+                    threads_read[k] = None
+            return threads_read[k]
+
+        items = []
+        for e in sort:
+            hook, extra = slack_hook(e["m"], e["top"], ME, SLACK.get("groups") or (), replies_of(e))
+            if "operator_said" in extra:
+                extra["operator_said"] = readable(extra["operator_said"], users)
+            items.append({"who": e["who"], "where": e["where"], "text": readable(e["m"].get("text"), users)[:800],
+                          **({"thread": f"{display_name(e['top'].get('user', '?'), users)}: {readable(e['top'].get('text'), users)[:300]}"} if e["top"] else {}),
+                          **({"earlier": earlier[k]} if (k := slack_thread_key(e["link"])) in earlier else {}),
+                          **extra, **({"hook": hook} if hook else {})})
         try:
-            for e, (category, task, summary, reason) in zip(sort, triage(items, watch_plan().get("tasks", []))):
+            plan_now = watch_plan()
+            for e, (category, task, summary, reason) in zip(sort, triage(items, plan_now.get("tasks", []), plan_now)):
                 e.update(category=category, task=task, summary=summary, reason=reason)
         except Exception as exc:
             failed.append(f"triage failed, sent everything: {exc}")

@@ -169,8 +169,16 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		ctx.ui.notify(`${action}失败：${err instanceof Error ? err.message : String(err)}`, "error");
 	};
 
-	const record = (ev: Omit<Ev, "ts">) => {
+	const record = (ev: Omit<Ev, "ts">, ctx?: Ctx) => {
 		append(ev);
+		// 替补负责人只在本任务成功落盘后接手，保留工具开始时的回合记账。
+		if (ctx && !isMain(ctx) && ev.line && !(ev.kind === "task" && ev.agent !== undefined)) {
+			const agent = ctx.agent?.id?.split(".")[0] ?? "";
+			const task = taskOfAgent(readTable(), agent);
+			if (task?.agent && task.name === ev.line && task.agent !== agent) {
+				append({ sid: ev.sid, kind: "task", line: task.name, agent });
+			}
+		}
 		renderViews();
 		if (ev.kind === "task" || ev.kind === "item") screen.writePlan(); // 盯办项、任务状态、事项变了：接收程序的监听范围和分拣用的任务清单跟着变
 		if (ev.kind === "ask" && ui) {
@@ -643,11 +651,6 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		if (recorder) {
 			recorded.add(recorder);
 			fresh.delete(recorder);
-			// 带 -N 后缀新派出来的负责 agent 第一次记任务表：登记名改成它，之后主会话写 agent://<登记名> 就是它
-			const l = readTable();
-			const task = taskOfAgent(l, recorder);
-			const s = sessionOf(ctx);
-			if (s && task?.agent && task.agent !== recorder && !openTasks(l).some(t => t.agent === recorder)) record({ sid: s, kind: "task", line: task.name, agent: recorder });
 		}
 		if (e.toolCallId && worthKeeping(e.toolName, e.args)) pending.set(e.toolCallId, { toolName: e.toolName, args: e.args });
 	});
@@ -705,7 +708,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const { task: _task, agent: _agent, ...rest } = p;
 			const fields = Object.fromEntries(Object.entries({ ...rest, agent }).filter(([, v]) => (Array.isArray(v) ? v.length : typeof v === "string")));
 			if (!Object.keys(fields).length) throw new Error("nothing to change");
-			record({ sid: s, kind: "task", line: task, ...fields });
+			record({ sid: s, kind: "task", line: task, ...fields }, ctx);
 			const blind = p.watch_add?.length ? screen.coverage(p.watch_add) : "";
 			return { content: [{ type: "text", text: `${isNew ? `created ${task}. Now spawn its owner with the task tool, name="${agent}".` : `updated ${task}`}${blind}` }] };
 		},
@@ -734,7 +737,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const { error, ...fix } = checkItemState(p, readTable().items.get(line)?.get(p.id));
 			if (error) throw new Error(error);
 			const { task: _task, ...fields } = p;
-			record({ sid: s, kind: "item", line, ...fields, ...fix, by: isMain(ctx) ? "main" : (ctx.agent?.id ?? "subagent") });
+			record({ sid: s, kind: "item", line, ...fields, ...fix, by: isMain(ctx) ? "main" : (ctx.agent?.id ?? "subagent") }, ctx);
 			return { content: [{ type: "text", text: `recorded ${line}/${p.id}` }] };
 		},
 	};
@@ -763,7 +766,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const line = p.task?.trim() || (p.n === undefined ? undefined : readTable().asks.get(p.n)?.line) || GENERAL;
 			if (p.action === "close") {
 				if (p.n === undefined || !readTable().asks.has(p.n)) throw new Error(`no open question ${p.n}`);
-				record({ sid: s, kind: "ask_close", line, n: p.n, outcome: p.outcome ?? "", by: "model" });
+				record({ sid: s, kind: "ask_close", line, n: p.n, outcome: p.outcome ?? "", by: "model" }, ctx);
 				return { content: [{ type: "text", text: `closed ${p.n}` }] };
 			}
 			if (!p.text) throw new Error("text is required");
@@ -774,11 +777,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				if (missing) throw new Error(missing);
 				const n = before.lastAsk + 1;
 				const options = (p.options ?? []).map(o => ({ option: o.option.trim(), consequence: o.consequence.trim() }));
-				record({ sid: s, kind: "ask", line, n, text: p.text, checked: p.checked, background: p.background?.trim(), options, recommend: p.recommend?.trim(), why: p.why?.trim(), ...(p.item?.trim() ? { item: p.item.trim() } : {}) });
+				record({ sid: s, kind: "ask", line, n, text: p.text, checked: p.checked, background: p.background?.trim(), options, recommend: p.recommend?.trim(), why: p.why?.trim(), ...(p.item?.trim() ? { item: p.item.trim() } : {}) }, ctx);
 				const decided = decidedFor(readTable(), line, n);
 				return { content: [{ type: "text", text: `question number ${n}${decided ? `\n${decided}\nIf one of these already answers it, close ${n} now (action=close) instead of asking.` : ""}` }] };
 			}
-			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }) });
+			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }) }, ctx);
 			if (p.n !== undefined && readTable().asks.has(p.n)) record({ sid: s, kind: "ask_close", line, n: p.n, outcome: p.text, by: "operator" });
 			return { content: [{ type: "text", text: "decision recorded" }] };
 		},

@@ -237,3 +237,9 @@ test("接手：带 -N 后缀的新负责 agent 记账成功后才改登记名；
 	expect(takeover(l, "Other-2")).toBeUndefined();
 	expect(takeover(l, "Nobody-2")).toBeUndefined();
 });
+
+test("事项产物：artifacts_add 累加去重，artifacts_remove 撤下，其他更新不影响", () => {
+	const ev = (extra: Record<string, unknown>) => JSON.stringify({ ts: "2026-12-01T00:00:00.000Z", sid: "s", kind: "item", line: "P-1", id: "T1", ...extra });
+	const l = foldEvents([ev({ title: "x", artifacts_add: ["lines/P-1/a.md", "lines/P-1/b.md"] }), ev({ artifacts_add: ["lines/P-1/a.md", "https://x.io/p"] }), ev({ next: "n" }), ev({ artifacts_remove: ["lines/P-1/b.md"] })]);
+	expect(l.items.get("P-1")?.get("T1")?.artifacts).toEqual(["lines/P-1/a.md", "https://x.io/p"]);
+});

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { askDetail, buildBoard, dataPath, fileResponse, kindOf, linesStamp, mentionedFiles, taskFiles, vendorPath } from "./board";
+import { artifactsOf, askDetail, buildBoard, dataPath, fileResponse, kindOf, linesStamp, mentionedFiles, taskFiles, vendorPath } from "./board";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -95,8 +95,10 @@ test("任务文件：只开数据目录里的普通文件；越界、点开头�
 	expect(dataPath("lines/P/summary.md", root)).toBe(join(root, "lines", "P", "summary.md"));
 	expect(dataPath(join(root, "lines/P/summary.md"), root)).toBe(join(root, "lines", "P", "summary.md"));
 	for (const bad of ["config.json", join(root, "config.json"), "inbox/new/1-slack-x.json", "lines/x.md", "../secret.md", join(tmp, "secret.md"), "lines/P/link.md", "lines/P/.git/config", "lines/P", "lines/P/nope.md", "/etc/passwd"]) expect(dataPath(bad, root)).toBeUndefined();
+	expect(mentionedFiles("lines/P/summary.md（主文档）", root).map(f => f.path)).toEqual(["lines/P/summary.md"]);
+	expect(artifactsOf({ artifacts: ["lines/P/docs/a.png", "https://x.io/p", "lines/P/gone.md"], source: "lines/P/docs/a.png；lines/P/summary.md" }, root).map(a => [a.name, !!a.path, !!a.url, !!a.legacy])).toEqual([["docs/a.png", true, false, false], ["x.io/p", false, true, false], ["gone.md", false, false, false], ["summary.md", true, false, true]]);
 	expect(mentionedFiles(`见 ${root}/lines/P/summary.md；另见 lines/P/docs/a.png、/etc/passwd`, root).map(f => f.path)).toEqual(["lines/P/summary.md", "lines/P/docs/a.png"]);
-	const files = taskFiles("P", [{ id: "T2", source: "lines/P/docs/a.png；lines/P/../../config.json" }], root);
+	const files = taskFiles("P", [{ id: "T2", artifacts: artifactsOf({ source: "lines/P/docs/a.png；lines/P/../../config.json" }, root) }], root);
 	expect(files.map(f => [f.path, f.items])).toEqual([["lines/P/docs/a.png", ["T2"]], ...files.slice(1).map(f => [f.path, []])]);
 	expect(files.map(f => f.path).sort()).toEqual(["lines/P/docs/a.png", "lines/P/run.bin", "lines/P/summary.md"]);
 	expect(fileResponse("config.json", false, root).status).toBe(404);
@@ -166,4 +168,20 @@ test("提问全记录：已答的带答复和对应事项，开着的进 asks，
 	expect(d.asks.map(a => a.n)).toEqual([2]);
 	expect(d.answered.map(a => [a.n, a.outcome, a.by, a.item, a.itemTitle])).toEqual([[1, "选 A", "operator", "T1", "改代码"]]);
 	expect(d.tasks[0].askLog.map(a => [a.n, a.state])).toEqual([[2, "open"], [1, "closed"]]);
+});
+
+test("归档：取消的任务和关掉最后一项的「日常」都能在 archive 里回看，且不进未关闭的任务", () => {
+	const d = buildBoard([
+		ev("task", "C-1", { title: "x", agent: "C1", done_when: "x" }),
+		ev("item", "C-1", { id: "T1", title: "等你的", state: "等你", artifacts_add: ["https://x.io/a"] }),
+		ev("task", "C-1", { status: "取消" }),
+		ev("item", "日常", { id: "D1", title: "小事", state: "完成" }),
+	], "2026-12-01");
+	expect(d.tasks.map(t => t.name)).not.toContain("C-1");
+	expect(d.tasks.map(t => t.name)).not.toContain("日常");
+	expect(d.summary.you).toBe(0);
+	expect(d.archive.map(t => t.name).sort()).toEqual(["C-1", "日常"]);
+	expect(d.archive.find(t => t.name === "日常")?.daily).toBe(true);
+	expect(d.archive.find(t => t.name === "C-1")?.daily).toBe(false);
+	expect(d.archive.find(t => t.name === "C-1")?.links[0]?.url).toBe("https://x.io/a");
 });

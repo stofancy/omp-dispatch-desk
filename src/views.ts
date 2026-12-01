@@ -96,8 +96,8 @@ export function renderTask(l: Table, t: Task, all: Item[]): string {
 		out.push(`- 状态：${t.status || "进行中"}`, `- 负责 agent：${t.agent || "（无）"}`, `- 目标：${t.goal || "（无）"}`, `- 完成判据：${t.doneWhen || "（无）"}`, `- 盯的外部输入：${t.watch.length ? "" : "（无）"}`);
 		out.push(...t.watch.map(w => `  - ${w}`), "");
 	}
-	out.push("## 事项", "", "| # | 事项 | 状态 | 下一步 | 催办 | PR | 来源 | 审查 |", "|---|---|---|---|---|---|---|---|");
-	for (const i of all) out.push(`| ${i.id} | ${cell(i.title)} | ${cell(i.status)} | ${cell(i.next)} | ${cell(i.chase)} | ${cell(i.pr)} | ${cell(i.source)} | ${verdictZh(i.review)} |`);
+	out.push("## 事项", "", "| # | 事项 | 状态 | 下一步 | 催办 | PR | 来源 | 产物 | 审查 |", "|---|---|---|---|---|---|---|---|---|");
+	for (const i of all) out.push(`| ${i.id} | ${cell(i.title)} | ${cell(i.status)} | ${cell(i.next)} | ${cell(i.chase)} | ${cell(i.pr)} | ${cell(i.source)} | ${cell(i.artifacts?.join("；"))} | ${verdictZh(i.review)} |`);
 	const reviewed = all.filter(i => i.review);
 	if (t.review || reviewed.length) {
 		out.push("", "## 审查记录（每项只留最近一次）", "");

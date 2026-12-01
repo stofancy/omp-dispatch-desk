@@ -11,7 +11,7 @@ export interface Review { verdict: "pass" | "fail"; by: string; at: string; evid
 // 事项的固定状态；status 是可选的补充说明，写成「状态（说明）」。搁置 = 有意放着、不在等谁；不归我们 = 别人在跟，我们不做（关闭，不用审查）
 export const STATES = ["进行中", "等你", "等别人", "卡住", "待审查", "搁置", "完成", "取消", "不归我们"] as const;
 export type State = (typeof STATES)[number];
-export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; next?: string; chase?: string; pr?: string; source?: string; by?: string; updated: string; review?: Review }
+export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; review?: Review }
 // 提问的结构化字段：背景（读者不看会话也懂）、选项（每项带后果）、推荐和理由。旧数据没有，只有问题本身
 export interface AskOption { option: string; consequence: string }
 export interface Ask { n: number; line: string; text: string; opened: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }
@@ -189,6 +189,10 @@ function fold(l: Table, ev: Ev): void {
 			for (const f of ["title", "status", "state", "waiting_on", "next", "chase", "pr", "source", "by"] as const) {
 				const v = ev[f];
 				if (typeof v === "string") next[f] = v;
+			}
+			if (ev.artifacts_add !== undefined || ev.artifacts_remove !== undefined) {
+				const gone = new Set(strings(ev.artifacts_remove));
+				next.artifacts = [...new Set([...(next.artifacts ?? []), ...strings(ev.artifacts_add)])].filter(a => !gone.has(a));
 			}
 			if (typeof ev.state === "string" && typeof ev.status !== "string") next.status = ev.state; // 只给了 state：status 跟着变，isDone 等老逻辑照常工作
 			if (wasDone && !isDone(next.status)) next.review = undefined; // 重新打开的事项：之前的审查不算数

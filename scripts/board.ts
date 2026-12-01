@@ -35,7 +35,7 @@ export function dataPath(p: string, root: string = HOME): string | undefined {
 const relOf = (abs: string, root: string) => relative(realpathSync(root), abs).split(sep).join("/");
 
 // 事项的 source、next 里写到的本地路径（数据目录里的才算）：ref 是原文里的写法，path 是相对数据目录的路径
-const PATH_TOKEN = /(?:~\/|\/|(?<![\w./-])lines\/)[^\s"'`，,；;。、）)」<>|]+/g;
+const PATH_TOKEN = /(?:~\/|\/|(?<![\w./-])lines\/)[^\s"'`，,；;。、（()）」<>|]+/g;
 export function mentionedFiles(text: string | undefined, root: string = HOME): Array<{ ref: string; path: string }> {
 	const out: Array<{ ref: string; path: string }> = [];
 	for (const m of (text ?? "").matchAll(PATH_TOKEN)) {
@@ -53,7 +53,7 @@ const FILES_DEPTH = 3;
 const STALE = /(^__pycache__$|\.pyc$|\.bak([.-]|$)|\.orig$|~$)/;
 // 一个任务的相关文件：lines/<任务>/ 下的文件（往下三层；asks/ 是提问说明，已在提问里显示，不重复列；备份和缓存不列），
 // 再加事项里写到的、放在数据目录别处的文件。事项提到的排前面，其余按修改时间新的在前
-export function taskFiles(task: string, items: Array<{ id: string; source?: string; next?: string }>, root: string = HOME): BoardFile[] {
+export function taskFiles(task: string, items: Array<{ id: string; artifacts: Artifact[] }>, root: string = HOME): BoardFile[] {
 	const files = new Map<string, BoardFile>();
 	const add = (abs: string) => {
 		const path = relOf(abs, root);
@@ -80,9 +80,9 @@ export function taskFiles(task: string, items: Array<{ id: string; source?: stri
 	};
 	if (/^[^/\\.][^/\\]*$/.test(task)) walk(join(root, "lines", task), 0);
 	for (const i of items)
-		for (const m of [...mentionedFiles(i.source, root), ...mentionedFiles(i.next, root)]) {
-			const abs = dataPath(m.path, root);
-			const f = abs && (files.get(m.path) ?? add(abs));
+		for (const a of i.artifacts) {
+			const abs = a.path && dataPath(a.path, root);
+			const f = abs && (files.get(a.path as string) ?? add(abs));
 			if (f && !f.items.includes(i.id)) f.items.push(i.id);
 		}
 	return [...files.values()].sort((a, b) => Number(!a.items.length) - Number(!b.items.length) || b.mtime.localeCompare(a.mtime));
@@ -150,8 +150,25 @@ const ACTIONS_MAX = 30;
 const HISTORY_MAX = 50;
 
 const reviewOf = (r?: Review) => (r ? { verdict: r.verdict, by: r.by, at: r.at, evidence: r.evidence, findings: r.findings } : undefined);
-export interface BoardItem { id: string; title: string; status: string; state?: string; kind: Kind; waitingOn: string; next?: string; chase?: string; pr?: string; source?: string; by?: string; updated: string; review?: Review }
-const itemOf = (i: Item): BoardItem => ({ id: i.id, title: i.title, status: i.status, state: i.state, kind: kindOf(i.status, i.state), waitingOn: waitingOn(i), next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: reviewOf(i.review) });
+export interface BoardItem { id: string; title: string; status: string; state?: string; kind: Kind; waitingOn: string; next?: string; chase?: string; pr?: string; source?: string; artifacts: Artifact[]; by?: string; updated: string; review?: Review }
+// 事项的产物：artifacts 字段挂的，加上旧事项 source、next 里写到的数据目录文件（兼容旧写法，和挂的合成同一份，不另开入口）。
+// path 有值 = 看板能打开的任务材料；url = 外链；都没有 = 只显示原文（文件已不在或不在任务材料里）
+export interface Artifact { ref: string; name: string; path?: string; url?: string; legacy?: boolean }
+export function artifactsOf(i: { artifacts?: string[]; source?: string; next?: string }, root: string = HOME): Artifact[] {
+	const out: Artifact[] = [];
+	const add = (a: Artifact) => {
+		if (!out.some(x => (x.path && x.path === a.path) || x.ref === a.ref)) out.push(a);
+	};
+	for (const ref of i.artifacts ?? []) {
+		const abs = /^https?:\/\//.test(ref) ? undefined : dataPath(ref, root);
+		if (abs) add({ ref, path: relOf(abs, root), name: relOf(abs, root).split("/").slice(2).join("/") });
+		else if (/^https?:\/\//.test(ref)) add({ ref, url: ref, name: ref.replace(/^https?:\/\/(www\.)?/, "") });
+		else add({ ref, name: ref.split("/").pop() || ref });
+	}
+	for (const m of [...mentionedFiles(i.source, root), ...mentionedFiles(i.next, root)]) add({ ref: m.ref, path: m.path, name: m.path.split("/").slice(2).join("/") || m.path, legacy: true });
+	return out;
+}
+const itemOf = (i: Item): BoardItem => ({ artifacts: artifactsOf(i), id: i.id, title: i.title, status: i.status, state: i.state, kind: kindOf(i.status, i.state), waitingOn: waitingOn(i), next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: reviewOf(i.review) });
 // 提问：open 未答；closed 已答或撤回（by=operator 是 Parker 答的）。item 是提问登记时指明的对应事项
 export interface BoardAsk { n: number; line: string; text: string; opened: string; state: "open" | "closed"; item?: string; itemTitle?: string; closed?: string; outcome?: string; by?: string; detail?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }
 const RECENT_ASKS = 8;
@@ -221,6 +238,9 @@ export function buildBoard(lines: string[], day: string = today()) {
 			history,
 			tidy,
 			files: taskFiles(t.name, items),
+			links: items.flatMap(i => i.artifacts.filter(a => a.url).map(a => ({ ...a, item: i.id }))),
+			closed: isDone(t.status),
+			daily: t.name === GENERAL,
 			unrecorded: missed ? { at: missed.ts, agent: String(missed.agent ?? ""), handback: String(missed.handback ?? "") } : undefined,
 		};
 	};
@@ -251,6 +271,8 @@ export function buildBoard(lines: string[], day: string = today()) {
 		attention: openItems.filter(i => i.kind === "you" || i.kind === "blocked" || (i.chase && i.chase <= day)),
 		tidy: tasks.flatMap(t => t.tidy),
 		tasks,
+		// 已完成、已取消的任务整份带上：总览「已完成」卡片从这里进，详情页和进行中的任务同一个
+		archive: [...l.tasks.values()].filter(t => (t.name === GENERAL ? !generalOpen && !!l.items.get(GENERAL)?.size : isDone(t.status))).map(taskOf).sort((a, b) => b.updated.localeCompare(a.updated)),
 		closed: [...l.tasks.values()].filter(t => t.name !== GENERAL && isDone(t.status)).map(t => ({ name: t.name, title: t.title, status: t.status, updated: last.get(t.name) ?? "" })).sort((a, b) => b.updated.localeCompare(a.updated)),
 		actions: l.actions.filter(a => a.kind === "action").slice(-ACTIONS_MAX).reverse(),
 	};

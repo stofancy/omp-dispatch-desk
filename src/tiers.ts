@@ -14,10 +14,13 @@ const DM_PLACE = /^(DM |group DM|私聊 )/;
 const URGENT_WORDS = /紧急|急事|马上|尽快|urgent|asap|p0|prod(uction)? (is )?down|宕机|事故|incident/i;
 
 export function tierOf(l: Table, ev: Message & { line?: string; urgent?: boolean; text?: string }): Tier {
-	if (ev.urgent) return DM_PLACE.test(ev.where ?? "") && !URGENT_WORDS.test(ev.text ?? "") ? "dm" : "high";
+	// 先看是不是未完成任务盯着的（包括登记成盯办的私信）：是就马上送
 	const open = openTasks(l);
 	const m = matchTask(ev, open.map(t => ({ name: t.name, watch: t.watch })));
-	return m.task || m.candidates.length || open.some(t => t.name === ev.line) ? "high" : "held";
+	if (m.task || m.candidates.length || open.some(t => t.name === ev.line)) return "high";
+	// 私信按地点认，不看 urgent（Slack 补读写的群私信 urgent 是 false）
+	if (DM_PLACE.test(ev.where ?? "")) return URGENT_WORDS.test(ev.text ?? "") ? "high" : "dm";
+	return ev.urgent ? "high" : "held";
 }
 
 // 这一拍该不该送。at 是消息进收件箱的时间（ms）。有马上送的：对方停了 quiet 没再来，或最早那条已等了 max，就连同攒着的一起送；

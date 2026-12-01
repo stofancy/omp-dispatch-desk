@@ -20,6 +20,11 @@ test("分档：私信/@/提醒和未完成任务相关的马上送；已完成�
 	expect(tierOf(l, { urgent: true, where: "私聊 甲" })).toBe("dm");
 	expect(tierOf(l, { urgent: true, where: "DM Yuan Zhang", text: "生产宕机了，紧急" })).toBe("high");
 	expect(tierOf(l, { urgent: true, where: "DM Bo", text: "ASAP please" })).toBe("high");
+	// 登记成进行中任务盯办的私信：马上送，不等 5 分钟
+	const dmWatched = foldEvents([ev("task", "DM-1", { agent: "Dm1", done_when: "x", watch_add: ["https://x.slack.com/archives/D7/p1700000000000700"] })]);
+	expect(tierOf(dmWatched, { urgent: true, where: "DM Yuan Zhang", link: "https://x.slack.com/archives/D7/p1700000000000700", text: "回复你了" })).toBe("high");
+	// Slack 补读写的群私信不带 urgent：照样进私信档
+	expect(tierOf(l, { where: "group DM", link: "https://x.slack.com/archives/C0CF/p1700000000000990", text: "看下" })).toBe("dm");
 	expect(tierOf(l, { link: "https://x.slack.com/archives/C1/p1700000000000101?thread_ts=1700000000.000100" })).toBe("high");
 	expect(tierOf(l, { line: "OPEN-1", link: "https://github.com/o/r/pull/1" })).toBe("high");
 	expect(tierOf(l, { link: "https://x.slack.com/archives/C2/p1700000000000201?thread_ts=1700000000.000200" })).toBe("held");

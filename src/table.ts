@@ -8,7 +8,9 @@ export const GENERAL = "日常"; // 不属于任何任务的事
 
 export type Ev = { ts: string; sid: string; kind: string; line?: string; [k: string]: unknown };
 export interface Review { verdict: "pass" | "fail"; by: string; at: string; evidence: string; findings: string }
-export const STATES = ["进行中", "等你", "等别人", "卡住", "待审查", "完成", "取消"] as const; // 事项的结构化状态；status 留作补充说明
+// 事项的固定状态；status 是可选的补充说明，写成「状态（说明）」。搁置 = 有意放着、不在等谁；不归我们 = 别人在跟，我们不做（关闭，不用审查）
+export const STATES = ["进行中", "等你", "等别人", "卡住", "待审查", "搁置", "完成", "取消", "不归我们"] as const;
+export type State = (typeof STATES)[number];
 export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; next?: string; chase?: string; pr?: string; source?: string; by?: string; updated: string; review?: Review }
 export interface Ask { n: number; line: string; text: string; opened: string }
 export interface Correction extends Ask { rule?: string; ask?: number } // ask：规则提议登记成的那个提问的编号
@@ -40,30 +42,67 @@ export interface Table {
 }
 
 export const today = () => new Date().toLocaleDateString("sv-SE"); // YYYY-MM-DD，本地时区
-export const isDone = (s: string) => /^(完成|done|closed|已完成|取消|cancelled|merged)/i.test(s.trim());
-// 记成这些状态要先有通过的审查；「取消」不用
-export const needsReview = (s: string) => isDone(s) && !/^(取消|cancelled)/i.test(s.trim());
+export const isDone = (s: string) => /^(完成|done|closed|已完成|取消|cancelled|merged|不归我们)/i.test(s.trim());
+// 记成这些状态要先有通过的审查；「取消」「不归我们」不用
+export const needsReview = (s: string) => isDone(s) && !/^(取消|cancelled|不归我们)/i.test(s.trim());
 
-const STALE_DAYS = 3;
-// 事项为什么需要整理：多久没动、催办过期、等别人缺等谁或催办日期、同任务里标题重复。看板和负责 agent 的任务卡共用
-export function tidyReasons(i: Item, day: string, dupTitle: boolean): string[] {
-	const out: string[] = [];
-	const idle = Math.floor((Date.parse(`${day}T23:59:59`) - Date.parse(i.updated)) / 864e5);
-	if (idle >= STALE_DAYS) out.push(`${idle} 天没更新`);
-	if (i.chase && i.chase < day) out.push(`催办已过（${i.chase}）`);
-	if ((i.state ?? i.status).startsWith("等别人")) {
-		if (!i.chase) out.push("等别人但没写催办日期");
-		if (!i.waiting_on && !/^等别人（[^）]+）/.test(i.status)) out.push("没写等谁");
+// 事项现在是哪个固定状态：结构化 state 优先；只有 status 的旧数据认开头的固定写法。认不出返回 undefined
+export function stateOf(status: string, state?: string): State | undefined {
+	if (state && (STATES as readonly string[]).includes(state)) return state as State;
+	const s = status.trim();
+	return STATES.find(x => s.startsWith(x));
+}
+// 等谁（不归我们：谁在跟）：waiting_on，旧数据从「等别人（某某）」的括号里取
+export const waitingOn = (i: { status: string; waiting_on?: string }) => i.waiting_on || /^(?:等别人|不归我们)（([^）]+)）/.exec(i.status)?.[1] || "";
+
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const HINT = `Fixed states: ${STATES.join(" / ")}. Pass state; put any note in status as 「状态（说明）」, e.g. state="搁置" status="搁置（等 #369 合并）". 搁置 = parked on purpose, not waiting on anyone (低优先级 → 搁置); 不归我们 = someone else owns it, say who in waiting_on; 审查通过/知会 → 完成; 待验收 → 待审查.`;
+// 记事项时的校验（tasktable_update）：状态只收固定写法，只给 status 时从开头认出 state 一并记下；
+// 等别人要写等谁和催办日期，不归我们要写谁在跟。返回要记的 state，或给模型看的错误（英文，带正确写法）
+export function checkItemState(p: { state?: string; status?: string; waiting_on?: string; chase?: string }, old?: Item): { state?: State; error?: string } {
+	if (p.chase !== undefined && !DATE.test(p.chase.trim())) return { error: `chase must be a date YYYY-MM-DD, got "${p.chase}"` };
+	if (p.state === undefined && p.status === undefined) return {};
+	const state = stateOf(p.status ?? "", p.state);
+	if (!state) return { error: `status "${p.status}" does not start with a fixed state. ${HINT}` };
+	const who = p.waiting_on?.trim() || (p.status ? waitingOn({ status: p.status }) : "") || old?.waiting_on?.trim();
+	if (state === "等别人") {
+		if (!who) return { error: `state 等别人 needs waiting_on: who, and where the reply will come from. ${HINT}` };
+		if (!(p.chase ?? old?.chase)?.trim()) return { error: "state 等别人 needs chase: a YYYY-MM-DD date to check again" };
 	}
-	if (dupTitle) out.push("标题重复");
-	return out;
+	if (state === "不归我们" && !who) return { error: `state 不归我们 needs waiting_on: who owns it now, e.g. waiting_on="Andy 和 Booking.com 在跟". ${HINT}` };
+	return { state };
 }
 
-export function tidyItems(l: Table, task: string, day: string): Array<{ item: Item; reasons: string[] }> {
-	const open = [...(l.items.get(task)?.values() ?? [])].filter(i => !isDone(i.status));
-	const titles: Record<string, number> = {};
-	for (const i of open) titles[i.title] = (titles[i.title] ?? 0) + 1;
-	return open.map(item => ({ item, reasons: tidyReasons(item, day, titles[item.title] > 1) })).filter(x => x.reasons.length);
+// 需要整理：只收要负责 agent 动手补的三类，每条带怎么处理。等你、催办已过各在看板的「等我」「今天该催」里，不重复列
+export type TidyKind = "badState" | "waitingGap" | "idle";
+export const TIDY_KINDS: Record<TidyKind, string> = { badState: "状态写法不规范", waitingGap: "等别人缺催办日期或等谁", idle: "进行中没动静" };
+export interface Tidy { item: Item; kind: TidyKind; reasons: string[]; fix: string }
+const STALE_DAYS = 3;
+const ALIASES: Array<[RegExp, State]> = [[/^(低优先级|暂缓|搁)/, "搁置"], [/^(待验收|待审)/, "待审查"], [/^(审查通过|知会|已知会)/, "完成"], [/^不归/, "不归我们"], [/^(等待|waiting)/i, "等别人"], [/^blocked/i, "卡住"]];
+export function tidyOf(i: Item, day: string): Omit<Tidy, "item"> | undefined {
+	const state = stateOf(i.status, i.state);
+	if (!state) {
+		const to = ALIASES.find(([re]) => re.test(i.status.trim()))?.[1];
+		return { kind: "badState", reasons: [`「${i.status}」不是固定写法`], fix: to ? `改成 ${to}，原话放进括号说明` : `改成 ${STATES.join("、")} 之一` };
+	}
+	if (state === "等别人") {
+		const r = [...(i.chase ? [] : ["没写催办日期"]), ...(waitingOn(i) ? [] : ["没写等谁"])];
+		if (r.length) return { kind: "waitingGap", reasons: r, fix: "补上等谁、回复从哪来和哪天再看；其实不在等人就改状态" };
+	}
+	if (state === "进行中") {
+		const idle = Math.floor((Date.parse(`${day}T23:59:59`) - Date.parse(i.updated)) / 864e5);
+		if (idle >= STALE_DAYS) return { kind: "idle", reasons: [`${idle} 天没更新`], fix: "更新下一步；在等人就改等别人，暂时不做改搁置，不做了记取消" };
+	}
+	return undefined;
+}
+
+export function tidyItems(l: Table, task: string, day: string): Tidy[] {
+	return [...(l.items.get(task)?.values() ?? [])]
+		.filter(i => !isDone(i.status))
+		.flatMap(item => {
+			const t = tidyOf(item, day);
+			return t ? [{ item, ...t }] : [];
+		});
 }
 export const EVENTS = join(TASKS, "events.jsonl");
 

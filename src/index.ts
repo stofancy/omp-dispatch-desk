@@ -661,14 +661,14 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	const updateTool = {
 		name: "tasktable_update",
 		label: "Task table update",
-		description: "Create or update one item (a step or sub-piece of work) inside a task. Call it whenever an item's state, next step, chase date or PR changes. Only the fields you pass are changed. state 等别人 needs waiting_on and chase.",
+		description: `Create or update one item (a step or sub-piece of work) inside a task. Call it whenever an item's state, next step, chase date or PR changes. Only the fields you pass are changed. state is one of ${STATES.join(" / ")}; 等别人 needs waiting_on and chase; 不归我们 needs waiting_on (who owns it now).`,
 		parameters: z.object({
 			task: z.string().optional().describe(`Task name; use ${GENERAL} for things outside any task.`),
 			id: z.string().describe("Item id inside the task, e.g. T6. A new id creates an item."),
 			title: z.string().optional().describe("Short item name the operator understands (no codes)."),
-			state: z.enum(STATES).optional().describe("Structured state of the item."),
-			waiting_on: z.string().optional().describe("Who the item waits on (a person or team), and where the reply will come from. Required with state 等别人."),
-			status: z.string().optional().describe("Optional short free-text note on the state, e.g. 待 Carlos 审 ADR-0033. Defaults to state."),
+			state: z.enum(STATES).optional().describe("Fixed state of the item. 搁置 = parked on purpose, not waiting on anyone; 不归我们 = someone else owns it (closes the item)."),
+			waiting_on: z.string().optional().describe("Who the item waits on (a person or team), and where the reply will come from. Required with state 等别人; with 不归我们, who owns it now."),
+			status: z.string().optional().describe("Optional short note, written as 「state（note）」, e.g. 等别人（Carlos 审 ADR-0033）. Without state it must start with a fixed state, which is recorded as state."),
 			next: z.string().optional().describe(`The one next step, at most ${NEXT_MAX} characters; history and evidence go in source.`),
 			chase: z.string().optional().describe("Chase date YYYY-MM-DD for waiting items."),
 			pr: z.string().optional().describe("PR link once one exists."),
@@ -678,13 +678,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const s = sidOf(ctx);
 			const line = taskOr(p.task);
 			if (p.next && p.next.length > NEXT_MAX) throw new Error(`next is ${p.next.length} characters; keep it to one step within ${NEXT_MAX}, put history and evidence in source`);
-			if (p.state === "等别人") {
-				const old = readTable().items.get(line)?.get(p.id);
-				if (!(p.waiting_on ?? old?.waiting_on)?.trim()) throw new Error("state 等别人 needs waiting_on: who, and where the reply will come from");
-				if (!(p.chase ?? old?.chase)?.trim()) throw new Error("state 等别人 needs chase: a YYYY-MM-DD date to check again");
-			}
+			const checked = checkItemState(p, readTable().items.get(line)?.get(p.id));
+			if (checked.error) throw new Error(checked.error);
 			const { task: _task, ...fields } = p;
-			record({ sid: s, kind: "item", line, ...fields, by: isMain(ctx) ? "main" : (ctx.agent?.id ?? "subagent") });
+			record({ sid: s, kind: "item", line, ...fields, ...(checked.state ? { state: checked.state } : {}), by: isMain(ctx) ? "main" : (ctx.agent?.id ?? "subagent") });
 			return { content: [{ type: "text", text: `recorded ${line}/${p.id}` }] };
 		},
 	};

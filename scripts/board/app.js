@@ -7,7 +7,7 @@
 
 const KINDS = [
   ["you", "等你"], ["blocked", "卡住"], ["waiting", "等别人"], ["review", "待审查"],
-  ["active", "进行中"], ["done", "完成"], ["cancelled", "取消"],
+  ["active", "进行中"], ["parked", "搁置"], ["done", "完成"], ["cancelled", "取消"], ["notours", "不归我们"],
 ];
 const LABEL = Object.fromEntries(KINDS);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -16,7 +16,7 @@ const dec = decodeURIComponent;
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const when = ts => (ts ? new Date(ts).toLocaleString("sv-SE").slice(5, 16) : "");
-const isOpen = i => i.kind !== "done" && i.kind !== "cancelled";
+const isOpen = i => i.kind !== "done" && i.kind !== "cancelled" && i.kind !== "notours";
 const cssv = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const link = s => (/^https?:\/\//.test(s ?? "") ? `<a class="u" href="${esc(s)}" target="_blank" rel="noreferrer">${esc(s.replace(/^https?:\/\/(www\.)?/, ""))}</a>` : esc(s));
 const keyOf = (task, id) => `${enc(task)}/${enc(id)}`;
@@ -158,7 +158,7 @@ function homeTodo(d) {
   const used = new Set();
   const take = p => open.filter(i => !used.has(i) && p(i)).map(i => (used.add(i), i));
   const blocked = take(i => i.kind === "blocked"), you = take(i => i.kind === "you"), chase = take(due).sort(byUrgency);
-  const review = take(i => i.kind === "review"), waiting = take(i => i.kind === "waiting").sort(byUrgency), active = take(() => true);
+  const review = take(i => i.kind === "review"), waiting = take(i => i.kind === "waiting").sort(byUrgency), parked = take(i => i.kind === "parked"), active = take(() => true);
   return chips + asksBlock(d.asks) + answeredBlock(d.answered)
     + group("blocked", "blocked", "卡住", "不动就一直卡着", blocked, { pri: true })
     + group("you", "you", "等我", "只有你能往下推", you.sort(byUrgency), { pri: true, status: false })
@@ -166,13 +166,21 @@ function homeTodo(d) {
     + group("review", "review", "待审查", "", review, { open: true })
     + group("waiting", "waiting", "等别人", "催办日未到", waiting, { status: true })
     + group("active", "active", "进行中", "", active, { status: false })
+    + group("parked", "parked", "搁置", "有意放着，不在等谁", parked, { status: true })
     + (!blocked.length && !you.length && !chase.length && !d.asks.length ? `<p class="empty">没有要你动手的事，其余事项都在自己的节奏里。</p>` : "");
 }
 
+// 需要整理：按子类分组，每条写明该怎么处理。等你、催办已过不在这里（在「等我」「今天该催」）
+const TIDY_ORDER = [["badState", "旧写法认不出状态，看板只能按字面猜"], ["waitingGap", "没写清等谁、哪天再看，到期也没人催"], ["idle", "3 天以上没更新"]];
 function homeTidy(d) {
   if (!d.tidy.length) return `<p class="empty">没有需要整理的事项</p>`;
-  return `<p class="sub" style="margin:0 0 12px">3 天没动、催办已过、等别人缺「等谁」或催办日、标题重复的事项。点一行看详情。</p>
-    <div class="panel" style="padding:4px 8px"><table class="t"><tr><th>任务</th><th>#</th><th>事项</th><th>状态</th><th>原因</th><th>最后更新</th></tr>${d.tidy.map(i => `<tr data-open="${keyOf(i.task, i.id)}"><td class="mono">${esc(i.task)}</td><td class="mono">${esc(i.id)}</td><td>${esc(i.title)}</td><td>${statusTag(i)}</td><td>${i.reasons.map(r => tag("k-chase", r)).join(" ")}</td><td class="mono muted">${when(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}</td></tr>`).join("")}</table></div>`;
+  return `<p class="sub" style="margin:0 0 12px">要负责 agent 补写的事项，按问题分组；「怎么处理」一栏就是要它做的。点一行看详情。</p>`
+    + TIDY_ORDER.map(([k, hint]) => {
+      const l = d.tidy.filter(i => i.tidyKind === k);
+      if (!l.length) return "";
+      return `<section class="grp"><div class="gh"><h2>${esc(l[0].tidyLabel)}</h2><span class="ct">${l.length}</span><span class="hn">${esc(hint)}</span></div>
+        <div class="panel" style="padding:4px 8px"><table class="t"><tr><th>任务</th><th>#</th><th>事项</th><th>现在写的</th><th>问题</th><th>怎么处理</th><th>最后更新</th></tr>${l.map(i => `<tr data-open="${keyOf(i.task, i.id)}"><td class="mono">${esc(i.task)}</td><td class="mono">${esc(i.id)}</td><td>${esc(i.title)}</td><td>${esc(i.status)}</td><td>${i.reasons.map(r => tag("k-chase", r)).join(" ")}</td><td>${esc(i.fix)}</td><td class="mono muted">${when(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}</td></tr>`).join("")}</table></div></section>`;
+    }).join("");
 }
 
 function homeLog(d) {
@@ -319,7 +327,7 @@ function drawer() {
     i.pr && ["PR", link(i.pr)],
     src.length && ["来源", src.map(link).join("<br>")],
     ["更新", `${when(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`],
-    tidy && ["需要整理", tidy.reasons.map(r => tag("k-chase", r)).join(" ")],
+    tidy && ["需要整理", `${tag("k-chase", tidy.tidyLabel)} ${tidy.reasons.map(r => esc(r)).join("；")}<br>${esc(tidy.fix)}`],
   ].filter(Boolean);
   el.innerHTML = `<div class="dr-h"><span class="mono muted">${esc(t.name)} / ${esc(i.id)}</span>${statusTag(i)}<button class="ghost x" data-act="close" title="关闭 (Esc)">×</button></div>
     <div class="dr-b"><h2>${esc(i.title)}</h2>

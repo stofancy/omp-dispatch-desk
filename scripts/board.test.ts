@@ -57,9 +57,9 @@ test("结构化 state 优先于自由文本；等谁从 waiting_on 取，旧数�
 	expect(t?.items.map(i => [i.id, i.waitingOn, i.by ?? ""])).toEqual([["T1", "Bo", "Proj3"], ["T2", "Carlos", ""]]);
 	expect(t?.history.T2.length).toBe(2);
 	const reasons = Object.fromEntries(d.tidy.map(i => [i.id, i.reasons.join("；")]));
-	expect(reasons.T1).toContain("催办已过（2026-11-19）");
-	expect(reasons.T1).toContain("天没更新");
-	expect(reasons.T2).toContain("等别人但没写催办日期");
+	expect(reasons.T1).toBeUndefined(); // 催办已过在「今天该催」，不再算需要整理
+	expect(reasons.T2).toBe("没写催办日期");
+	expect(d.tidy.find(i => i.id === "T2")?.tidyKind).toBe("waitingGap");
 });
 
 test("提问说明：有 asks/<编号>.md 就带上；材料链接只认任务目录下一层的 .md", () => {

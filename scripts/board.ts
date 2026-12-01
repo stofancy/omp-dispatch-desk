@@ -2,7 +2,7 @@
 // 用法：bun scripts/board.ts [端口]，默认 127.0.0.1:8768。只读，不写数据目录。
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { EVENTS, type Ev, GENERAL, type Item, type Review, type Task, foldEvents, isDone, openTasks, tidyItems, today } from "../src/table";
+import { EVENTS, type Ev, GENERAL, type Item, type Review, type State, TIDY_KINDS, type Task, foldEvents, isDone, openTasks, stateOf, tidyItems, today, waitingOn } from "../src/table";
 import { HOME } from "../src/paths";
 
 // 提问的白话说明：<数据目录>/lines/<任务>/asks/<编号>.md，负责 agent 写给 Parker 看；没有就只显示问题本身
@@ -19,23 +19,22 @@ export function docPath(task: string, file: string, root: string = LINES): strin
 	return existsSync(f) ? f : undefined;
 }
 
-// 有结构化 state 的照 state 分类；旧数据只有自由文本 status，按写法粗分，分不出的算进行中
-export type Kind = "you" | "blocked" | "waiting" | "review" | "active" | "done" | "cancelled";
-const KIND_OF_STATE: Record<string, Kind> = { 进行中: "active", 等你: "you", 等别人: "waiting", 卡住: "blocked", 待审查: "review", 完成: "done", 取消: "cancelled" };
+// 照固定状态分类（state 优先，旧数据认 status 开头）；认不出的旧写法按字面粗分，分不出的算进行中（这些会列进「需要整理」）
+export type Kind = "you" | "blocked" | "waiting" | "review" | "active" | "parked" | "done" | "cancelled" | "notours";
+const KIND_OF_STATE: Record<State, Kind> = { 进行中: "active", 等你: "you", 等别人: "waiting", 卡住: "blocked", 待审查: "review", 搁置: "parked", 完成: "done", 取消: "cancelled", 不归我们: "notours" };
+export const isClosedKind = (k: Kind) => k === "done" || k === "cancelled" || k === "notours";
 export function kindOf(status: string, state?: string): Kind {
-	if (state && KIND_OF_STATE[state]) return KIND_OF_STATE[state];
+	const st = stateOf(status, state);
+	if (st) return KIND_OF_STATE[st];
 	const s = status.trim();
-	if (/^(取消|cancelled)/i.test(s)) return "cancelled";
+	if (/^cancelled/i.test(s)) return "cancelled";
 	if (isDone(s)) return "done";
-	if (/卡住|blocked/i.test(s)) return "blocked";
-	if (/等你|要用户定|待你|等 ?Parker/i.test(s)) return "you";
-	if (/待审查|待验收|做完|审查/.test(s)) return "review";
-	if (/等别人|等待|waiting/i.test(s)) return "waiting";
+	if (/blocked/i.test(s)) return "blocked";
+	if (/要用户定|待你|等 ?Parker/i.test(s)) return "you";
+	if (/待验收|做完|审查/.test(s)) return "review";
+	if (/等待|waiting/i.test(s)) return "waiting";
 	return "active";
 }
-
-// 旧数据没有 waiting_on：从「等别人（某某）」的括号里取
-const waitingOf = (i: Item) => i.waiting_on || /^等别人（([^）]+)）/.exec(i.status)?.[1] || "";
 
 const TIMELINE_KINDS: Record<string, true> = { task: true, item: true, decision: true, review: true, ask: true, ask_close: true, action: true, correction: true, inbox: true, unrecorded: true };
 const TIMELINE_MAX = 60;
@@ -44,7 +43,7 @@ const HISTORY_MAX = 50;
 
 const reviewOf = (r?: Review) => (r ? { verdict: r.verdict, by: r.by, at: r.at, evidence: r.evidence, findings: r.findings } : undefined);
 export interface BoardItem { id: string; title: string; status: string; state?: string; kind: Kind; waitingOn: string; next?: string; chase?: string; pr?: string; source?: string; by?: string; updated: string; review?: Review }
-const itemOf = (i: Item): BoardItem => ({ id: i.id, title: i.title, status: i.status, state: i.state, kind: kindOf(i.status, i.state), waitingOn: waitingOf(i), next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: reviewOf(i.review) });
+const itemOf = (i: Item): BoardItem => ({ id: i.id, title: i.title, status: i.status, state: i.state, kind: kindOf(i.status, i.state), waitingOn: waitingOn(i), next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: reviewOf(i.review) });
 // 提问：open 未答；closed 已答或撤回（by=operator 是 Parker 答的）。item 是提问登记时指明的对应事项
 export interface BoardAsk { n: number; line: string; text: string; opened: string; state: "open" | "closed"; item?: string; itemTitle?: string; closed?: string; outcome?: string; by?: string; detail?: string }
 const RECENT_ASKS = 8;
@@ -81,13 +80,13 @@ export function buildBoard(lines: string[], day: string = today()) {
 
 	const taskOf = (t: Task) => {
 		const items = [...(l.items.get(t.name)?.values() ?? [])].map(itemOf);
-		const open = items.filter(i => i.kind !== "done" && i.kind !== "cancelled");
+		const open = items.filter(i => !isClosedKind(i.kind));
 		const counts: Record<string, number> = {};
 		for (const i of items) counts[i.kind] = (counts[i.kind] ?? 0) + 1;
 		const history: Record<string, Ev[]> = {};
 		for (const e of events) if (e.kind === "item" && e.line === t.name) (history[String(e.id)] ??= []).push(e);
 		for (const id in history) history[id] = history[id].slice(-HISTORY_MAX).reverse();
-		const tidy = tidyItems(l, t.name, day).map(x => ({ ...itemOf(x.item), task: t.name, reasons: x.reasons }));
+		const tidy = tidyItems(l, t.name, day).map(x => ({ ...itemOf(x.item), task: t.name, tidyKind: x.kind, tidyLabel: TIDY_KINDS[x.kind], reasons: x.reasons, fix: x.fix }));
 		const missed = l.unrecorded.get(t.name);
 		return {
 			name: t.name,
@@ -116,7 +115,7 @@ export function buildBoard(lines: string[], day: string = today()) {
 	const general = l.tasks.get(GENERAL);
 	const generalOpen = general && [...(l.items.get(GENERAL)?.values() ?? [])].some(i => !isDone(i.status));
 	const tasks = [...openTasks(l), ...(generalOpen ? [general] : [])].map(taskOf).sort((a, b) => b.updated.localeCompare(a.updated));
-	const openItems = tasks.flatMap(t => t.items.filter(i => i.kind !== "done" && i.kind !== "cancelled").map(i => ({ ...i, task: t.name })));
+	const openItems = tasks.flatMap(t => t.items.filter(i => !isClosedKind(i.kind)).map(i => ({ ...i, task: t.name })));
 	const count = (k: Kind) => openItems.filter(i => i.kind === k).length;
 
 	return {

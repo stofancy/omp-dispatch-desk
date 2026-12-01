@@ -2,7 +2,7 @@
 :root{
   --bg:#141517; --bg-2:#181a1c; --panel:#1d1f22; --panel-2:#24262a; --line:#2d3035; --line-2:#3a3d43;
   --ink:#e8e5dc; --ink-2:#b5b1a6; --muted:#7f7c74;
-  --you:#ee9d4a; --blocked:#e5604f; --waiting:#8c9bb5; --review:#a98bd6; --active:#5aa9a2; --done:#62a07a; --cancelled:#62656c; --chase:#e3c15a;
+  --you:#ee9d4a; --blocked:#e5604f; --waiting:#8c9bb5; --review:#a98bd6; --active:#5aa9a2; --done:#62a07a; --cancelled:#62656c; --parked:#7d7f86; --notours:#55585e; --chase:#e3c15a;
   --serif:"Noto Serif SC","Noto Serif CJK SC","Source Han Serif SC","Songti SC","STSong",serif;
   --sans:"Noto Sans SC","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;
   --mono:ui-monospace,"SFMono-Regular","JetBrains Mono",Consolas,"DejaVu Sans Mono","Noto Sans Mono CJK SC",monospace;
@@ -61,7 +61,7 @@ kbd{font:11px var(--mono);color:var(--muted);border:1px solid var(--line-2);bord
 .hint{padding:18px 10px 0;font-size:12px;color:var(--muted)}
 
 /* ---------- 状态色 ---------- */
-.k-you{--c:var(--you)}.k-blocked{--c:var(--blocked)}.k-waiting{--c:var(--waiting)}.k-review{--c:var(--review)}.k-active{--c:var(--active)}.k-done{--c:var(--done)}.k-cancelled{--c:var(--cancelled)}.k-chase{--c:var(--chase)}.k-ask{--c:var(--ink)}
+.k-you{--c:var(--you)}.k-blocked{--c:var(--blocked)}.k-waiting{--c:var(--waiting)}.k-review{--c:var(--review)}.k-active{--c:var(--active)}.k-done{--c:var(--done)}.k-cancelled{--c:var(--cancelled)}.k-parked{--c:var(--parked)}.k-notours{--c:var(--notours)}.k-chase{--c:var(--chase)}.k-ask{--c:var(--ink)}
 .tag{display:inline-flex;align-items:center;gap:4px;font-size:12px;line-height:1.5;padding:0 7px;border-radius:4px;white-space:nowrap;color:var(--c,var(--ink-2));background:color-mix(in srgb,var(--c,#888) 15%,transparent)}
 .tag.plain{background:transparent;border:1px solid var(--line-2);color:var(--muted)}
 .tag.mono{font-family:var(--mono);font-size:11.5px}

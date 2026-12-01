@@ -302,3 +302,12 @@ pre#share{white-space:pre-wrap;font:13px/1.6 var(--mono);background:var(--panel)
 .lk:hover{color:#fff}
 .dr-b .ask>.ah,.dr-b .ask>summary{padding:12px 14px}
 .dr-b .ans{margin:0 14px 12px}
+
+/* 待定栏：按任务合并；结构化字段（背景、选项后果、推荐） */
+.pending .pg{margin-bottom:14px}
+.pending .pg h3{display:flex;gap:8px;align-items:baseline;margin:6px 0 8px;font:700 15px var(--serif)}
+.pending .pg h3 .ct{margin-left:auto}
+.ask .abg{display:block;margin-top:6px;color:var(--ink-2);font-size:14px}
+.ask .aop{margin:6px 0 0;padding-left:20px;font-size:14px}
+.ask .aop li.rec b{text-decoration:underline}
+.ask .arec{display:block;margin-top:4px;font-size:14px}

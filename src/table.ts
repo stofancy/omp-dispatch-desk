@@ -12,7 +12,9 @@ export interface Review { verdict: "pass" | "fail"; by: string; at: string; evid
 export const STATES = ["进行中", "等你", "等别人", "卡住", "待审查", "搁置", "完成", "取消", "不归我们"] as const;
 export type State = (typeof STATES)[number];
 export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; next?: string; chase?: string; pr?: string; source?: string; by?: string; updated: string; review?: Review }
-export interface Ask { n: number; line: string; text: string; opened: string }
+// 提问的结构化字段：背景（读者不看会话也懂）、选项（每项带后果）、推荐和理由。旧数据没有，只有问题本身
+export interface AskOption { option: string; consequence: string }
+export interface Ask { n: number; line: string; text: string; opened: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }
 export interface Correction extends Ask { rule?: string; ask?: number } // ask：规则提议登记成的那个提问的编号
 export interface Task {
 	name: string;
@@ -195,10 +197,21 @@ function fold(l: Table, ev: Ev): void {
 			if (String(ev.by ?? "").split(".")[0] === l.unrecorded.get(line)?.agent) l.unrecorded.delete(line);
 			break;
 		}
-		case "ask":
-			l.asks.set(Number(ev.n), { n: Number(ev.n), line, text: String(ev.text), opened: ev.ts });
+		case "ask": {
+			const options = Array.isArray(ev.options) ? (ev.options as AskOption[]).filter(o => o && typeof o.option === "string").map(o => ({ option: o.option, consequence: String(o.consequence ?? "") })) : undefined;
+			l.asks.set(Number(ev.n), {
+				n: Number(ev.n),
+				line,
+				text: String(ev.text),
+				opened: ev.ts,
+				...(typeof ev.background === "string" ? { background: ev.background } : {}),
+				...(options?.length ? { options } : {}),
+				...(typeof ev.recommend === "string" ? { recommend: ev.recommend } : {}),
+				...(typeof ev.why === "string" ? { why: ev.why } : {}),
+			});
 			l.lastAsk = Math.max(l.lastAsk, Number(ev.n));
 			break;
+		}
 		case "ask_close":
 			l.asks.delete(Number(ev.n));
 			break;
@@ -253,17 +266,33 @@ export function openTasks(l: Table): Task[] {
 	return [...l.tasks.values()].filter(t => t.name !== GENERAL && !isDone(t.status) && (t.recorded || [...(l.items.get(t.name)?.values() ?? [])].some(i => !isDone(i.status))));
 }
 
+// 待定：未关的提问按任务合并（任务按最早一件提问的先后，任务内按编号）。输入框上方的卡片和看板的「待定」栏都用它
+export interface PendingGroup { task: string; title: string; asks: Ask[] }
+export function pendingByTask(l: Table): PendingGroup[] {
+	const groups = new Map<string, PendingGroup>();
+	for (const a of [...l.asks.values()].sort((x, y) => x.n - y.n)) {
+		let g = groups.get(a.line);
+		if (!g) groups.set(a.line, (g = { task: a.line, title: l.tasks.get(a.line)?.title ?? "", asks: [] }));
+		g.asks.push(a);
+	}
+	return [...groups.values()];
+}
+
 const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 
 // 子代理的名字对应哪个未完成任务：比较任务登记的负责 agent；旧任务没登记的，按名字比较任务名（PROJ-123 ↔ Proj123）。
+// 都对不上时去掉 omp 同名重派加的 -N 后缀再比一次（Proj123-2 → Proj123）：万一还是派出了带后缀的，规矩和任务卡照样给它。
 // 对不上或有歧义返回 undefined
+export const baseName = (name: string) => name.replace(/-\d+$/, "");
 export function taskOfAgent(l: Table, name: string): Task | undefined {
 	if (!name) return undefined;
 	const open = openTasks(l);
 	const exact = open.filter(t => t.agent === name);
 	if (exact.length) return exact.length === 1 ? exact[0] : undefined;
 	const legacy = open.filter(t => !t.agent && squash(t.name) === squash(name));
-	return legacy.length === 1 ? legacy[0] : undefined;
+	if (legacy.length) return legacy.length === 1 ? legacy[0] : undefined;
+	const base = baseName(name);
+	return base !== name ? taskOfAgent(l, base) : undefined;
 }
 
 // 审查者的名字是「负责 agent 的名字 + Review」，再审时后面加序号（Proj123Review、Proj123Review2；同名重派时 omp 会加成 Proj123Review-2）。

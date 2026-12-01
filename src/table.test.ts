@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { agentTaken, checkItemState, isDone, tidyItems, doneBlocker, foldEvents, isReviewerName, needsReview, openTasks, taskOfAgent, taskOfReviewer } from "./table";
+import { agentTaken, checkItemState, isDone, tidyItems, doneBlocker, foldEvents, isReviewerName, needsReview, openTasks, pendingByTask, taskOfAgent, taskOfReviewer } from "./table";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -203,4 +203,28 @@ test("补催办日期时把括号里的等谁记进 waiting_on；只改 chase �
 	const doing = foldEvents([ev("item", "P", { id: "T1", state: "进行中", chase: "2026-12-05" })]).items.get("P")?.get("T1");
 	expect(checkItemState({ chase: "  " }, doing)).toEqual({ chase: "" });
 	expect(checkItemState({ chase: " 2026-12-09 " }, item)).toMatchObject({ chase: "2026-12-09" });
+});
+
+test("负责 agent 名字带 omp 同名重派的 -N 后缀：精确对不上时去掉后缀再认；登记名本身带后缀的照样精确认", () => {
+	const l = foldEvents([ev("task", "A", { agent: "Cnp1168Owner", done_when: "x" }), ev("task", "B", { agent: "Fix-2", done_when: "x" })]);
+	expect(taskOfAgent(l, "Cnp1168Owner-2")?.name).toBe("A");
+	expect(taskOfAgent(l, "Cnp1168Owner-13")?.name).toBe("A");
+	expect(taskOfAgent(l, "Fix-2")?.name).toBe("B");
+	expect(taskOfAgent(l, "Other-2")).toBeUndefined();
+	expect(taskOfReviewer(l, "Cnp1168OwnerReview-2")?.name).toBe("A");
+});
+
+test("待定按任务合并：任务按最早一件提问排，任务内按编号；结构化字段折进提问，关掉的不在", () => {
+	const opts = [{ option: "做", consequence: "上线" }, { option: "不做", consequence: "不上线" }];
+	const l = foldEvents([
+		ev("task", "A", { agent: "TaskA", title: "甲", done_when: "x" }),
+		ev("ask", "B", { n: 1, text: "b1" }),
+		ev("ask", "A", { n: 2, text: "a2", background: "背景", options: opts, recommend: "做", why: "快" }),
+		ev("ask", "B", { n: 3, text: "b3" }),
+		ev("ask", "A", { n: 4, text: "a4" }),
+		ev("ask_close", "A", { n: 4 }),
+	]);
+	const g = pendingByTask(l);
+	expect(g.map(x => [x.task, x.title, x.asks.map(a => a.n)])).toEqual([["B", "", [1, 3]], ["A", "甲", [2]]]);
+	expect(g[1].asks[0]).toMatchObject({ background: "背景", options: opts, recommend: "做", why: "快" });
 });

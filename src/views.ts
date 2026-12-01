@@ -208,6 +208,20 @@ export function taskCard(t: Task, l?: Table): string {
 	].join("\n");
 }
 
+// 交接包：原来的负责 agent 会话没了（文件被删、换了主会话），只能新派时注入给新的那个。
+// 任务卡已经在前面；这里补这个任务已定的事、最近 30 条动作，并指明原来那个的记录在哪（还读得到就先读它最后一次交回）
+export function handoff(t: Task, l: Table, now: string): string {
+	const decided = l.decisions.filter(d => d.line === t.name).slice(-15);
+	const acts = l.actions.filter(a => a.line === t.name).slice(-30);
+	return [
+		`<handoff task="${t.name}" from="${t.agent}">`,
+		`你（${now}）接手 ${t.name}：之前的负责 agent 是 ${t.agent}，它的会话已经续不上了。先读 history://${t.agent}（读得到的话），找它最后一次交回；读不到就以下面的记录和看板 ${join(VIEWS, fileOf(t.name))} 为准，不凭空补。你第一次记任务表时，程序把登记的负责 agent 改成你。`,
+		...(decided.length ? ["已定的事：", ...decided.map(d => `- ${String(d.date ?? d.ts.slice(0, 10))}：${tail(String(d.text), 200)}`)] : []),
+		...(acts.length ? ["最近动作（远端写入先核对实际状态再决定要不要重做）：", ...acts.map(a => `- ${describeAction(l, a, false)}`)] : []),
+		"</handoff>",
+	].join("\n");
+}
+
 // 登记提问时给模型看：这个任务已经定过什么、还有哪些没答的提问，免得把定过的事再问一遍
 export function decidedFor(l: Table, task: string, exceptAsk: number): string {
 	const decisions = l.decisions.filter(d => d.line === task).slice(-15);

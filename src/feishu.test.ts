@@ -57,7 +57,7 @@ test("飞书输入按账号认领、沿用输入记账，只回飞书触发的�
 			const fire = (event, data) => handlers.get(event)(data, ctx);
 			const prepare = prompt => fire("before_agent_start", { prompt, reason: "prompt" });
 			const finish = (text, content = [{ type: "text", text }]) => fire("message_end", { message: { role: "assistant", content } });
-			const ask = text => tools.get("tasktable_ask").execute("id", { action: "open", checked: "任务表没有决定", text }, undefined, undefined, ctx);
+			const ask = text => tools.get("tasktable_ask").execute("id", { action: "open", checked: "任务表没有决定", text, background: "示例背景", options: [{ option: "做", consequence: "上线" }, { option: "不做", consequence: "不上线" }], recommend: "做", why: "示例理由" }, undefined, undefined, ctx);
 			await fire("session_start", {});
 			await ask("上线");
 			await ask("删除");

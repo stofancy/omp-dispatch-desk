@@ -24,7 +24,7 @@ import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow, readReviewing } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type Ev, GENERAL, STATES, type Table, agentTaken, append, doneBlocker, isReviewerName, logError, needsReview, openTasks, readTable, taskOfAgent, taskOfReviewer, today } from "./table";
+import { type Ev, GENERAL, STATES, type Table, agentTaken, append, checkItemState, doneBlocker, isReviewerName, logError, needsReview, openTasks, readTable, taskOfAgent, taskOfReviewer, today } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, renderViews, since, snapshot, taskCard } from "./views";

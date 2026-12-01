@@ -12,14 +12,14 @@ import { type Fault, faults, readHealth } from "./health";
 import { HEADS, HELD, PLUGIN_ROOT, REVIEWING, WATCH_PLAN } from "./paths";
 import { settings } from "./rules";
 import { hasFeishu, readConfig } from "./setup";
-import { type Table, logError, openItems, openTasks, ownerOfReviewer, readTable, taskOfReviewer, writeAtomic } from "./table";
+import { type PendingGroup, type Table, logError, openItems, openTasks, ownerOfReviewer, pendingByTask, readTable, taskOfReviewer, writeAtomic } from "./table";
 import type { Monitoring } from "./views";
 import { type Sources, observed, watchPlan } from "./watch";
 
 const WIDGET_KEY = "dispatch-desk";
 const HELD_GRACE_MS = 15_000; // 子代理写完交回后这么久 omp 还没送，就由程序送
 const HEADS_KEPT = 400;
-const ASKS_SHOWN = 4;
+const ASK_CARD_MAX = 6; // 卡片最多画几件，其余看看板
 const STAMP_EVERY_MS = 60_000;
 
 // 插件自己的代码和自带的规则算一个指纹（测试文件不算）。进程启动时记下；之后对不上，就是磁盘上的插件已经更新、这个进程还在跑旧的
@@ -55,8 +55,9 @@ export function readReviewing(session: string | undefined): Reviewing {
 }
 
 interface Job { id: string; type?: string; agentId?: string; startTime?: number }
+interface Rows { render(width: number): string[] }
 interface Ui {
-	setWidget?(key: string, lines: string[] | undefined, options?: { placement: "aboveEditor" | "belowEditor" }): void;
+	setWidget?(key: string, content: string[] | (() => Rows) | undefined, options?: { placement: "aboveEditor" | "belowEditor" }): void;
 	rerenderMessage?(timestamp: number): void;
 }
 interface Message { customType: string; content: string; display: boolean; attribution: "agent" }
@@ -78,6 +79,53 @@ function clipTo(s: string, max: number): string {
 }
 const minutes = (ms: number) => Math.max(0, Math.round(ms / 60_000));
 const span = (min: number) => (min < 60 ? `${min} 分钟` : `${Math.floor(min / 60)} 小时${min % 60 ? ` ${min % 60} 分` : ""}`);
+
+// 按宽度折行（按显示宽度，中文算两格）
+function wrap(s: string, max: number): string[] {
+	const out: string[] = [];
+	let rest = s;
+	while (width(rest) > max) {
+		let cut = rest.length;
+		while (cut > 1 && width(rest.slice(0, cut)) > max) cut--;
+		out.push(rest.slice(0, cut));
+		rest = rest.slice(cut);
+	}
+	out.push(rest);
+	return out;
+}
+
+// 输入框上方的待定卡片：未关的提问按任务合并，每件由登记时的字段直接拼出（背景、选项和后果、推荐和理由），不靠模型复述。
+// 看板的「待定」栏用同一份数据（pendingByTask）
+export function askCards(groups: PendingGroup[], cols: number): string[] {
+	if (!groups.length) return [];
+	const w = Math.max(20, cols - 1);
+	const total = groups.reduce((n, g) => n + g.asks.length, 0);
+	const first = groups[0].asks[0];
+	const out = [clipTo(`⏳ 待你定 ${total} 件 · 回复「编号 选项」，如「${first.n} ${first.recommend ?? first.options?.[0]?.option ?? "做"}」`, w)];
+	const indent = (prefix: string, text: string, lines = 3) => {
+		const room = Math.max(10, w - width(prefix));
+		const body = wrap(text.replace(/\s+/g, " "), room);
+		const kept = body.slice(0, lines);
+		if (body.length > lines) kept[lines - 1] = clipTo(`${kept[lines - 1]}…`, room);
+		return kept.map((s, i) => `${i ? " ".repeat(width(prefix)) : prefix}${s}`);
+	};
+	let drawn = 0;
+	for (const g of groups) {
+		if (drawn >= ASK_CARD_MAX) break;
+		out.push(clipTo(`┌ ${g.task}${g.title ? ` ${g.title}` : ""} · ${g.asks.length} 件`, w));
+		for (const a of g.asks) {
+			if (drawn >= ASK_CARD_MAX) break;
+			drawn++;
+			out.push(...indent(`│ #${a.n} `, a.text, 2));
+			if (a.background) out.push(...indent("│    背景：", a.background));
+			for (const o of a.options ?? []) out.push(...indent(`│    ${o.option === a.recommend ? "★" : "·"} ${o.option} → `, o.consequence, 2));
+			if (a.recommend) out.push(...indent("│    推荐：", `${a.recommend}${a.why ? `（${a.why}）` : ""}`, 2));
+		}
+		out.push("└");
+	}
+	if (total > drawn) out.push(`   … 还有 ${total - drawn} 件，见看板「待定」`);
+	return out;
+}
 
 // 插件自己送进会话的消息（外部消息、被压着的交回、久未交回）在屏幕上画成一行；展开（omp 的展开键）才显示给模型看的原文。
 // omp 的界面组件只要求有 render(宽度)，这里不依赖它的组件库
@@ -181,22 +229,18 @@ export function createScreen(deps: ScreenDeps) {
 	let shown = "";
 	const widget = (ui: Ui, jobs: Job[]) => {
 		const l = readTable();
-		const max = cols() - 4;
-		const lines: string[] = [];
-		const asks = [...l.asks.values()].sort((a, b) => a.n - b.n);
-		if (asks.length) {
-			lines.push(`⏳ 等你定 ${asks.length} 件`);
-			for (const a of asks.slice(0, ASKS_SHOWN)) lines.push(clipTo(`   ${a.n}  ${a.line} · ${a.text.replace(/\s+/g, " ")}`, max));
-			if (asks.length > ASKS_SHOWN) lines.push(`   … 还有 ${asks.length - ASKS_SHOWN} 件`);
-		}
+		const tail: string[] = [];
 		const busy = jobs.map(j => describe(l, j)).filter((s): s is string => !!s);
-		if (busy.length) lines.push(clipTo(`🏃 在跑：${busy.join("；")}`, max));
-		if (current.length) lines.push(clipTo(`⚠️ ${current.map(f => f.text).join("；")}`, max));
-		if (stale) lines.push("🔄 插件已更新：重启会话（omp -c）后生效");
-		const next = lines.join("\n");
+		if (busy.length) tail.push(`🏃 在跑：${busy.join("；")}`);
+		if (current.length) tail.push(`⚠️ ${current.map(f => f.text).join("；")}`);
+		if (stale) tail.push("🔄 插件已更新：重启会话（omp -c）后生效");
+		const groups = pendingByTask(l);
+		const next = JSON.stringify([groups, tail]);
 		if (next === shown) return;
 		shown = next;
-		ui.setWidget?.(WIDGET_KEY, lines.length ? lines : undefined, { placement: "aboveEditor" });
+		if (!groups.length && !tail.length) return ui.setWidget?.(WIDGET_KEY, undefined, { placement: "aboveEditor" });
+		// 画成行对象：按实际宽度折行，不受字符串数组 10 行的限制
+		ui.setWidget?.(WIDGET_KEY, () => ({ render: (w: number) => [...askCards(groups, w), ...tail.map(s => clipTo(s, Math.max(20, w - 1)))] }), { placement: "aboveEditor" });
 	};
 
 	const stepOf = (agent: string): Step | undefined => {

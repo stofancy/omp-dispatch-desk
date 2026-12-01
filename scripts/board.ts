@@ -2,7 +2,7 @@
 // 用法：bun scripts/board.ts [端口]，默认 127.0.0.1:8768。只读，不写数据目录。
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { EVENTS, type Ev, GENERAL, type Item, type Review, type State, TIDY_KINDS, type Task, foldEvents, isDone, openTasks, stateOf, tidyItems, today, waitingOn } from "../src/table";
+import { type AskOption, EVENTS, type Ev, GENERAL, type Item, type Review, type State, TIDY_KINDS, type Task, foldEvents, isDone, openTasks, pendingByTask, stateOf, tidyItems, today, waitingOn } from "../src/table";
 import { HOME } from "../src/paths";
 
 // 提问的白话说明：<数据目录>/lines/<任务>/asks/<编号>.md，负责 agent 写给 Parker 看；没有就只显示问题本身
@@ -45,7 +45,7 @@ const reviewOf = (r?: Review) => (r ? { verdict: r.verdict, by: r.by, at: r.at, 
 export interface BoardItem { id: string; title: string; status: string; state?: string; kind: Kind; waitingOn: string; next?: string; chase?: string; pr?: string; source?: string; by?: string; updated: string; review?: Review }
 const itemOf = (i: Item): BoardItem => ({ id: i.id, title: i.title, status: i.status, state: i.state, kind: kindOf(i.status, i.state), waitingOn: waitingOn(i), next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: reviewOf(i.review) });
 // 提问：open 未答；closed 已答或撤回（by=operator 是 Parker 答的）。item 是提问登记时指明的对应事项
-export interface BoardAsk { n: number; line: string; text: string; opened: string; state: "open" | "closed"; item?: string; itemTitle?: string; closed?: string; outcome?: string; by?: string; detail?: string }
+export interface BoardAsk { n: number; line: string; text: string; opened: string; state: "open" | "closed"; item?: string; itemTitle?: string; closed?: string; outcome?: string; by?: string; detail?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }
 const RECENT_ASKS = 8;
 
 function parse(lines: string[]): Ev[] {
@@ -69,7 +69,11 @@ export function buildBoard(lines: string[], day: string = today()) {
 	const askLog = new Map<number, BoardAsk>();
 	for (const e of events) {
 		const n = Number(e.n);
-		if (e.kind === "ask" && e.line) askLog.set(n, { n, line: e.line, text: String(e.text ?? ""), opened: e.ts, state: "open", ...(typeof e.item === "string" && e.item ? { item: e.item } : {}) });
+		if (e.kind === "ask" && e.line) {
+			const a = l.asks.get(n);
+			const fields = a && a.line === e.line ? { background: a.background, options: a.options, recommend: a.recommend, why: a.why } : {};
+			askLog.set(n, { n, line: e.line, text: String(e.text ?? ""), opened: e.ts, state: "open", ...(typeof e.item === "string" && e.item ? { item: e.item } : {}), ...fields });
+		}
 		else if (e.kind === "ask_close" && askLog.has(n)) Object.assign(askLog.get(n) as BoardAsk, { state: "closed", closed: e.ts, outcome: String(e.outcome ?? ""), by: String(e.by ?? "") });
 	}
 	for (const a of askLog.values()) {
@@ -132,6 +136,8 @@ export function buildBoard(lines: string[], day: string = today()) {
 			asks: l.asks.size,
 		},
 		asks: [...l.asks.values()].sort((a, b) => a.n - b.n).map(a => ({ ...(askLog.get(a.n) ?? { ...a, state: "open" as const }), detail: askDetail(a.line, a.n) })),
+		// 待定栏：和 omp 输入框上方的卡片同源（pendingByTask），按任务合并
+		pending: pendingByTask(l).map(g => ({ ...g, asks: g.asks.map(a => ({ ...(askLog.get(a.n) ?? { ...a, state: "open" as const }), detail: askDetail(a.line, a.n) })) })),
 		answered: allAsks.filter(a => a.state === "closed").sort((a, b) => (b.closed ?? "").localeCompare(a.closed ?? "")).slice(0, RECENT_ASKS),
 		attention: openItems.filter(i => i.kind === "you" || i.kind === "blocked" || (i.chase && i.chase <= day)),
 		tidy: tasks.flatMap(t => t.tidy),

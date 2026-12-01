@@ -105,13 +105,20 @@ function askCard(a) {
   const closed = a.state === "closed";
   const ans = closed ? `<div class="ans"><span class="by">${byWho(a)} · ${when(a.closed)}</span>${a.outcome ? esc(a.outcome) : '<span class="muted">（没写答复）</span>'}</div>` : "";
   const meta = `<span class="am"><span>#${a.n}${closed ? "" : " · 回复时用这个编号"}</span><span>提出于 ${when(a.opened)}</span>${askFor(a)}${a.item && a.itemTitle ? `<a href="#/t/${enc(a.line)}">${esc(a.line)}</a>` : ""}${a.detail ? '<span class="go"></span>' : ""}</span>`;
-  const head = `<span class="aq">${esc(a.text)}</span>${meta}`;
+  const opts = (a.options ?? []).map(o => `<li${o.option === a.recommend ? ' class="rec"' : ""}><b>${esc(o.option)}</b> → ${esc(o.consequence)}${o.option === a.recommend ? " <span class=\"tag\">推荐</span>" : ""}</li>`).join("");
+  const fields = (a.background ? `<span class="abg">背景：${esc(a.background)}</span>` : "") + (opts ? `<ul class="aop">${opts}</ul>` : "") + (a.recommend ? `<span class="arec">推荐：${esc(a.recommend)}${a.why ? `（${esc(a.why)}）` : ""}</span>` : "");
+  const head = `<span class="aq">${esc(a.text)}</span>${fields}${meta}`;
   const cls = closed ? "ask closed" : "ask";
   if (!a.detail) return `<div class="${cls}"><div class="ah">${head}</div>${ans}</div>`;
   const open = gopen.has(`ask${a.n}`) ? gopen.get(`ask${a.n}`) : !closed;
   return `<details class="${cls}" data-g="ask${a.n}"${open ? " open" : ""}><summary>${head}</summary>${ans}<div class="ask-body">${md(a.detail, a.line)}</div></details>`;
 }
-const asksBlock = list => (list.length ? `<section class="grp pri k-ask"><div class="gh"><h2>待我决定</h2><span class="ct">${list.length}</span><span class="hn">回复对应编号即可</span></div><div class="asks">${list.map(askCard).join("")}</div></section>` : "");
+// 待定栏：和 omp 输入框上方的卡片同源，按任务合并
+const pendingBlock = groups => {
+  const n = groups.reduce((s, g) => s + g.asks.length, 0);
+  if (!n) return "";
+  return `<section class="grp pri k-ask pending"><div class="gh"><h2>待定</h2><span class="ct">${n}</span><span class="hn">回复「编号 选项」即可；和 omp 输入框上方的卡片同一份</span></div>${groups.map(g => `<div class="pg"><h3><a href="#/t/${enc(g.task)}">${esc(g.task)}</a>${g.title ? ` <span class="muted">${esc(g.title)}</span>` : ""}<span class="ct">${g.asks.length}</span></h3><div class="asks">${g.asks.map(askCard).join("")}</div></div>`).join("")}</section>`;
+};
 const answeredBlock = list => {
   if (!list.length) return "";
   const open = gopen.has("answered") ? gopen.get("answered") : true;
@@ -150,7 +157,7 @@ function homeTodo(d) {
     const r = items.filter(hit).sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)) || byUrgency(a, b));
     return chips + (r.length ? `<section class="grp"><div class="gh"><h2>搜索结果</h2><span class="ct">${r.length}</span><span class="hn">含已关闭事项</span></div>${r.map(i => row(i)).join("")}</section>` : `<p class="empty">没有匹配「${esc(q)}」的事项</p>`);
   }
-  if (view === "ask") return chips + (d.asks.length ? asksBlock(d.asks) : `<p class="empty">没有待决定的问题</p>`) + answeredBlock(d.answered);
+  if (view === "ask") return chips + (d.asks.length ? pendingBlock(d.pending) : `<p class="empty">没有待决定的问题</p>`) + answeredBlock(d.answered);
   if (view !== "all") {
     const list = view === "chase" ? open.filter(due).sort(byUrgency) : open.filter(i => i.kind === view).sort(byUrgency);
     return chips + (list.length ? `<section class="grp">${list.map(i => row(i)).join("")}</section>` : `<p class="empty">这一类现在没有事项<button class="f" data-view="all">看全部</button></p>`) + answeredBlock(d.answered);
@@ -159,7 +166,7 @@ function homeTodo(d) {
   const take = p => open.filter(i => !used.has(i) && p(i)).map(i => (used.add(i), i));
   const blocked = take(i => i.kind === "blocked"), you = take(i => i.kind === "you"), chase = take(due).sort(byUrgency);
   const review = take(i => i.kind === "review"), waiting = take(i => i.kind === "waiting").sort(byUrgency), parked = take(i => i.kind === "parked"), active = take(() => true);
-  return chips + asksBlock(d.asks) + answeredBlock(d.answered)
+  return chips + pendingBlock(d.pending) + answeredBlock(d.answered)
     + group("blocked", "blocked", "卡住", "不动就一直卡着", blocked, { pri: true })
     + group("you", "you", "等我", "只有你能往下推", you.sort(byUrgency), { pri: true, status: false })
     + group("chase", "chase", "今天该催", "催办日已到，等别人的事", chase, { pri: true, rowK: "chase" })

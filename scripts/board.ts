@@ -240,6 +240,7 @@ export function buildBoard(lines: string[], day: string = today()) {
 			files: taskFiles(t.name, items),
 			links: items.flatMap(i => i.artifacts.filter(a => a.url).map(a => ({ ...a, item: i.id }))),
 			closed: isDone(t.status),
+			daily: t.name === GENERAL,
 			unrecorded: missed ? { at: missed.ts, agent: String(missed.agent ?? ""), handback: String(missed.handback ?? "") } : undefined,
 		};
 	};
@@ -271,7 +272,7 @@ export function buildBoard(lines: string[], day: string = today()) {
 		tidy: tasks.flatMap(t => t.tidy),
 		tasks,
 		// 已完成、已取消的任务整份带上：总览「已完成」卡片从这里进，详情页和进行中的任务同一个
-		archive: [...l.tasks.values()].filter(t => t.name !== GENERAL && isDone(t.status)).map(taskOf).sort((a, b) => b.updated.localeCompare(a.updated)),
+		archive: [...l.tasks.values()].filter(t => (t.name === GENERAL ? !generalOpen && !!l.items.get(GENERAL)?.size : isDone(t.status))).map(taskOf).sort((a, b) => b.updated.localeCompare(a.updated)),
 		closed: [...l.tasks.values()].filter(t => t.name !== GENERAL && isDone(t.status)).map(t => ({ name: t.name, title: t.title, status: t.status, updated: last.get(t.name) ?? "" })).sort((a, b) => b.updated.localeCompare(a.updated)),
 		actions: l.actions.filter(a => a.kind === "action").slice(-ACTIONS_MAX).reverse(),
 	};

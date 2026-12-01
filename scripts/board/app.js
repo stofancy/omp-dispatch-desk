@@ -32,7 +32,10 @@ function index(d) {
   return m;
 }
 const everyTask = d => [...d.tasks, ...d.archive];
-const allItems = d => everyTask(d).flatMap(t => t.items.map(i => ({ ...i, task: t.name })));
+const itemsOf = ts => ts.flatMap(t => t.items.map(i => ({ ...i, task: t.name })));
+const allItems = d => itemsOf(d.tasks); // 待办和计数只看未关闭的任务：取消的任务里还标着「等你」的事项不算
+const everyItem = d => itemsOf(everyTask(d)); // 搜索和「已完成」回看读全量
+const closedTasks = d => d.archive.filter(t => !t.daily); // 「日常」不是项目，关了最后一项也不算已关闭任务
 const due = i => !!i.chase && i.chase <= data.today && isOpen(i);
 const days = (a, b) => Math.round((new Date(a) - new Date(b)) / 864e5);
 const dueText = i => {
@@ -231,7 +234,7 @@ const answeredBlock = list => {
 };
 
 // ---------- 总览 ----------
-const doneCount = d => allItems(d).filter(i => !isOpen(i)).length;
+const doneCount = d => everyItem(d).filter(i => !isOpen(i)).length;
 const VIEWS = [["all", "全部"], ["ask", "待决定"], ["you", "等你"], ["blocked", "卡住"], ["chase", "今天该催"], ["waiting", "等别人"], ["review", "待审查"], ["active", "进行中"], ["done", "已完成"]];
 function viewCount(v, items) {
   return v === "done" ? doneCount(data) : v === "all" ? items.length : v === "ask" ? data.asks.length : v === "chase" ? items.filter(due).length : items.filter(i => i.kind === v).length;
@@ -251,24 +254,24 @@ function homeTop(d) {
       ${tile("you", s.you, "等我", "事项在等你", "you")}
       ${tile("blocked", s.blocked, "卡住", "没人能往下走", "blocked")}
       ${tile("chase", s.chaseDue, "今天该催", "催办日已到", "chase")}
-      ${tile("done", doneCount(d), "已完成", `${d.archive.length} 个任务已关闭 · 点开回看`, "done")}
+      ${tile("done", doneCount(d), "已完成", `${closedTasks(d).length} 个任务已关闭 · 点开回看`, "done")}
     </div>
     <nav class="tabs">${tabs.map(([k, n, c]) => `<a href="#/${k === "todo" ? "" : k}" class="${rt.tab === k ? "cur" : ""}">${n}${c !== "" ? `<small>${c}</small>` : ""}</a>`).join("")}</nav></div>`;
 }
 
 // 已完成：关闭的任务（点进去是只读存档）和所有已完成、已取消的事项，新的在前，按任务分组
 function homeDone(d) {
-  const closedItems = allItems(d).filter(i => !isOpen(i)).sort((a, b) => b.updated.localeCompare(a.updated));
-  const tasks = d.archive.map(t => `<a class="dtask" href="#/t/${enc(t.name)}"><span class="nm">${esc(t.name)}</span><span class="ti">${esc(t.title || "")}</span><span class="muted mono">${esc(t.status)} · ${when(t.updated)} · ${t.items.length} 项${artCount(t) ? ` · 产物 ${artCount(t)}` : ""}</span></a>`).join("");
+  const closedItems = everyItem(d).filter(i => !isOpen(i)).sort((a, b) => b.updated.localeCompare(a.updated));
+  const tasks = closedTasks(d).map(t => `<a class="dtask" href="#/t/${enc(t.name)}"><span class="nm">${esc(t.name)}</span><span class="ti">${esc(t.title || "")}</span><span class="muted mono">${esc(t.status)} · ${when(t.updated)} · ${t.items.length} 项${artCount(t) ? ` · 产物 ${artCount(t)}` : ""}</span></a>`).join("");
   const by = new Map();
   for (const i of closedItems) (by.get(i.task) ?? by.set(i.task, []).get(i.task)).push(i);
-  return `<section class="grp"><div class="gh"><h2>已关闭的任务</h2><span class="ct">${d.archive.length}</span><span class="hn">完成或取消；进去看事项、产物和时间线</span></div>${tasks || '<p class="empty">还没有关闭的任务</p>'}</section>`
+  return `<section class="grp"><div class="gh"><h2>已关闭的任务</h2><span class="ct">${closedTasks(d).length}</span><span class="hn">完成或取消；进去看事项、产物和时间线</span></div>${tasks || '<p class="empty">还没有关闭的任务</p>'}</section>`
     + `<section class="grp"><div class="gh"><h2>已完成和取消的事项</h2><span class="ct">${closedItems.length}</span><span class="hn">点一行看详情和产物</span></div>${[...by].map(([n, l]) => `<details class="tg-grp" ${gopen.get(`d:${n}`) ?? l.length <= 6 ? "open" : ""} data-g="d:${esc(n)}"><summary><a href="#/t/${enc(n)}">${esc(n)}</a> <small class="muted">${l.length}</small></summary>${l.map(i => row(i, { task: false })).join("")}</details>`).join("") || '<p class="empty">还没有关闭的事项</p>'}</section>`;
 }
 
 function homeTodo(d) {
-  const items = allItems(d);
-  const open = items.filter(isOpen);
+  const items = q ? everyItem(d) : allItems(d);
+  const open = allItems(d).filter(isOpen);
   const chips = `<div class="bar">${VIEWS.map(([v, n]) => `<button class="f${view === v ? " on" : ""}" data-view="${v}">${n}<small>${viewCount(v, open)}</small></button>`).join("")}${q ? `<button class="f clear" data-act="clearq">搜索「${esc(q)}」× </button>` : ""}</div>`;
   if (q) {
     const r = items.filter(hit).sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)) || byUrgency(a, b));
@@ -407,7 +410,7 @@ function shareText(t, today) {
   return lines.join("\n");
 }
 function summary(d) {
-  const t = d.tasks.find(x => x.name === rt.task);
+  const t = everyTask(d).find(x => x.name === rt.task);
   if (!t) return `<div class="shotpage"><p class="err">没有未关闭的任务「${esc(rt.task)}」。</p><p><a href="#/">回总览</a></p></div>`;
   const open = t.items.filter(isOpen);
   return `<div class="shotpage"><div class="shot">
@@ -568,7 +571,7 @@ const mmLoad = () => (mmLib ??= new Promise((ok, no) => {
 async function paintMaps() {
   for (const el of $$(".mm[data-mm]")) {
     const id = el.dataset.mm;
-    const b = id === "global" ? globalMap(data) : taskMap(data.tasks.find(t => t.name === id.slice(5)) ?? { name: "", items: [], progress: {}, counts: {} });
+    const b = id === "global" ? globalMap(data) : taskMap(everyTask(data).find(t => t.name === id.slice(5)) ?? { name: "", items: [], progress: {}, counts: {} });
     let hit = mmCache.get(b.code);
     if (!hit) {
       try {

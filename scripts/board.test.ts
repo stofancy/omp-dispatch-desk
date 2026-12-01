@@ -169,3 +169,19 @@ test("提问全记录：已答的带答复和对应事项，开着的进 asks，
 	expect(d.answered.map(a => [a.n, a.outcome, a.by, a.item, a.itemTitle])).toEqual([[1, "选 A", "operator", "T1", "改代码"]]);
 	expect(d.tasks[0].askLog.map(a => [a.n, a.state])).toEqual([[2, "open"], [1, "closed"]]);
 });
+
+test("归档：取消的任务和关掉最后一项的「日常」都能在 archive 里回看，且不进未关闭的任务", () => {
+	const d = buildBoard([
+		ev("task", "C-1", { title: "x", agent: "C1", done_when: "x" }),
+		ev("item", "C-1", { id: "T1", title: "等你的", state: "等你", artifacts_add: ["https://x.io/a"] }),
+		ev("task", "C-1", { status: "取消" }),
+		ev("item", "日常", { id: "D1", title: "小事", state: "完成" }),
+	], "2026-12-01");
+	expect(d.tasks.map(t => t.name)).not.toContain("C-1");
+	expect(d.tasks.map(t => t.name)).not.toContain("日常");
+	expect(d.summary.you).toBe(0);
+	expect(d.archive.map(t => t.name).sort()).toEqual(["C-1", "日常"]);
+	expect(d.archive.find(t => t.name === "日常")?.daily).toBe(true);
+	expect(d.archive.find(t => t.name === "C-1")?.daily).toBe(false);
+	expect(d.archive.find(t => t.name === "C-1")?.links[0]?.url).toBe("https://x.io/a");
+});

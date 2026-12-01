@@ -85,6 +85,8 @@ test("任务文件：只开数据目录里的普通文件；越界、点开头�
 	writeFileSync(join(root, "lines", "P", "asks", "1.md"), "x");
 	writeFileSync(join(root, "lines", "P", ".git", "config"), "x");
 	writeFileSync(join(root, "lines", "P", "run.bin"), "x");
+	writeFileSync(join(root, "lines", "P", "summary.md.bak-20261201"), "old");
+	writeFileSync(join(root, "lines", "P", "crontab.bak.orig"), "old");
 	writeFileSync(join(root, "config.json"), "{}");
 	writeFileSync(join(tmp, "secret.md"), "secret");
 	symlinkSync(join(tmp, "secret.md"), join(root, "lines", "P", "link.md"));

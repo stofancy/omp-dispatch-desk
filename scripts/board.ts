@@ -47,7 +47,9 @@ export function mentionedFiles(text: string | undefined, root: string = HOME): A
 export interface BoardFile { path: string; name: string; size: number; mtime: string; items: string[] }
 const FILES_MAX = 200;
 const FILES_DEPTH = 3;
-// 一个任务的相关文件：lines/<任务>/ 下的文件（往下三层；asks/ 是提问说明，已在提问里显示，不重复列），
+// 旧版本和生成物不列：备份（.bak、.orig、~ 结尾）、Python 缓存
+const STALE = /(^__pycache__$|\.pyc$|\.bak([.-]|$)|\.orig$|~$)/;
+// 一个任务的相关文件：lines/<任务>/ 下的文件（往下三层；asks/ 是提问说明，已在提问里显示，不重复列；备份和缓存不列），
 // 再加事项里写到的、放在数据目录别处的文件。事项提到的排前面，其余按修改时间新的在前
 export function taskFiles(task: string, items: Array<{ id: string; source?: string; next?: string }>, root: string = HOME): BoardFile[] {
 	const files = new Map<string, BoardFile>();
@@ -68,7 +70,7 @@ export function taskFiles(task: string, items: Array<{ id: string; source?: stri
 		}
 		for (const n of names) {
 			const abs = join(dir, n);
-			if (depth === 0 && n === "asks") continue;
+			if ((depth === 0 && n === "asks") || STALE.test(n)) continue;
 			const real = dataPath(abs, root);
 			if (real) add(real);
 			else if (depth < FILES_DEPTH - 1 && statSync(abs, { throwIfNoEntry: false })?.isDirectory()) walk(abs, depth + 1);

@@ -38,7 +38,7 @@ kbd{font:11px var(--mono);color:var(--muted);border:1px solid var(--line-2);bord
 .shell{display:grid;grid-template-columns:264px minmax(0,1fr) auto;grid-template-rows:minmax(0,1fr);height:calc(100vh - 52px)}
 #side{border-right:1px solid var(--line);overflow:auto;padding:14px 10px 20px;background:var(--bg-2)}
 #main{min-width:0;display:flex;flex-direction:column;height:100%}
-#main>.top{padding:20px 28px 0;flex:none}
+#main>.top,#file-header>.top{padding:20px 28px 0;flex:none}
 #main>.body{flex:1;overflow:auto;padding:16px 28px 40px}
 #drawer{width:460px;border-left:1px solid var(--line);background:var(--panel);overflow:auto;padding:0}
 
@@ -275,7 +275,7 @@ pre#share{white-space:pre-wrap;font:13px/1.6 var(--mono);background:var(--panel)
   #side .side-all,#side .trow{flex:none;margin:0;border:1px solid var(--line);border-left-width:1px;border-radius:6px;padding:6px 10px;max-width:190px;white-space:nowrap}
   #side .trow.cur,#side .side-all.cur{border-color:var(--ink-2)}
   #side .trow .bd{margin-top:3px;flex-wrap:nowrap}
-  #main>.top{padding:14px 14px 0}
+  #main>.top,#file-header>.top{padding:14px 14px 0}
   #main>.body{padding:12px 14px 40px}
   h1{font-size:20px}
   .phead{flex-direction:column;align-items:flex-start;gap:8px}
@@ -337,6 +337,24 @@ ul.files li .ic{min-width:38px;text-align:center;color:var(--muted);font:10.5px 
 .dtask .nm{font-weight:700}.dtask .ti{color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 details.tg-grp{margin:10px 0}details.tg-grp>summary{cursor:pointer;padding:4px 2px;font-weight:600;color:var(--ink-2)}
 .tile.k-done{--c:var(--done)}
+
+/* 产物阅读：看板内和独立页面使用同一套排版。新版本提示不挤动正文。 */
+.preview-update{position:fixed;right:clamp(12px,4vw,36px);bottom:20px;z-index:3;background:var(--panel-2);box-shadow:0 2px 12px #0006}
+.preview-update[hidden]{display:none}
+.doc{overflow-wrap:anywhere}
+.doc h1,.doc h6{font-family:var(--serif);margin:20px 0 6px}
+.doc a{text-decoration:underline;text-underline-offset:.18em}
+.doc pre{max-width:100%;overflow:auto;white-space:pre;padding:12px 14px;background:var(--bg-2);border:1px solid var(--line);border-radius:6px}
+.doc pre code{padding:0}
+.doc table{display:block;max-width:100%;overflow:auto;border-collapse:collapse;margin:10px 0}
+.doc th,.doc td{border:1px solid var(--line);padding:5px 8px;vertical-align:top}
+.doc th{background:var(--panel)}
+.doc .preview-diagram{display:block;margin:14px 0;padding:10px;background:var(--panel);max-height:none}
+body.artifact-page{overflow:auto}
+.artifact-reader{width:min(100%,1040px);margin:auto;padding:24px clamp(14px,4vw,36px) 54px}
+.artifact-header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;border-bottom:1px solid var(--line);margin-bottom:18px}
+.artifact-header h1{font:700 20px/1.4 var(--mono);overflow-wrap:anywhere;margin:0}
+.artifact-header .sub{overflow-wrap:anywhere}
 
 /* ---------- 接收与分拣 ---------- */
 /* 顶栏状态点：平时一个绿点，迟了琥珀，故障红并轻轻呼吸 */

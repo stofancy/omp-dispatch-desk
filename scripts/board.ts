@@ -112,20 +112,24 @@ export function linesStamp(root: string = LINES): string {
 	return h.digest("hex").slice(0, 16);
 }
 
-// 文件怎么交给浏览器：md 和各种文本按纯文本给（页面里渲染 md）；html、svg 加沙盒（不跑脚本、不带看板的来源）；
-// 图片、pdf 照原样；其余只给下载
-const TEXT_EXT = new Set([".md", ".txt", ".json", ".jsonl", ".log", ".csv", ".tsv", ".yaml", ".yml", ".sh", ".sql", ".py", ".ts", ".js", ".jq", ".xml", ".diff", ".patch"]);
+// 只在明确请求下载时发附件。未知后缀按纯文本传输，预览端再判断是否能显示。
 const RAW_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".pdf": "application/pdf", ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".svg": "image/svg+xml" };
+export function fileMetadata(rel: string, root: string = HOME): Response {
+	const abs = dataPath(rel, root);
+	const st = abs && statSync(abs, { throwIfNoEntry: false });
+	const headers = { "cache-control": "no-store" };
+	return st ? Response.json({ version: `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`, size: st.size }, { headers }) : new Response("not found", { status: 404, headers });
+}
 export function fileResponse(rel: string, download: boolean, root: string = HOME): Response {
 	const abs = dataPath(rel, root);
 	if (!abs) return new Response("not found", { status: 404 });
 	const ext = extname(abs).toLowerCase();
 	const name = encodeURIComponent(abs.split(sep).pop() ?? "file");
 	const headers: Record<string, string> = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
-	if (download || !(TEXT_EXT.has(ext) || RAW_TYPES[ext])) {
+	if (download) {
 		headers["content-type"] = "application/octet-stream";
 		headers["content-disposition"] = `attachment; filename*=UTF-8''${name}`;
-	} else headers["content-type"] = TEXT_EXT.has(ext) ? "text/plain; charset=utf-8" : RAW_TYPES[ext];
+	} else headers["content-type"] = RAW_TYPES[ext] ?? "text/plain; charset=utf-8";
 	if (ext === ".html" || ext === ".htm" || ext === ".svg") headers["content-security-policy"] = "sandbox; default-src 'none'; img-src data: 'self'; style-src 'unsafe-inline' 'self'; font-src data:";
 	return new Response(readFileSync(abs), { headers });
 }
@@ -564,7 +568,7 @@ export function vendorPath(name: string, root: string = join(STATIC, "vendor")):
 	const f = join(root, name);
 	return existsSync(f) ? f : undefined;
 }
-const FILES: Record<string, string> = { "/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
+const FILES: Record<string, string> = { "/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/preview": "preview.html", "/preview.js": "preview.js", "/style.css": "style.css" };
 const TYPES: Record<string, string> = { html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", woff2: "font/woff2" };
 
 // 看板的路由：常驻服务（sources/service.ts）和单独运行共用。不认识的路径返回 undefined
@@ -580,7 +584,8 @@ export function boardResponse(req: Request): Response | undefined {
 	if (path === "/triage.json") return Response.json(triagePage(Number(new URL(req.url).searchParams.get("skip"))), { headers: { "cache-control": "no-store" } });
 	if (path === "/file") {
 		const q = new URL(req.url).searchParams;
-		return fileResponse(q.get("path") ?? "", q.has("download"));
+		const rel = q.get("path") ?? "";
+		return q.has("meta") ? fileMetadata(rel) : fileResponse(rel, q.has("download"));
 	}
 	if (path.startsWith("/vendor/")) {
 		const f = vendorPath(path.slice("/vendor/".length));

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { healthState } from "../src/health";
-import { artifactsOf, askDetail, buildBoard, buildMonitors, cleanLink, dataPath, fileResponse, kindOf, linesStamp, linkText, mentionedFiles, scrubText, tailLines, taskFiles, triagePage, vendorPath, versionStamp, watchEntry } from "./board";
+import { artifactsOf, askDetail, buildBoard, buildMonitors, cleanLink, dataPath, fileMetadata, fileResponse, kindOf, linesStamp, linkText, mentionedFiles, scrubText, tailLines, taskFiles, triagePage, vendorPath, versionStamp, watchEntry } from "./board";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -118,7 +118,16 @@ test("任务文件：只开数据目录里的普通文件；越界、点开头�
 	const md = fileResponse("lines/P/summary.md", false, root);
 	expect(md.headers.get("content-type")).toContain("text/plain");
 	expect(await md.text()).toBe("# 标题");
-	expect(fileResponse("lines/P/run.bin", false, root).headers.get("content-disposition")).toContain("attachment");
+	const unknown = fileResponse("lines/P/run.bin", false, root);
+	expect(unknown.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+	expect(unknown.headers.has("content-disposition")).toBe(false);
+	expect(fileResponse("lines/P/run.bin", true, root).headers.get("content-disposition")).toContain("attachment");
+	expect(fileMetadata("config.json", root).status).toBe(404);
+	const before = await fileMetadata("lines/P/run.bin", root).json();
+	writeFileSync(join(root, "lines", "P", "run.bin"), "somo 的纯文本内容");
+	const after = await fileMetadata("lines/P/run.bin", root).json();
+	expect(after.version).not.toBe(before.version);
+	expect(await fileResponse("lines/P/run.bin", false, root).text()).toBe("somo 的纯文本内容");
 	writeFileSync(join(root, "lines", "P", "r.html"), "<script>alert(1)</script>");
 	expect(fileResponse("lines/P/r.html", false, root).headers.get("content-security-policy")).toContain("sandbox");
 });

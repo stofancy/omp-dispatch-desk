@@ -108,17 +108,14 @@ function md(src, task) {
 
 // ---------- 任务的相关文件 ----------
 // 文件由 /file?path=<相对数据目录的路径> 给出（服务端只认 lines/<任务>/ 下的任务材料）；#/f/<路径> 是看板里的阅读页
-const fileUrl = (p, dl) => `file?path=${enc(p)}${dl ? "&download" : ""}`;
+const fileUrl = (p, dl) => DispatchPreview.file(p, dl ? "download" : "");
 const extOf = p => (/\.([^./]+)$/.exec(p)?.[1] ?? "").toLowerCase();
-const TEXT = new Set(["txt", "json", "jsonl", "log", "csv", "tsv", "yaml", "yml", "sh", "sql", "py", "ts", "js", "jq", "xml", "diff", "patch"]);
-const IMG = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg"]);
-const viewable = p => { const x = extOf(p); return x === "md" || x === "html" || x === "htm" || x === "pdf" || TEXT.has(x) || IMG.has(x); };
 const size = n => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 // 产物：事项挂的（artifacts 字段，旧事项来源里写过的文件也并在里面）+ 任务目录里其他文件。事项抽屉和任务的「产物」页用同一套行
 const kindIcon = p => (extOf(p) || "file").slice(0, 4).toUpperCase();
 function artRow(a, meta = "") {
   const main = a.url ? `<a class="u" href="${esc(a.url)}" target="_blank" rel="noreferrer">${esc(a.name)}</a>`
-    : a.path ? (viewable(a.path) ? `<a class="u" href="#/f/${enc(a.path)}">${esc(a.name)}</a>` : `<a class="u" href="${fileUrl(a.path, true)}">${esc(a.name)}</a>`)
+    : a.path ? `<a class="u" href="#/f/${enc(a.path)}">${esc(a.name)}</a>`
     : `<span class="muted" title="文件不在任务材料里或已被删除">${esc(a.ref)}</span>`;
   const dl = a.path ? `<a class="dl" href="${fileUrl(a.path, true)}" title="下载">↓</a>` : "";
   return `<li><span class="ic">${a.url ? "↗" : kindIcon(a.name)}</span>${main}${meta}${dl}</li>`;
@@ -146,66 +143,12 @@ function pathLinks(s) {
     return hit ? `<a class="u" href="#/f/${enc(hit)}">${ref}</a>${m.slice(ref.length)}` : m;
   }).replace(/https?:\/\/[^\s<]+/g, u => `<a class="u" href="${u}" target="_blank" rel="noreferrer">${u}</a>`);
 }
-function fileView(p) {
+function fileHeader(p) {
   const owner = everyTask(data).find(t => t.files.some(f => f.path === p));
   const from = owner ? owner.items.filter(i => i.artifacts.some(a => a.path === p)) : [];
   return `<div class="top"><div class="eyebrow"><a href="#/">总览</a>${owner ? ` / <a href="#/t/${enc(owner.name)}/artifacts">${esc(owner.name)} · 产物</a>` : ""}${from.map(i => ` / <button class="lk" data-open="${keyOf(owner.name, i.id)}">${esc(i.id)} ${esc(cut(i.title, 24))}</button>`).join("")}</div>
     <div class="phead"><div><h1 class="mono" style="font-size:20px">${esc(p.split("/").pop())}</h1><p class="sub mono">${esc(p)}</p></div>
-    <div class="pact"><a class="btn" href="${fileUrl(p)}" target="_blank">新标签打开</a><a class="btn" href="${fileUrl(p, true)}">下载</a></div></div></div>
-    <div class="body"><div class="fileview" id="fv"><p class="muted">载入中…</p></div></div>`;
-}
-async function loadFile(p) {
-  const el = $("#fv"), x = extOf(p);
-  if (IMG.has(x)) { el.innerHTML = `<img src="${fileUrl(p)}" alt="${esc(p)}">`; return; }
-  if (x === "html" || x === "htm" || x === "pdf") { el.innerHTML = `<iframe src="${fileUrl(p)}" sandbox title="${esc(p)}"></iframe>`; return; }
-  if (!viewable(p)) { el.innerHTML = `<p>这种文件不在看板里显示，<a class="u" href="${fileUrl(p, true)}">下载</a>后用本机程序打开。</p>`; return; }
-  const res = await fetch(fileUrl(p), { cache: "no-store" });
-  if (!res.ok) { el.innerHTML = `<p class="err">打不开：${res.status === 404 ? "文件不在数据目录里，或已经被删了" : `HTTP ${res.status}`}</p>`; return; }
-  const text = await res.text();
-  if ($("#fv") !== el) return;
-  el.innerHTML = x === "md" ? `<div class="doc">${mdDoc(text)}</div>` : `<pre class="raw">${esc(text)}</pre>`;
-}
-// 文档用的 markdown：标题、列表、表格、代码块、链接
-function mdDoc(src) {
-  const inline = s => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a class="u" href="$2" target="_blank" rel="noreferrer">$1</a>')
-    .replace(/(^|[\s(（])(https?:\/\/[^\s<)）]+)/g, '$1<a class="u" href="$2" target="_blank" rel="noreferrer">$2</a>');
-  const out = [], lines = src.split("\n");
-  let list = null;
-  const flush = () => { if (list) out.push(`<${list.tag}>${list.li.join("")}</${list.tag}>`); list = null; };
-  for (let n = 0; n < lines.length; n++) {
-    const line = lines[n];
-    if (/^```/.test(line)) {
-      flush();
-      const code = [];
-      while (++n < lines.length && !/^```/.test(lines[n])) code.push(lines[n]);
-      out.push(`<pre class="raw">${esc(code.join("\n"))}</pre>`);
-      continue;
-    }
-    if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[n + 1] ?? "")) {
-      flush();
-      const cells = l => l.trim().replace(/^\||\|$/g, "").split("|").map(c => inline(c.trim()));
-      const head = cells(line);
-      const rows = [];
-      n++;
-      while (n + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[n + 1])) rows.push(cells(lines[++n]));
-      out.push(`<table class="t"><tr>${head.map(c => `<th>${c}</th>`).join("")}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`);
-      continue;
-    }
-    const ul = /^\s*[-*] (.*)/.exec(line), ol = /^\s*\d+\. (.*)/.exec(line), h = /^(#{1,4}) (.*)/.exec(line);
-    if (ul || ol) {
-      const tg = ul ? "ul" : "ol";
-      if (list?.tag !== tg) { flush(); list = { tag: tg, li: [] }; }
-      list.li.push(`<li>${inline((ul || ol)[1])}</li>`);
-      continue;
-    }
-    flush();
-    if (h) out.push(`<h${h[1].length + 1}>${inline(h[2])}</h${h[1].length + 1}>`);
-    else if (/^>\s?/.test(line)) out.push(`<blockquote>${inline(line.replace(/^>\s?/, ""))}</blockquote>`);
-    else if (line.trim()) out.push(`<p>${inline(line)}</p>`);
-  }
-  flush();
-  return out.join("");
+    <div class="pact"><a class="btn" href="${DispatchPreview.page(p)}" target="_blank" rel="noopener">新标签打开</a><a class="btn" href="${fileUrl(p, true)}">下载</a></div></div></div>`;
 }
 const askFor = a => (a.item && a.itemTitle ? `<button class="lk" data-open="${keyOf(a.line, a.item)}" title="在抽屉里看这个事项">对应事项：${esc(a.item)} ${esc(cut(a.itemTitle, 40))}</button>` : `<a href="#/t/${enc(a.line)}">${esc(a.line)}</a>`);
 const byWho = a => (a.by === "operator" ? "你答复" : a.by ? `${esc(a.by)} 关闭` : "已关闭");
@@ -217,9 +160,9 @@ function askCard(a) {
   const fields = (a.background ? `<span class="abg">背景：${esc(a.background)}</span>` : "") + (opts ? `<ul class="aop">${opts}</ul>` : "") + (a.recommend ? `<span class="arec">推荐：${esc(a.recommend)}${a.why ? `（${esc(a.why)}）` : ""}</span>` : "");
   const head = `<span class="aq">${esc(a.text)}</span>${fields}${meta}`;
   const cls = closed ? "ask closed" : "ask";
-  if (!a.detail) return `<div class="${cls}"><div class="ah">${head}</div>${ans}</div>`;
+  if (!a.detail) return `<div class="${cls}" data-scroll-ask="${a.n}"><div class="ah">${head}</div>${ans}</div>`;
   const open = gopen.has(`ask${a.n}`) ? gopen.get(`ask${a.n}`) : !closed;
-  return `<details class="${cls}" data-g="ask${a.n}"${open ? " open" : ""}><summary>${head}</summary>${ans}<div class="ask-body">${md(a.detail, a.line)}</div></details>`;
+  return `<details class="${cls}" data-scroll-ask="${a.n}" data-g="ask${a.n}"${open ? " open" : ""}><summary>${head}</summary>${ans}<div class="ask-body">${md(a.detail, a.line)}</div></details>`;
 }
 // 待定栏：和 omp 输入框上方的卡片同源，按任务合并
 const pendingBlock = groups => {
@@ -549,8 +492,10 @@ function side(d) {
 function drawer() {
   const e = sel && idx.get(sel);
   const el = $("#drawer");
+  const y = sel === drawerSelection ? el.scrollTop : 0;
+  drawerSelection = sel;
   el.hidden = !e;
-  if (!e) { el.innerHTML = ""; return; }
+  if (!e) { setMarkup(el, ""); return; }
   const { i, t } = e;
   const tidy = t.tidy.find(x => x.id === i.id);
   const hist = t.history[i.id] ?? [];
@@ -564,7 +509,7 @@ function drawer() {
     ["更新", `${when(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`],
     tidy && ["需要整理", `${tag("k-chase", tidy.tidyLabel)} ${tidy.reasons.map(r => esc(r)).join("；")}<br>${esc(tidy.fix)}`],
   ].filter(Boolean);
-  el.innerHTML = `<div class="dr-h"><span class="mono muted">${esc(t.name)} / ${esc(i.id)}</span>${statusTag(i)}<button class="ghost x" data-act="close" title="关闭 (Esc)">×</button></div>
+  const html = `<div class="dr-h"><span class="mono muted">${esc(t.name)} / ${esc(i.id)}</span>${statusTag(i)}<button class="ghost x" data-act="close" title="关闭 (Esc)">×</button></div>
     <div class="dr-b"><h2>${esc(i.title)}</h2>
     <dl class="kv">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
     ${i.next ? `<h4>下一步 / 现状</h4><div class="next">${pathLinks(i.next)}</div>` : ""}
@@ -573,6 +518,7 @@ function drawer() {
     ${(t.askLog.filter(a => a.item === i.id)).length ? `<h4>挂在这个事项上的提问</h4><div class="asks">${t.askLog.filter(a => a.item === i.id).map(askCard).join("")}</div>` : ""}
     <h4>修改历史 · ${hist.length}</h4>
     <ul class="tl">${hist.map(h => `<li><span class="when">${when(h.ts)}</span><span>${esc(evText(h))}</span></li>`).join("") || "<li>（无）</li>"}</ul></div>`;
+  if (setMarkup(el, html)) el.scrollTop = y;
 }
 
 // ---------- mermaid ----------
@@ -654,49 +600,33 @@ function globalMap(d) {
 }
 
 const mmCache = new Map();
-let mmLib, mmSeq = 0;
-const mmLoad = () => (mmLib ??= new Promise((ok, no) => {
-  const s = Object.assign(document.createElement("script"), { src: "vendor/mermaid.min.js", onload: ok, onerror: () => no(new Error("读不到 vendor/mermaid.min.js")) });
-  document.head.append(s);
-}).then(() => {
-  const mm = globalThis.mermaid;
-  const g = cssv;
-  mm.initialize({
-    startOnLoad: false, securityLevel: "strict", theme: "base",
-    themeVariables: {
-      darkMode: true, background: g("--panel"), fontFamily: g("--sans"), fontSize: "14px",
-      primaryColor: g("--panel-2"), primaryTextColor: g("--ink"), primaryBorderColor: g("--line-2"),
-      secondaryColor: g("--panel-2"), tertiaryColor: g("--bg-2"), lineColor: g("--muted"),
-      textColor: g("--ink-2"), nodeTextColor: g("--ink"), titleColor: g("--ink-2"),
-      clusterBkg: g("--bg-2"), clusterBorder: g("--line"), edgeLabelBackground: g("--panel"),
-    },
-    flowchart: { curve: "basis", htmlLabels: true, nodeSpacing: 16, rankSpacing: 56, padding: 10, useMaxWidth: false },
-  });
-  return mm;
-}));
+let mmSeq = 0;
 
 async function paintMaps() {
   for (const el of $$(".mm[data-mm]")) {
     const id = el.dataset.mm;
     const b = id === "global" ? globalMap(data) : taskMap(everyTask(data).find(t => t.name === id.slice(5)) ?? { name: "", items: [], progress: {}, counts: {} });
-    let hit = mmCache.get(b.code);
-    if (!hit) {
+    if (el._code === b.code) { el._refs = b.refs; continue; }
+    el._code = b.code;
+    let svg = mmCache.get(b.code);
+    if (!svg) {
+      const rid = `mm${++mmSeq}`;
       try {
-        const mm = await mmLoad();
-        const rid = `mm${++mmSeq}`;
-        const { svg } = await mm.render(rid, b.code);
-        hit = { svg, refs: b.refs };
-        mmCache.set(b.code, hit);
+        const mm = await DispatchPreview.mermaid();
+        ({ svg } = await mm.render(rid, b.code));
+        mmCache.set(b.code, svg);
       } catch (e) {
-        $$("[id^=dmm]").forEach(x => x.remove());
-        el.innerHTML = `<div class="mm-fail">图表渲染失败：${esc(e.message ?? e)}<details><summary>图表源码</summary><pre>${esc(b.code)}</pre></details></div>`;
+        document.getElementById(`d${rid}`)?.remove();
+        if (el.isConnected && el._code === b.code) {
+          el.innerHTML = `<div class="mm-fail">图表渲染失败：${esc(e.message ?? e)}<details><summary>图表源码</summary><pre>${esc(b.code)}</pre></details></div>`;
+        }
         continue;
       }
     }
-    if (!el.isConnected) continue;
-    el.innerHTML = hit.svg;
+    if (!el.isConnected || el._code !== b.code) continue;
+    el.innerHTML = svg;
     el.dataset.ready = "1";
-    el._refs = hit.refs;
+    el._refs = b.refs;
   }
 }
 
@@ -709,33 +639,79 @@ function parseRoute() {
   return { page: "home", tab: ["map", "tidy", "feeds", "log"].includes(p[0]) ? p[0] : "todo" };
 }
 
+// 比较渲染模板，和上次相同时保留节点（包括焦点、折叠和滚动）。
+const markup = new WeakMap();
+function setMarkup(el, html) {
+  if (markup.get(el) === html) return false;
+  el.innerHTML = html;
+  markup.set(el, html);
+  return true;
+}
+// 提问和事项各自有稳定编号。同一事项可能出现在多张提问卡里，不能按卡内的跳转按钮定位。
+const scrollItems = ".row[data-open], .card[data-open], tr[data-open], [data-scroll-ask]";
+const scrollKey = el => el.dataset.scrollAsk !== undefined ? `ask:${el.dataset.scrollAsk}` : `item:${el.dataset.open}`;
+function captureScroll(body) {
+  const y = body?.scrollTop ?? 0;
+  if (!y) return next => { next.scrollTop = y; };
+  const top = body.getBoundingClientRect().top;
+  const items = $$(scrollItems, body);
+  const anchor = items.find(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.height > 0 && rect.bottom > top && rect.top < top + body.clientHeight;
+  });
+  const same = el => scrollKey(el) === scrollKey(anchor) && el.getBoundingClientRect().height > 0;
+  if (!anchor || items.filter(same).length !== 1) return next => { next.scrollTop = y; };
+  const offset = anchor.getBoundingClientRect().top - top;
+  return next => {
+    const matches = $$(scrollItems, next).filter(same);
+    next.scrollTop = matches.length === 1
+      ? next.scrollTop + matches[0].getBoundingClientRect().top - next.getBoundingClientRect().top - offset
+      : y;
+  };
+}
+let preview, drawerSelection;
 function paint(keep) {
-  const main = $("#main"), body = $(".body", main), y = keep && body ? body.scrollTop : 0;
-  const sy = $("#side").scrollTop;
+  const main = $("#main");
+  const sideEl = $("#side"), sy = sideEl.scrollTop;
   rt = parseRoute();
   document.body.classList.toggle("shotmode", rt.page === "s");
-  $("#side").innerHTML = rt.page === "s" ? "" : side(data);
-  main.innerHTML = rt.page === "s" ? summary(data) : rt.page === "f" ? fileView(rt.path) : rt.page === "t" ? detail(data) : home(data);
-  if (rt.page === "f") loadFile(rt.path);
-  const nb = $(".body", main);
-  if (nb) nb.scrollTop = y;
-  $("#side").scrollTop = sy;
+  if (setMarkup(sideEl, rt.page === "s" ? "" : side(data))) sideEl.scrollTop = sy;
+  if (rt.page === "f") {
+    if (preview?.path !== rt.path) {
+      markup.delete(main); // 同一套标签也可能是另一份文件，需要新阅读节点
+      setMarkup(main, `<div id="file-header"></div><div class="body"><div class="fileview" id="fv">${DispatchPreview.shell}</div></div>`);
+      preview = { path: rt.path, reader: DispatchPreview.mount($("#fv"), rt.path) };
+    }
+    setMarkup($("#file-header"), fileHeader(rt.path));
+  } else {
+    preview = undefined;
+    const restore = captureScroll(keep ? $(".body", main) : null);
+    const changed = setMarkup(main, rt.page === "s" ? summary(data) : rt.page === "t" ? detail(data) : home(data));
+    const nb = $(".body", main);
+    if (nb && (changed || !keep)) restore(nb);
+    void paintMaps();
+  }
   drawer();
-  paintMaps();
 }
 
+let loadSequence = 0;
 async function load(keep) {
+  const seq = ++loadSequence;
   try {
     const res = await fetch("data.json", { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    data = await res.json();
+    const latest = await res.json();
+    if (seq !== loadSequence) return;
+    data = latest;
     // 分拣记录按「离文件尾多少条」翻页：首屏变了（来了新记录），旧页的偏移就对不上，清掉让用户重新翻，不留漏行
     const rows0 = data.monitors.triage.rows, head = `${rows0.length}|${rows0[0] ? triageKey(rows0[0]) : ""}`;
     if (triageMore.head && triageMore.head !== head && triageMore.rows.length) { triageMore = { rows: [], more: true, loading: false, head }; triageReset = true; }
     else triageMore.head = head;
   } catch (e) {
-    $("#main").innerHTML = `<div class="body"><p class="err">读不到任务表数据：${esc(e.message)}</p></div>`;
-    return;
+    if (seq !== loadSequence) return false;
+    if (data) return false;
+    setMarkup($("#main"), `<div class="body"><p class="err">读不到任务表数据：${esc(e.message)}</p></div>`);
+    return false;
   }
   idx = index(data);
   if (sel && !idx.has(sel)) sel = null;
@@ -746,6 +722,7 @@ async function load(keep) {
   gen.className = `chip${none ? " warn" : bad.some(h => h.state === "down") ? " bad" : bad.length ? " late" : warn ? " warn" : ""}`;
   gen.textContent = `${none ? "等待接收程序报到" : bad.length ? `${bad.map(h => h.label).join("、")} 异常` : warn ? "接收有报错" : "接收正常"} · ${when(data.generated)}`;
   paint(keep);
+  return true;
 }
 
 // ---------- 交互 ----------
@@ -806,8 +783,11 @@ document.addEventListener("click", e => {
   if (o && !t.closest("a")) setSel(o.dataset.open, true);
 });
 document.addEventListener("toggle", e => { const g = e.target.dataset?.g; if (g) gopen.set(g, e.target.open); }, true);
-// 进文件页或文件页签时重拉一次数据：文件列表以磁盘为准，不用等下一次轮询
-window.addEventListener("hashchange", () => (/^#\/(f\/|t\/[^/]+\/artifacts)/.test(location.hash) ? load(false) : paint(false)));
+// 导航立即绘制；进入产物列表时顺便更新磁盘文件清单
+window.addEventListener("hashchange", () => {
+  if (data) paint(false);
+  if (!data || /^#\/t\/[^/]+\/artifacts/.test(location.hash)) void load(true);
+});
 $("#q").addEventListener("input", e => {
   q = e.target.value.trim();
   if (q && (rt.page === "home" ? rt.tab !== "todo" && rt.tab !== "feeds" : true)) { location.hash = "#/"; return; }
@@ -833,16 +813,22 @@ document.addEventListener("keydown", e => {
   else if (/^[1-7]$/.test(e.key)) $$(".tabs a")[Number(e.key) - 1]?.click();
 });
 
-// 任务表或任务材料一变就重画（打开着的文件页也重新载入），保留滚动位置。初始版本在页面加载时先取，头一个轮询周期内的改动也能发现
-const currentVersion = async () => (await fetch("version", { cache: "no-store" })).text();
-let version = currentVersion().catch(() => undefined);
+// 任务数据和正在读的产物分别检查：任务更新不拆阅读页，产物更新由读者点开。
+const currentVersion = async () => {
+  const res = await fetch("version", { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.text();
+};
+let version = currentVersion().catch(() => undefined), polling = false;
 setInterval(async () => {
+  if (polling) return;
+  polling = true;
+  void preview?.reader.check();
   try {
     const v = await currentVersion();
-    const old = await version;
-    if (old !== undefined && v !== old) load(true);
+    if ((!data || v !== await version) && !await load(true)) return;
     version = v;
-  } catch {}
+  } catch {} finally { polling = false; }
 }, 5000);
 rt = parseRoute();
 load(false);

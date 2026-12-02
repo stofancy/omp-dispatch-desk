@@ -27,6 +27,7 @@
 | [openclaw-hands-on.md](openclaw-hands-on.md) | OpenClaw 本机实测：同样三项检查，附和 Hermes 的逐项对比 |
 | [omp-hands-on.md](omp-hands-on.md) | omp 加调度台插件本机实测：同样三项检查，附和 Hermes 的逐项对比 |
 | [paperclip-multica-hands-on.md](paperclip-multica-hands-on.md) | Paperclip 与 Multica 本机实测：零 Docker 嵌入式 PG 启动、多 harness 适配、独立验收闸门、中断恢复、CLI 探测与五方同口径对比 |
+| [multica-hands-on.md](multica-hands-on.md) | Multica 全栈本机实测（与 Paperclip 同口径）：三容器启动与内存、两阶段 Workflow 交接、执行者绕过验收直接关单、中断恢复、清理核对 |
 
 ## 记录维度
 

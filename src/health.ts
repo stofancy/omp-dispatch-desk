@@ -51,3 +51,13 @@ export function faults(all: Map<string, Health>, now: number, resumedAt: number)
 	}
 	return out;
 }
+
+// 看板用的单个程序状态。late：超过 LATE 倍预期间隔还没成功，比 faults() 早一拍提示；
+// down：faults() 判成故障（从没成功、超过三个周期、同一个错持续三个周期）；partial：最近一次有错但还没到故障
+export const LATE = 2.5;
+export type HealthState = "ok" | "partial" | "late" | "down";
+export function healthState(key: string, h: Health, now: number): HealthState {
+	if (faults(new Map([[key, h]]), now, Number.NEGATIVE_INFINITY).length) return "down";
+	if (now - Date.parse(h.ok_at as string) > h.every_s * LATE * 1000) return "late";
+	return h.error ? "partial" : "ok";
+}

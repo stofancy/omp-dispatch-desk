@@ -5,6 +5,7 @@ import type { FeishuAccount, FeishuConfig, Secret, SlackConfig } from "../source
 import { type Lark, type Projects, runLark } from "./feishu";
 import { CONFIG } from "./paths";
 import { writeAtomic } from "./table";
+import type { Sources } from "./watch";
 
 export interface SetupUI {
 	select(title: string, options: string[]): Promise<string | undefined>;
@@ -47,6 +48,16 @@ export function readConfig(path = CONFIG): DeskConfig {
 }
 
 export const hasFeishu = (cfg: DeskConfig): boolean => !!cfg.feishu?.accounts?.some(account => account.bot || account.poll);
+
+// 本机配了哪些接收程序：判断一项盯办有没有程序在读（watch.ts 的 observed）用它
+export function sources(path = CONFIG): Sources {
+	try {
+		const cfg = readConfig(path);
+		return { slack: !!cfg.slack, feishu: hasFeishu(cfg), ado: cfg.ado?.org };
+	} catch {
+		return { slack: false, feishu: false };
+	}
+}
 
 const DONE = "完成";
 const BACK = "返回";

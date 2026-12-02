@@ -1,10 +1,13 @@
 // 任务表的只读看板：每次请求从 tasks/events.jsonl 现折叠出 JSON，页面在 scripts/board/ 里渲染。
 // 用法：bun scripts/board.ts [端口]，默认 127.0.0.1:8768。只读，不写数据目录。
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { type AskOption, EVENTS, type Ev, GENERAL, type Item, type Review, type State, TIDY_KINDS, type Task, foldEvents, isDone, openTasks, pendingByTask, stateOf, tidyItems, today, waitingOn } from "../src/table";
+import { type Health, type HealthState, LATE, healthState, readHealth } from "../src/health";
 import { HOME } from "../src/paths";
+import { sources } from "../src/setup";
+import { type Sources, type Target, type WatchPlan, matchTask, observed, targetOf } from "../src/watch";
 
 // 提问的白话说明：<数据目录>/lines/<任务>/asks/<编号>.md，负责 agent 写给 Parker 看；没有就只显示问题本身
 const LINES = join(HOME, "lines");
@@ -293,6 +296,270 @@ export function buildBoard(lines: string[], day: string = today()) {
 	};
 }
 
+// ---------- 接收与分拣：盯着什么、接收程序是否健康、分拣器拦下了什么 ----------
+// 只读：state/health/*.json、state/watch.json、state/triage.jsonl（只读文件尾）、inbox/claimed/（只读最新一批）、任务表里的 inbox 事件。
+// 给浏览器的链接都先清洗；外部原文只在本机看板显示
+
+// 链接清洗：去掉用户名密码；Slack 链接的查询参数只留 thread_ts，其他链接只留飞书定位用的 openChatId、position；
+// 片段只留纯标识符（#discussion_r123）。不是 http(s) 链接返回 undefined
+const KEEP_PARAMS: Record<string, true> = { openChatId: true, position: true };
+export function cleanLink(raw: string): string | undefined {
+	let u: URL;
+	try {
+		u = new URL(raw.trim());
+	} catch {
+		return undefined;
+	}
+	if (u.protocol !== "https:" && u.protocol !== "http:") return undefined;
+	u.username = "";
+	u.password = "";
+	const slack = /(^|\.)slack\.com$/i.test(u.hostname);
+	for (const k of [...new Set(u.searchParams.keys())]) if (!(slack ? k === "thread_ts" : KEEP_PARAMS[k])) u.searchParams.delete(k);
+	if (!/^#[\w-]*$/.test(u.hash)) u.hash = "";
+	return u.toString();
+}
+// 外部文字（分拣摘要、消息原文、接收程序的错）给浏览器前洗一遍：Slack 标记 <链接|文字> 只留文字（文字里带查询参数就换成洗过的链接），
+// <@U…>、<!subteam^…> 换成 @；其余链接一律清洗，不是 http(s) 的换成 [链接]。先洗再截断，免得截断的半个链接漏过去
+const scrubUrl = (m: string) => {
+	const url = m.replace(/[.,;:!?]+$/, "");
+	return (cleanLink(url) ?? "[链接]") + m.slice(url.length);
+};
+export const scrubText = (s: string) =>
+	s
+		.replace(/<([a-z][a-z0-9+.-]*:\/\/[^|>\s]+)(?:\|([^>]*))?>/gi, (_, url: string, label?: string) => (label && !/[?=&]|:\/\//.test(label) ? label : scrubUrl(url)))
+		.replace(/<!subteam\^[^>|]+(?:\|([^>]*))?>/g, (_, name?: string) => name ?? "@团队")
+		.replace(/<!(here|channel|everyone)>/g, "@$1")
+		.replace(/<@[A-Z0-9]+(?:\|([^>]*))?>/g, (_, name?: string) => `@${name ?? "某人"}`)
+		.replace(/\b[a-z][a-z0-9+.-]*:\/\/[\w\-.~:/?#[\]@!$&*+,;=%]+/gi, scrubUrl);
+const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
+
+// 链接显示成的短文本：Slack 用频道名（从收到过的消息里认出来），PR 用 仓库#编号，Jira 用卡号
+const JIRA = /^https?:\/\/[^/]+\.atlassian\.net\/browse\/([A-Z][A-Z0-9]+-\d+)/i;
+export function linkText(url: string, names: ReadonlyMap<string, string> = new Map()): string {
+	const t = targetOf(url);
+	if (t.kind === "slack") return `${names.get(t.channel) ?? (/^D/.test(t.channel) ? "私信" : t.channel)}${t.thread ? " · thread" : ""}`;
+	if (t.kind === "github") return `${t.repo.split("/")[1]}#${t.number}`;
+	if (t.kind === "ado") return `${t.repo}!${t.id}`;
+	if (t.kind === "feishu") return "飞书会话";
+	const jira = JIRA.exec(url)?.[1];
+	if (jira) return jira;
+	try {
+		const u = new URL(url);
+		return clip(`${u.hostname.replace(/^www\./, "")}${u.pathname}`.replace(/\/$/, ""), 48);
+	} catch {
+		return clip(url, 48);
+	}
+}
+
+// 收到过的 Slack 消息里「频道 ID → 名字」：where 写的是 #频道、DM 某人，去掉「(thread reply)」
+export function channelNames(msgs: Array<{ link?: unknown; where?: unknown }>): Map<string, string> {
+	const out = new Map<string, string>();
+	for (const m of msgs) {
+		if (typeof m.link !== "string" || typeof m.where !== "string") continue;
+		const t = targetOf(m.link);
+		if (t.kind === "slack" && m.where) out.set(t.channel, m.where.replace(/\s*\(thread reply\)$/, ""));
+	}
+	return out;
+}
+
+// 一条消息（收件事件）：时间、谁、在哪、一句摘要、清洗过的链接
+export interface Received { at: string; who: string; where: string; text?: string; href?: string; link?: string; task?: string }
+
+// 任务登记的一项外部输入：有没有接收程序在读（observed，和 omp 里给模型的说法同一套判定）、没有的原因、最近一条消息
+export interface WatchEntry { kind: string; text: string; href?: string; observed: boolean; why?: string; thread?: string; last?: Received }
+const SLACK_KIND: Record<string, string> = { C: "Slack 频道", D: "Slack 私信", G: "Slack 群聊" };
+function inPlan(t: Target, plan: WatchPlan): boolean {
+	const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+	if (t.kind === "slack") return plan.slack.some(p => p.channel === t.channel && (p.thread ?? "") === (t.thread ?? ""));
+	if (t.kind === "github") return plan.github.some(p => same(p.repo, t.repo) && p.number === t.number);
+	if (t.kind === "ado") return plan.ado.some(p => same(p.project, t.project) && same(p.repo, t.repo) && p.id === t.id);
+	if (t.kind === "feishu") return plan.feishu.some(p => p.chat === t.chat);
+	return false;
+}
+export function watchEntry(raw: string, src: Sources, plan?: WatchPlan, names?: ReadonlyMap<string, string>): WatchEntry {
+	const t = targetOf(raw);
+	const link = /^https?:\/\//i.test(raw.trim()) ? cleanLink(raw) : undefined;
+	const kind =
+		t.kind === "slack" ? (t.thread ? "Slack thread" : (SLACK_KIND[t.channel[0]] ?? "Slack"))
+		: t.kind === "feishu" ? "飞书"
+		: t.kind === "github" ? "GitHub PR"
+		: t.kind === "ado" ? "ADO PR"
+		: JIRA.test(raw.trim()) ? "Jira"
+		: /\/_workitems\/edit\/\d+/.test(raw) ? "ADO 工作项"
+		: link ? "链接" : "标识";
+	const e: WatchEntry = { kind, text: link ? linkText(link, names) : raw.trim(), href: link, observed: observed(raw, src), ...(t.kind === "slack" && t.thread ? { thread: t.thread } : {}) };
+	if (e.observed) {
+		if (plan && !inPlan(t, plan)) e.why = "接收清单（state/watch.json）里还没有它：主会话开着调度器模式时会重写清单";
+	} else if (t.kind === "slack") e.why = "本机没配 Slack 接收";
+	else if (t.kind === "feishu") e.why = "本机没配飞书接收";
+	else if (t.kind === "ado") e.why = src.ado ? `ADO 接收只读 ${src.ado} 组织的 PR` : "本机没配 ADO 接收";
+	else if (link) e.why = `${kind === "链接" ? "这类链接" : `${kind} `}没有接收程序，只能靠负责 agent 自己去看`;
+	else e.why = "不是链接：只用来把别处进来的消息归到这个任务";
+	return e;
+}
+
+// 文件尾读 n 行（跳过最后 skip 行），从旧到新；more = 前面还有
+export function tailLines(file: string, n: number, skip = 0): { lines: string[]; more: boolean } {
+	let fd: number;
+	try {
+		fd = openSync(file, "r");
+	} catch {
+		return { lines: [], more: false };
+	}
+	try {
+		const want = n + skip;
+		let pos = fstatSync(fd).size;
+		let buf = Buffer.alloc(0);
+		let lines: string[] = [];
+		while (pos > 0) {
+			const len = Math.min(65536, pos);
+			pos -= len;
+			const chunk = Buffer.alloc(len);
+			readSync(fd, chunk, 0, len, pos);
+			buf = Buffer.concat([chunk, buf]);
+			// 读到的块不一定从行首开始：前一个字节不是换行，第一段就是半行，丢掉
+			let start = 0;
+			if (pos > 0) {
+				const prev = Buffer.alloc(1);
+				readSync(fd, prev, 0, 1, pos - 1);
+				if (prev[0] !== 10) start = buf.indexOf(10) + 1 || buf.length;
+			}
+			lines = buf.subarray(start).toString("utf8").split("\n").filter(l => l.trim());
+			if (lines.length >= want) break;
+		}
+		const end = Math.max(0, lines.length - skip);
+		return { lines: lines.slice(Math.max(0, end - n), end), more: end > n || pos > 0 };
+	} finally {
+		closeSync(fd);
+	}
+}
+
+// 分拣记录：irrelevant = 拦下（只记在这里，不进收件箱）；其余三类照样送达，理由作为 note 带给主会话
+export type TriageCategory = "irrelevant" | "unsure" | "relevant" | "task" | "unsorted"; // unsorted：分拣器超时或失败，消息照样送出
+export interface TriageRow { at: string; category: TriageCategory; task?: string; who: string; where: string; summary: string; reason: string; href?: string; link?: string }
+const CATEGORIES: Record<string, true> = { irrelevant: true, unsure: true, relevant: true, task: true, unsorted: true };
+// records：triage.jsonl 的行（已解析），从旧到新；返回新的在前
+export function triageRows(records: Array<Record<string, unknown>>, names: ReadonlyMap<string, string> = new Map()): TriageRow[] {
+	const out: TriageRow[] = [];
+	for (const r of records) {
+		const str = (k: string) => (typeof r[k] === "string" ? (r[k] as string) : "");
+		const href = str("link") ? cleanLink(str("link")) : undefined;
+		out.push({
+			at: str("at"),
+			category: (CATEGORIES[str("category")] ? str("category") : "unsure") as TriageCategory,
+			...(str("task") ? { task: str("task") } : {}),
+			who: str("who"),
+			where: str("where"),
+			summary: clip(scrubText(str("summary")), 240),
+			reason: clip(scrubText(str("reason")), 200),
+			...(href ? { href, link: linkText(href, names) } : {}),
+		});
+	}
+	return out.reverse();
+}
+export const TRIAGE_PAGE = 100;
+const TRIAGE_SCAN = 600; // 任务页「分拣器认为可能归它」从这么多条里找
+const CLAIMED_SCAN = 300;
+const INBOX_SCAN = 600; // 某项「最近一条」从最近这么多条收件里找
+const TASK_RECENT = 10;
+
+// 已送达消息的原文和 note（inbox/claimed/ 下最新一批），按链接找
+function claimedByLink(dir: string): Map<string, { text?: string; note?: string }> {
+	const out = new Map<string, { text?: string; note?: string }>();
+	let names: string[];
+	try {
+		names = readdirSync(dir).filter(n => n.endsWith(".json")).sort().slice(-CLAIMED_SCAN);
+	} catch {
+		return out;
+	}
+	for (const n of names) {
+		try {
+			const m = JSON.parse(readFileSync(join(dir, n), "utf8"));
+			if (typeof m.link === "string") out.set(m.link, { text: typeof m.text === "string" ? m.text : undefined, note: typeof m.note === "string" ? m.note : undefined });
+		} catch {}
+	}
+	return out;
+}
+
+export interface Monitors {
+	now: string;
+	late: number;
+	sources: Sources;
+	planAt?: string;
+	health: Array<Health & { key: string; state: HealthState }>;
+	tasks: Record<string, { watch: WatchEntry[]; inbox: Received[]; triage: TriageRow[] }>;
+	triage: { rows: TriageRow[]; more: boolean };
+}
+export function buildMonitors(events: Ev[], tasks: Array<{ name: string; watch: string[] }>, root: string = HOME, now: number = Date.now(), src: Sources = sources(join(root, "config.json"))): Monitors {
+	const state = join(root, "state");
+	let plan: WatchPlan | undefined;
+	let planAt: string | undefined;
+	try {
+		const f = join(state, "watch.json");
+		plan = JSON.parse(readFileSync(f, "utf8"));
+		planAt = statSync(f).mtime.toISOString();
+	} catch {}
+	const inbox = events.filter(e => e.kind === "inbox");
+	const scan = tailLines(join(state, "triage.jsonl"), TRIAGE_SCAN);
+	const triageRaw = parse(scan.lines) as Array<Record<string, unknown>>;
+	const names = channelNames([...inbox, ...triageRaw]);
+	const triageAll = triageRows(triageRaw, names);
+	// 一条收件的一句摘要：分拣摘要（一句话）优先，其次已送达消息的原文、note
+	const summaries = new Map<string, string>();
+	for (const [link, m] of claimedByLink(join(root, "inbox/claimed"))) {
+		const s = (m.text ?? "").replace(/\s+/g, " ").trim() || m.note;
+		if (s) summaries.set(link, clip(scrubText(s), 140));
+	}
+	for (const r of triageRaw) if (typeof r.link === "string" && typeof r.summary === "string" && r.summary) summaries.set(r.link, clip(scrubText(r.summary), 140));
+	const received = (e: Ev): Received => {
+		const raw = typeof e.link === "string" ? e.link : "";
+		const href = raw ? cleanLink(raw) : undefined;
+		const text = summaries.get(raw);
+		return { at: e.ts, who: String(e.who ?? ""), where: String(e.where ?? ""), ...(text ? { text } : {}), ...(href ? { href, link: linkText(href, names) } : {}), ...(e.line ? { task: e.line } : {}) };
+	};
+	const recentInbox = inbox.slice(-INBOX_SCAN).reverse();
+	const out: Monitors["tasks"] = {};
+	for (const t of tasks) {
+		const watch = t.watch.map(w => {
+			const e = watchEntry(w, src, plan, names);
+			const hit = recentInbox.find(m => matchTask({ link: typeof m.link === "string" ? m.link : undefined, where: String(m.where ?? "") }, [{ name: t.name, watch: [w] }]).task);
+			return hit ? { ...e, last: received(hit) } : e;
+		});
+		// 排序：清单还没下发的（该盯却没盯上）在前，其次没程序盯、要负责 agent 自己看的，正常在盯的最后
+		const rank = (w: WatchEntry) => (w.observed ? (w.why ? 0 : 2) : 1);
+		watch.sort((a, b) => rank(a) - rank(b));
+		out[t.name] = {
+			watch,
+			inbox: recentInbox.filter(m => m.line === t.name).slice(0, TASK_RECENT).map(received),
+			triage: triageAll.filter(r => r.task === t.name).slice(0, TASK_RECENT),
+		};
+	}
+	const health = [...readHealth(join(state, "health"))].map(([key, h]) => ({ ...h, ...(h.error ? { error: clip(scrubText(h.error), 300) } : {}), key, state: healthState(key, h, now) }));
+	return { now: new Date(now).toISOString(), late: LATE, sources: src, planAt, health, tasks: out, triage: { rows: triageAll.slice(0, TRIAGE_PAGE), more: triageAll.length > TRIAGE_PAGE || scan.more } };
+}
+
+// 分拣记录往前翻：/triage.json?skip=100
+export function triagePage(skip: number, root: string = HOME): { rows: TriageRow[]; more: boolean } {
+	const { lines, more } = tailLines(join(root, "state/triage.jsonl"), TRIAGE_PAGE, Math.max(0, Math.floor(skip) || 0));
+	const records = parse(lines) as Array<Record<string, unknown>>;
+	return { rows: triageRows(records, channelNames(records)), more };
+}
+
+// 页面轮询的版本号：任务表、任务材料，加上接收程序健康、分拣记录、接收清单、收件、配置，任一变了就重画
+export function versionStamp(root: string = HOME): string {
+	const h = new Bun.CryptoHasher("sha1");
+	const stamp = (p: string) => {
+		const st = statSync(p, { throwIfNoEntry: false });
+		h.update(`${p}:${st ? `${st.size}:${st.mtimeMs}` : "-"}\n`);
+	};
+	for (const p of ["tasks/events.jsonl", "state/triage.jsonl", "state/watch.json", "inbox/claimed", "config.json"]) stamp(join(root, p));
+	try {
+		for (const n of readdirSync(join(root, "state/health")).sort()) stamp(join(root, "state/health", n));
+	} catch {}
+	h.update(linesStamp(join(root, "lines")));
+	return h.digest("hex").slice(0, 16);
+}
+
 const STATIC = join(import.meta.dir, "board");
 // 页面用到的第三方文件（mermaid）随仓库放在 board/vendor/，断网也能开；只认这个目录下的一层文件名
 const VENDOR_FILE = /^[\w.\-]+\.(js|css|woff2)$/;
@@ -307,12 +574,14 @@ const TYPES: Record<string, string> = { html: "text/html; charset=utf-8", js: "t
 // 看板的路由：常驻服务（sources/service.ts）和单独运行共用。不认识的路径返回 undefined
 export function boardResponse(req: Request): Response | undefined {
 	const path = new URL(req.url).pathname;
-	// 页面轮询它：任务表或任务材料（新增、改名、删除、改内容）一变就重画
-	if (path === "/version") return new Response(`${existsSync(EVENTS) ? statSync(EVENTS).mtimeMs : 0}-${linesStamp()}`, { headers: { "cache-control": "no-store" } });
+	// 页面轮询它：任务表、任务材料、接收程序健康、分拣记录等一变就重画
+	if (path === "/version") return new Response(versionStamp(), { headers: { "cache-control": "no-store" } });
 	if (path === "/data.json") {
 		const lines = existsSync(EVENTS) ? readFileSync(EVENTS, "utf8").split("\n") : [];
-		return Response.json(buildBoard(lines), { headers: { "cache-control": "no-store" } });
+		const board = buildBoard(lines);
+		return Response.json({ ...board, monitors: buildMonitors(parse(lines), board.tasks) }, { headers: { "cache-control": "no-store" } });
 	}
+	if (path === "/triage.json") return Response.json(triagePage(Number(new URL(req.url).searchParams.get("skip"))), { headers: { "cache-control": "no-store" } });
 	if (path === "/file") {
 		const q = new URL(req.url).searchParams;
 		const rel = q.get("path") ?? "";

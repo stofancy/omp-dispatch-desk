@@ -355,3 +355,84 @@ body.artifact-page{overflow:auto}
 .artifact-header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;border-bottom:1px solid var(--line);margin-bottom:18px}
 .artifact-header h1{font:700 20px/1.4 var(--mono);overflow-wrap:anywhere;margin:0}
 .artifact-header .sub{overflow-wrap:anywhere}
+
+/* ---------- 接收与分拣 ---------- */
+/* 顶栏状态点：平时一个绿点，迟了琥珀，故障红并轻轻呼吸 */
+a.chip{padding:4px 8px;border-radius:6px}
+a.chip:hover{background:var(--panel);color:var(--ink)}
+.chip.warn::before{background:var(--chase)}
+.chip.late::before{background:var(--you)}
+.chip.late{color:var(--you)}
+.chip.bad::before{background:var(--blocked);animation:breathe 1.8s ease-in-out infinite}
+.chip.bad{color:var(--blocked);font-weight:700}
+@keyframes breathe{50%{box-shadow:0 0 0 4px color-mix(in srgb,var(--blocked) 25%,transparent)}}
+.tabs a.al small{color:var(--blocked);font-weight:700}
+.tabs a.al::after{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--blocked);margin-left:5px;vertical-align:2px}
+.warn a.u{text-decoration:underline;text-underline-offset:2px;margin-left:6px;white-space:nowrap}
+a.u:hover{color:#fff}
+
+/* 接收程序：一行一个，「引信条」= 距上次成功 / 2.5 倍预期间隔，刻度在 1 倍处 */
+.hpanel{padding:4px 18px}
+.hrow{display:grid;grid-template-columns:minmax(150px,200px) minmax(120px,1fr) 92px 82px 60px;gap:4px 18px;align-items:center;padding:11px 0;border-bottom:1px dashed var(--line)}
+.hrow:last-child{border-bottom:0}
+.hrow .hl{display:flex;align-items:center;gap:10px;min-width:0}
+.hrow .hl b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hrow .dot{width:8px;height:8px;border-radius:50%;background:var(--c);flex:none}
+.hrow.s-ok .dot{background:color-mix(in srgb,var(--done) 70%,var(--bg))}
+.hrow.s-down .dot{animation:breathe 1.8s ease-in-out infinite}
+.fuse{position:relative;height:5px;border-radius:3px;background:var(--line)}
+.fuse i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:var(--c);transition:width .6s ease}
+.hrow.s-ok .fuse i{background:color-mix(in srgb,var(--done) 45%,var(--line))}
+.fuse em{position:absolute;top:-3px;bottom:-3px;width:1px;background:var(--line-2)}
+.hrow .ha{font-size:12.5px;color:var(--ink-2);text-align:right}
+.hrow .he{font-size:12px;color:var(--muted)}
+.hrow .hs{text-align:right;font-size:12.5px}
+.hrow.s-late,.hrow.s-down{background:linear-gradient(90deg,color-mix(in srgb,var(--c) 9%,transparent),transparent 60%);margin:0 -18px;padding-left:18px;padding-right:18px}
+.hrow.s-late .hl b,.hrow.s-down .hl b{color:var(--ink)}
+.hrow.s-late .ha,.hrow.s-down .ha{color:var(--c);font-weight:700}
+.herr{grid-column:1/-1;font:12px/1.55 var(--mono);color:var(--ink-2);border-left:2px solid var(--c);padding:2px 0 2px 10px;margin-left:18px;word-break:break-word}
+
+/* 分拣记录：账本式，一行一条；拦下的整体降一档亮度，不隐藏 */
+.trgs{display:flex;flex-direction:column}
+.trg{display:grid;grid-template-columns:86px 140px minmax(0,1fr);gap:2px 14px;padding:9px 12px 10px 12px;border-left:2px solid color-mix(in srgb,var(--c) 55%,transparent);border-bottom:1px solid var(--line)}
+.trg .tc .tk{display:block;font-size:11.5px;color:var(--muted);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.trg .tc a.tk:hover{color:var(--ink)}
+.trg:hover{background:var(--panel)}
+.trg .when{font-size:12px;color:var(--muted);padding-top:2px}
+.trg .tc{padding-top:1px}
+.trg .tc a:hover .tag{text-decoration:underline}
+.trg .t1{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;font-size:13px}
+.trg .t1 .muted{font-size:12.5px}
+.trg .t1 a.u{margin-left:auto;font-size:12px;color:var(--muted);text-decoration:underline;text-underline-offset:2px}
+.trg .ts{font-size:14px;line-height:1.55;margin-top:2px}
+.trg .tr{font-size:12.5px;color:var(--muted);margin-top:2px}
+.trg .tr::before{content:"理由 ";font:10.5px var(--mono);letter-spacing:.08em;color:var(--line-2)}
+.trg.c-irrelevant{border-left-color:var(--line-2)}
+.trg.c-irrelevant .ts{color:var(--ink-2)}
+.trg.c-irrelevant .t1 b{font-weight:500;color:var(--ink-2)}
+.panel .trgs .trg{grid-template-columns:76px minmax(0,1fr);padding-left:10px}
+.panel .trgs .trg .tc{grid-column:2}.panel .trgs .trg .tb{grid-column:2}
+.btn.toggle[data-act=tmore]{margin-top:12px}
+
+/* 任务的外部输入：一项一行；没人盯的用空心点、要下发的琥珀边 */
+.wpanel{padding:2px 0}
+.wrow{display:grid;grid-template-columns:104px minmax(0,1fr) minmax(0,1.3fr) auto;gap:4px 16px;align-items:baseline;padding:10px 18px;border-bottom:1px dashed var(--line);border-left:3px solid transparent}
+.wrow:last-child{border-bottom:0}
+.wrow .wk{font-size:11px;letter-spacing:.04em;color:var(--muted);text-transform:uppercase}
+.wrow .wm{min-width:0;overflow-wrap:anywhere}
+.wrow .wm a.u{font-weight:600;text-decoration:underline;text-decoration-color:var(--line-2);text-underline-offset:3px}
+.wrow .why{font-size:12px;color:var(--muted);margin-top:2px}
+.wrow .wl{font-size:13px;color:var(--ink-2);min-width:0;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.wrow.w-off .wm a.u,.wrow.w-off .wm>span:first-child{color:var(--ink-2);font-weight:500}
+.wrow.w-pend{border-left-color:var(--you);background:color-mix(in srgb,var(--you) 6%,transparent)}
+.wrow.w-pend .why{color:var(--you)}
+.tl .rx{display:block;color:var(--ink-2);font-size:12.5px;margin-top:1px}
+.tl a.u{color:var(--muted)}
+.ok-dot{font-size:12px;color:var(--muted);white-space:nowrap}
+.ok-dot::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--done);margin-right:6px;vertical-align:1px}
+@media (max-width:900px){
+  .hrow{grid-template-columns:1fr auto;}.hrow .fuse{grid-column:1/-1;order:5}.hrow .he{display:none}
+  .trg{grid-template-columns:70px minmax(0,1fr)}.trg .tc,.trg .tb{grid-column:2}
+  .wrow{grid-template-columns:minmax(0,1fr) auto}.wrow .wk{grid-column:1/-1}.wrow .wl{grid-column:1/-1}
+}
+.panel .trgs .trg .t1 a.u{margin-left:0}

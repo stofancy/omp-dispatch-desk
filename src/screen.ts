@@ -11,10 +11,10 @@ import { type Trigger, headLabel, headLine, rowFor, tailTriggers } from "./heads
 import { type Fault, faults, readHealth } from "./health";
 import { HEADS, HELD, PLUGIN_ROOT, REVIEWING, WATCH_PLAN } from "./paths";
 import { settings } from "./rules";
-import { hasFeishu, readConfig } from "./setup";
+import { sources } from "./setup";
 import { type PendingGroup, type Table, logError, openItems, openTasks, ownerOfReviewer, pendingByTask, readTable, taskOfReviewer, writeAtomic } from "./table";
 import type { Monitoring } from "./views";
-import { type Sources, observed, watchPlan } from "./watch";
+import { observed, watchPlan } from "./watch";
 
 const WIDGET_KEY = "dispatch-desk";
 const HELD_GRACE_MS = 15_000; // 子代理写完交回后这么久 omp 还没送，就由程序送
@@ -151,16 +151,6 @@ export function messageRow(message: { customType?: string; content?: unknown }, 
 		},
 		isTranscriptBlockCompact: () => !options?.expanded,
 	};
-}
-
-// 本机配了哪些接收程序
-export function sources(): Sources {
-	try {
-		const cfg = readConfig();
-		return { slack: !!cfg.slack, feishu: hasFeishu(cfg), ado: cfg.ado?.org };
-	} catch {
-		return { slack: false, feishu: false };
-	}
 }
 
 // 子代理是哪个任务的：负责 agent 或审查者；都不是返回 undefined

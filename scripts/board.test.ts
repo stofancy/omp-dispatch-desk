@@ -321,6 +321,11 @@ test("接收与分拣汇总：健康、每项最近一条（带摘要、清洗�
 	const page = triagePage(100, root);
 	expect(page.rows.map(r => r.who)).toEqual(Array.from({ length: 51 }, (_, i) => `W${50 - i}`));
 	expect(page.more).toBe(false);
+	// 分拣失败（unsorted）要原样保留，不能被当成「存疑」
+	const failed = JSON.stringify({ at: "2026-12-02T04:00:00Z", category: "unsorted", task: null, who: "Z", where: "#x", link: "", summary: "", reason: "" });
+	writeFileSync(join(root, "state/triage.jsonl"), `${rows.join("\n")}\n${failed}\n`);
+	expect(triagePage(0, root).rows[0].category).toBe("unsorted");
+	writeFileSync(join(root, "state/triage.jsonl"), `${rows.join("\n")}\n`);
 });
 
 test("版本指纹：分拣记录、接收程序健康、接收清单、收件变了都会变", () => {

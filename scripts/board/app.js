@@ -345,10 +345,11 @@ function healthRow(h, late) {
 }
 
 // 分拣类别：拦下的只记在分拣记录里；其余三类照样送达，理由作为 note 带进主会话
-const TCAT = [["irrelevant", "拦下", "parked"], ["unsure", "存疑 · 已送", "you"], ["task", "可能归任务 · 已送", "active"], ["relevant", "相关 · 已送", "waiting"]];
+const TCAT = [["irrelevant", "拦下", "parked"], ["unsure", "存疑 · 已送", "you"], ["task", "可能归任务 · 已送", "active"], ["relevant", "相关 · 已送", "waiting"], ["unsorted", "未分拣 · 已送", "blocked"]];
 const TCAT_OF = Object.fromEntries(TCAT.map(([c, n, k]) => [c, { n, k }]));
 let tcat = "all";
-let triageMore = { rows: [], more: true, loading: false };
+let triageMore = { rows: [], more: true, loading: false, head: "" };
+let triageReset = false; // 首屏有了新记录：翻过的旧页已作废（偏移变了会漏行），提示重新往前翻
 const triageKey = r => `${r.at}|${r.who}|${r.href ?? r.summary}`;
 const triageHay = r => `${r.who} ${r.where} ${r.summary} ${r.reason} ${r.task ?? ""} ${r.link ?? ""}`.toLowerCase();
 
@@ -388,7 +389,7 @@ function homeFeeds(d) {
     <div class="panel hpanel">${health}</div></section>
     ${gapsBlock(d)}
     <section class="grp"><div class="gh"><h2>分拣记录</h2><span class="ct">${uniq.length}</span><span class="hn">拦下的只记在这里，不进收件箱；其余照样送达，理由作为 note 带给主会话</span></div>
-    ${chips}<div class="trgs">${shown.map(triageRow).join("") || `<p class="empty">${q ? `最近 ${uniq.length} 条里没有匹配「${esc(q)}」的，可以再往前看` : "这一类没有记录"}</p>`}</div>${more}</section>`;
+    ${triageReset ? `<p class="muted" style="margin:0 0 8px">有新的分拣记录，已回到最新；需要旧的请再往前看。</p>` : ""}${chips}<div class="trgs">${shown.map(triageRow).join("") || `<p class="empty">${q ? `最近 ${uniq.length} 条里没有匹配「${esc(q)}」的，可以再往前看` : "这一类没有记录"}</p>`}</div>${more}</section>`;
 }
 
 async function loadMoreTriage() {
@@ -397,7 +398,8 @@ async function loadMoreTriage() {
   try {
     const res = await fetch(`triage.json?skip=${data.monitors.triage.rows.length + triageMore.rows.length}`, { cache: "no-store" });
     const page = await res.json();
-    triageMore = { rows: [...triageMore.rows, ...page.rows], more: page.more, loading: false };
+    triageMore = { rows: [...triageMore.rows, ...page.rows], more: page.more, loading: false, head: triageMore.head };
+    triageReset = false;
   } catch { triageMore.loading = false; }
   paint(true);
 }
@@ -727,6 +729,10 @@ async function load(keep) {
     const res = await fetch("data.json", { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     data = await res.json();
+    // 分拣记录按「离文件尾多少条」翻页：首屏变了（来了新记录），旧页的偏移就对不上，清掉让用户重新翻，不留漏行
+    const rows0 = data.monitors.triage.rows, head = `${rows0.length}|${rows0[0] ? triageKey(rows0[0]) : ""}`;
+    if (triageMore.head && triageMore.head !== head && triageMore.rows.length) { triageMore = { rows: [], more: true, loading: false, head }; triageReset = true; }
+    else triageMore.head = head;
   } catch (e) {
     $("#main").innerHTML = `<div class="body"><p class="err">读不到任务表数据：${esc(e.message)}</p></div>`;
     return;
@@ -736,8 +742,9 @@ async function load(keep) {
   // 顶栏状态点：接收程序整体健康，点开是「接收与分拣」
   const bad = sick(data), warn = data.monitors.health.some(h => h.state === "partial");
   const gen = $("#gen");
-  gen.className = `chip${bad.some(h => h.state === "down") ? " bad" : bad.length ? " late" : warn ? " warn" : ""}`;
-  gen.textContent = `${bad.length ? `${bad.map(h => h.label).join("、")} 异常` : warn ? "接收有报错" : "接收正常"} · ${when(data.generated)}`;
+  const none = !data.monitors.health.length; // 刚启动、健康文件还没写出：不能当正常
+  gen.className = `chip${none ? " warn" : bad.some(h => h.state === "down") ? " bad" : bad.length ? " late" : warn ? " warn" : ""}`;
+  gen.textContent = `${none ? "等待接收程序报到" : bad.length ? `${bad.map(h => h.label).join("、")} 异常` : warn ? "接收有报错" : "接收正常"} · ${when(data.generated)}`;
   paint(keep);
 }
 

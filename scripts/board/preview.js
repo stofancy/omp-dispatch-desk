@@ -115,10 +115,11 @@ globalThis.DispatchPreview = (() => {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
   }
+  class Unpreviewable extends Error {}
   function mount(root, path, hash = "") {
     const content = root.querySelector(".preview-content");
     const button = root.querySelector(".preview-update");
-    let shown, checking = false, reading = false;
+    let shown, unavailable, retry = false, checking = false, reading = false;
     const draw = async () => {
       if (reading || !root.isConnected) return;
       reading = true;
@@ -127,7 +128,7 @@ globalThis.DispatchPreview = (() => {
       try {
         const metadata = await revision(path);
         version = metadata?.version ?? null;
-        if (version === null) throw new Error("文件不在任务材料里，或已被删除");
+        if (version === null) throw new Unpreviewable("文件不在任务材料里，或已被删除");
         const x = suffix(path);
         let next;
         if (images.has(x)) {
@@ -136,13 +137,15 @@ globalThis.DispatchPreview = (() => {
           next = Object.assign(document.createElement("iframe"), { src: file(path, `v=${encodeURIComponent(version)}`), title: path });
           if (x !== "pdf") next.setAttribute("sandbox", "");
         } else {
-          if (metadata.size > 10 * 1024 * 1024) throw new Error("文本超过 10 MiB，请下载后打开");
+          if (metadata.size > 10 * 1024 * 1024) throw new Unpreviewable("文本超过 10 MiB，请下载后打开");
           const res = await fetch(file(path), { cache: "no-store" });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const bytes = await res.arrayBuffer();
-          // 未知后缀与无后缀都尝试按 UTF-8 显示。明显是二进制时给出下载指引。
-          const text = new TextDecoder().decode(bytes);
-          if (text.includes("\0")) throw new Error("此文件是二进制，无法用纯文本预览；请点「下载」");
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          // Windows 工具可能输出带 BOM 的 UTF-16；其他文本按 UTF-8 读。
+          const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
+            : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
+          const text = new TextDecoder(encoding).decode(bytes);
+          if (text.includes("\0")) throw new Unpreviewable("此文件是二进制，无法用纯文本预览；请点「下载」");
           next = x === "md" || x === "markdown"
             ? await markdown(text, path)
             : Object.assign(document.createElement("pre"), { className: "raw", textContent: text });
@@ -155,18 +158,23 @@ globalThis.DispatchPreview = (() => {
         if (hash) { jump(next, hash); hash = ""; }
         if (next.matches(".doc")) void diagrams(next);
         shown = version;
+        unavailable = undefined;
+        retry = false;
         button.hidden = true;
       } catch (err) {
         if (!root.isConnected) return;
+        retry = !(err instanceof Unpreviewable);
+        unavailable = retry ? undefined : version;
         if (shown === undefined) {
           content.replaceChildren(Object.assign(document.createElement("p"), { className: "err", textContent: `打不开：${err.message}` }));
-          shown = version;
-        } else {
-          button.textContent = `载入失败，点此重试（${err.message}）`;
+          if (!retry) shown = version;
         }
+        // 临时失败不算已显示这版，也不能让同版本的轮询盖掉重试入口。
+        button.hidden = !retry && (shown === version || shown === undefined);
+        button.textContent = retry ? `载入失败 · 点击重试（${err.message}）` : err.message;
       } finally {
         reading = false;
-        button.disabled = false;
+        button.disabled = unavailable !== undefined;
       }
     };
     button.addEventListener("click", draw);
@@ -177,6 +185,8 @@ globalThis.DispatchPreview = (() => {
       try {
         const current = (await revision(path))?.version ?? null;
         if (reading || !root.isConnected) return;
+        if ((retry && current !== null) || current === unavailable) return;
+        retry = false;
         button.hidden = current === shown;
         button.textContent = current === null ? "文件已移除 · 当前预览保留" : "文件有新版本 · 点击载入";
         button.disabled = current === null;

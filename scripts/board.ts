@@ -250,6 +250,10 @@ export function buildBoard(lines: string[], day: string = today()) {
 	const tasks = [...openTasks(l), ...(generalOpen ? [general] : [])].map(taskOf).sort((a, b) => b.updated.localeCompare(a.updated));
 	const openItems = tasks.flatMap(t => t.items.filter(i => !isClosedKind(i.kind)).map(i => ({ ...i, task: t.name })));
 	const count = (k: Kind) => openItems.filter(i => i.kind === k).length;
+	// 总览卡片「x 个任务的 x 个事项」：每张卡的事项数和它们分属的任务数，客户端直接用，不再自己数
+	const cardOf = (list: Array<{ task?: string; line?: string }>) => ({ tasks: new Set(list.map(i => i.task ?? i.line)).size, items: list.length });
+
+	const archive = [...l.tasks.values()].filter(t => (t.name === GENERAL ? !generalOpen && !!l.items.get(GENERAL)?.size : isDone(t.status))).map(taskOf).sort((a, b) => b.updated.localeCompare(a.updated));
 
 	return {
 		generated: new Date().toISOString(),
@@ -263,6 +267,13 @@ export function buildBoard(lines: string[], day: string = today()) {
 			review: count("review"),
 			chaseDue: openItems.filter(i => i.chase && i.chase <= day).length,
 			asks: l.asks.size,
+			cards: {
+				ask: cardOf([...l.asks.values()]),
+				you: cardOf(openItems.filter(i => i.kind === "you")),
+				blocked: cardOf(openItems.filter(i => i.kind === "blocked")),
+				chase: cardOf(openItems.filter(i => i.chase && i.chase <= day)),
+				done: cardOf([...tasks, ...archive].flatMap(t => t.items.filter(i => isClosedKind(i.kind)).map(i => ({ task: t.name })))),
+			},
 		},
 		asks: [...l.asks.values()].sort((a, b) => a.n - b.n).map(a => ({ ...(askLog.get(a.n) ?? { ...a, state: "open" as const }), detail: askDetail(a.line, a.n) })),
 		// 待定栏：和 omp 输入框上方的卡片同源（pendingByTask），按任务合并
@@ -272,7 +283,7 @@ export function buildBoard(lines: string[], day: string = today()) {
 		tidy: tasks.flatMap(t => t.tidy),
 		tasks,
 		// 已完成、已取消的任务整份带上：总览「已完成」卡片从这里进，详情页和进行中的任务同一个
-		archive: [...l.tasks.values()].filter(t => (t.name === GENERAL ? !generalOpen && !!l.items.get(GENERAL)?.size : isDone(t.status))).map(taskOf).sort((a, b) => b.updated.localeCompare(a.updated)),
+		archive,
 		closed: [...l.tasks.values()].filter(t => t.name !== GENERAL && isDone(t.status)).map(t => ({ name: t.name, title: t.title, status: t.status, updated: last.get(t.name) ?? "" })).sort((a, b) => b.updated.localeCompare(a.updated)),
 		actions: l.actions.filter(a => a.kind === "action").slice(-ACTIONS_MAX).reverse(),
 	};

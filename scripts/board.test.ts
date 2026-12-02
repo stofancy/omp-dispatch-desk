@@ -185,3 +185,28 @@ test("归档：取消的任务和关掉最后一项的「日常」都能在 arch
 	expect(d.archive.find(t => t.name === "C-1")?.daily).toBe(false);
 	expect(d.archive.find(t => t.name === "C-1")?.links[0]?.url).toBe("https://x.io/a");
 });
+
+test("总览卡片：每张卡的事项数和所属任务数，和各分类的实际事项一致", () => {
+	const d = buildBoard([
+		ev("task", "A-1", { title: "a", agent: "A1", done_when: "x" }),
+		ev("task", "A-2", { title: "b", agent: "A2", done_when: "x" }),
+		ev("task", "A-3", { title: "c", agent: "A3", done_when: "x" }),
+		ev("item", "A-1", { id: "T1", title: "1", state: "等你" }),
+		ev("item", "A-1", { id: "T2", title: "2", state: "等你" }),
+		ev("item", "A-2", { id: "T1", title: "3", state: "等你" }),
+		ev("item", "A-2", { id: "T2", title: "4", state: "卡住", chase: "2026-11-30" }),
+		ev("item", "A-2", { id: "T3", title: "5", state: "完成" }),
+		ev("item", "A-3", { id: "T1", title: "6", state: "取消" }),
+		ev("task", "A-3", { status: "取消" }),
+		ev("ask", "A-1", { n: 1, text: "q" }),
+		ev("ask", "A-1", { n: 2, text: "q" }),
+	], "2026-12-01");
+	const c = d.summary.cards;
+	expect(c.you).toEqual({ tasks: 2, items: 3 });
+	expect(c.blocked).toEqual({ tasks: 1, items: 1 });
+	expect(c.chase).toEqual({ tasks: 1, items: 1 });
+	expect(c.ask).toEqual({ tasks: 1, items: 2 });
+	expect(c.done).toEqual({ tasks: 2, items: 2 });
+	expect(c.you.items).toBe(d.summary.you);
+	expect(c.ask.items).toBe(d.asks.length);
+});

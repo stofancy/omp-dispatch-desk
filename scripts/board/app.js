@@ -242,7 +242,8 @@ function viewCount(v, items) {
 
 function homeTop(d) {
   const s = d.summary, items = allItems(d).filter(isOpen);
-  const tile = (v, n, label, desc, k) => `<button class="tile k-${k}${n ? " hot" : ""}${view === v ? " on" : ""}${v === "ask" ? " ask" : ""}" data-view="${v}"><span class="n">${n}</span><span class="lb">${label}</span><span class="ds">${desc}</span></button>`;
+  // 卡片：主数字是事项数（要你动手的量），上一行小字写它们分属几个任务；「x 个任务的 x 个事项」
+  const tile = (v, c, label, desc, k, unit = "事项") => `<button class="tile k-${k}${c.items ? " hot" : ""}${view === v ? " on" : ""}${v === "ask" ? " ask" : ""}" data-view="${v}"><span class="lb">${label}</span><span class="of">${c.tasks} 个任务的</span><span class="n"><b>${c.items}</b><i>个${unit}</i></span><span class="ds">${desc}</span></button>`;
   const need = [s.asks && `${s.asks} 个待决定`, s.you && `${s.you} 项等你`, s.blocked && `${s.blocked} 项卡住`, s.chaseDue && `${s.chaseDue} 项该催`].filter(Boolean);
   const tabs = [["todo", "待办", ""], ["map", "进度图", ""], ["tidy", "需要整理", d.tidy.length], ["log", "动态与已关闭", ""]];
   return `<div class="top">
@@ -250,11 +251,11 @@ function homeTop(d) {
     <h1>${need.length ? `现在要你动手：${need.join("、")}` : "现在没有要你动手的事"}</h1>
     <p class="sub">${s.tasks} 个任务在跑，${s.items} 项未关闭；等别人 <b>${s.waiting}</b>，待审查 <b>${s.review}</b>，进行中 <b>${items.filter(i => i.kind === "active").length}</b></p>
     <div class="focus">
-      ${tile("ask", s.asks, "待我决定", "问题等你拍板", "ask")}
-      ${tile("you", s.you, "等我", "事项在等你", "you")}
-      ${tile("blocked", s.blocked, "卡住", "没人能往下走", "blocked")}
-      ${tile("chase", s.chaseDue, "今天该催", "催办日已到", "chase")}
-      ${tile("done", doneCount(d), "已完成", `${closedTasks(d).length} 个任务已关闭 · 点开回看`, "done")}
+      ${tile("ask", s.cards.ask, "待我决定", "问题等你拍板", "ask", "提问")}
+      ${tile("you", s.cards.you, "等我", "事项在等你", "you")}
+      ${tile("blocked", s.cards.blocked, "卡住", "没人能往下走", "blocked")}
+      ${tile("chase", s.cards.chase, "今天该催", "催办日已到", "chase")}
+      ${tile("done", s.cards.done, "已完成", `${closedTasks(d).length} 个任务已关闭 · 点开回看`, "done")}
     </div>
     <nav class="tabs">${tabs.map(([k, n, c]) => `<a href="#/${k === "todo" ? "" : k}" class="${rt.tab === k ? "cur" : ""}">${n}${c !== "" ? `<small>${c}</small>` : ""}</a>`).join("")}</nav></div>`;
 }

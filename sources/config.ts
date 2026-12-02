@@ -77,6 +77,15 @@ export function writeHealth(key: string, label: string, everyS: number, error?: 
 export interface SlackWatch { channels: Map<string, string>; threads: Map<string, string> }
 interface ChatWatch { slack: SlackWatch; feishu: Map<string, string | undefined> }
 let watchCache: { mtime: number; watch: ChatWatch } | undefined;
+// 未完成任务的名字（watch.json 的 tasks）；没有这份清单返回 undefined，不过滤。频道配置里写死的任务关了就不再算归属
+export function openTaskNames(): Set<string> | undefined {
+	try {
+		const tasks = JSON.parse(readFileSync(join(HOME, "state", "watch.json"), "utf8")).tasks;
+		return Array.isArray(tasks) ? new Set(tasks.map((t: { name: string }) => t.name)) : undefined;
+	} catch {
+		return undefined;
+	}
+}
 function chatWatch(): ChatWatch {
 	const path = join(HOME, "state", "watch.json");
 	let mtime = 0;

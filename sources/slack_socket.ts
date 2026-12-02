@@ -6,7 +6,7 @@
 // 配了 triage 时，配置里没归到任务（没写 line）的频道里不紧急的消息要先分拣：这里不写，留给 slack_poll.py（它读原文和 thread 的开头去分拣）。
 // 断线期间的事件 Slack 不会补发，由 slack_poll.py 定时补读关注的地方；两边写同一条消息只进一次。
 // 连接会悄悄死掉（切 VPN、机器休眠后进程和连接都还在，但再也收不到东西）：每 30 秒发一次心跳，90 秒没回音就重连。
-import { config, readSecret, slackWatch, writeEvent, writeHealth } from "./config";
+import { config, openTaskNames, readSecret, slackWatch, writeEvent, writeHealth } from "./config";
 
 const slack = config.slack;
 if (!slack) throw new Error("config.json 里没有 slack 配置");
@@ -79,7 +79,7 @@ async function handle(ev: SlackMessage): Promise<void> {
 		who,
 		where: place + (reply ? " (thread reply)" : ""),
 		link,
-		line: direct || mention ? undefined : (watched?.line ?? task),
+		line: direct || mention ? undefined : ((watched?.line && (openTaskNames()?.has(watched.line) ?? true) ? watched.line : undefined) ?? task),
 		urgent: direct || mention,
 		text: ev.text?.slice(0, 1000),
 		parent: reply ? await parentOf(ev.channel, ev.thread_ts!) : undefined,

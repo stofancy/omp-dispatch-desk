@@ -128,6 +128,8 @@ def main():
                 ts = float(m["ts"])
                 newest = max(newest, ts)
                 here = linked(meta, ch, m.get("thread_ts") or m["ts"])  # 广播到频道的 thread 回复归它所在的 thread
+                if muted(ch, m.get("thread_ts") or m["ts"]):
+                    here = {**here, "line": None}
                 if ts > cur and m.get("user") != ME and m.get("subtype") in (None, "thread_broadcast"):
                     got.append((ch, here, m, None, None))
                 if float(m.get("latest_reply", 0)) > cur:

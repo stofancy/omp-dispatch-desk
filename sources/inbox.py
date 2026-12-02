@@ -79,6 +79,12 @@ def open_tasks():
     return {t["name"] for t in names} if isinstance(names, list) else None
 
 
+def muted(channel, thread):
+    """config.json 的 slack.muted_threads（"频道:thread_ts" 列表）里的讨论串：不再算频道配置里写死的任务的，消息当作没归到任务、照常分拣。
+    撤回：从列表里删掉，重启常驻服务。"""
+    return f"{channel}:{thread}" in (CONFIG.get("slack", {}).get("muted_threads") or [])
+
+
 def live_line(line, open_names=None):
     """频道配置里写死的 line 指向已关闭的任务时不再算归属：消息当作没归到任务，照常走分拣。"""
     open_names = open_tasks() if open_names is None else open_names

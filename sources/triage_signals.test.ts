@@ -89,6 +89,12 @@ test("triage: 纯致谢不送模型、记为 irrelevant；有内容的照常问�
 	expect(JSON.parse(readFileSync(join(home, "seen.json"), "utf8")).msgs.map((m: { who: string }) => m.who)).toEqual(["B"]);
 });
 
+test("muted: 配置里列的讨论串静音，同频道别的讨论串不受影响", () => {
+	writeFileSync(join(home, "config.json"), JSON.stringify({ triage: { about: "Parker", command: fakeOmp }, slack: { muted_threads: ["C1:1700000000.000100"] } }));
+	expect(py(`print(json.dumps([muted("C1", "1700000000.000100"), muted("C1", "1700000000.000200"), muted("C2", "1700000000.000100")]))`)).toEqual([true, false, false]);
+	writeFileSync(join(home, "config.json"), JSON.stringify({ triage: { about: "Parker", command: fakeOmp } }));
+});
+
 test("live_line: 频道配置里写死的任务关了就不再算归属；没有任务清单时不过滤", () => {
 	expect(py(`print(json.dumps([live_line("T1", {"T1"}), live_line("T2", {"T1"}), live_line("T2", None), live_line(None, {"T1"})]))`)).toEqual(["T1", null, "T2", null]);
 });

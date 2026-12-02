@@ -67,8 +67,11 @@ async function handle(ev: SlackMessage): Promise<void> {
 	const mention = (ev.text ?? "").includes(`<@${slack.me}>`);
 	const watch = slackWatch();
 	const task = watch.channels.get(ev.channel) ?? watch.threads.get(`${ev.channel}:${ev.thread_ts ?? ev.ts}`);
+	// 配置里列为静音的讨论串（slack.muted_threads，"频道:thread_ts"）：不再算频道写死的任务的，像没归任务的消息一样留给分拣
+	const muted = !!slack.muted_threads?.includes(`${ev.channel}:${ev.thread_ts ?? ev.ts}`);
+	const channelLine = muted ? undefined : watched?.line && (openTaskNames()?.has(watched.line) ?? true) ? watched.line : undefined;
 	if (!watched && !direct && !mention && !task) return;
-	if (watched && !watched.line && !direct && !mention && !task && config.triage) return;
+	if (watched && !channelLine && !direct && !mention && !task && config.triage) return;
 	const who = await lookup("users.info", "user", ev.user);
 	const reply = ev.thread_ts && ev.thread_ts !== ev.ts;
 	const place = watched?.name ?? (ev.channel_type === "im" ? `DM ${who}` : direct ? "group DM" : await lookup("conversations.info", "channel", ev.channel));
@@ -79,7 +82,7 @@ async function handle(ev: SlackMessage): Promise<void> {
 		who,
 		where: place + (reply ? " (thread reply)" : ""),
 		link,
-		line: direct || mention ? undefined : ((watched?.line && (openTaskNames()?.has(watched.line) ?? true) ? watched.line : undefined) ?? task),
+		line: direct || mention ? undefined : (channelLine ?? task),
 		urgent: direct || mention,
 		text: ev.text?.slice(0, 1000),
 		parent: reply ? await parentOf(ev.channel, ev.thread_ts!) : undefined,

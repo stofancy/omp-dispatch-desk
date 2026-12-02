@@ -1,6 +1,6 @@
 /* 任务看板：只渲染 /data.json（scripts/board.ts 每次请求从任务表现算）。
- * 路由：#/ 待办（总览）  #/map 全局进度图  #/tidy 需要整理  #/log 动态
- *       #/t/<任务> 看板  #/t/<任务>/map 进度图  #/t/<任务>/info 背景与审查  #/t/<任务>/log 时间线  #/t/<任务>/artifacts 产物  #/f/<数据目录里的路径> 读文件
+ * 路由：#/ 待办（总览）  #/map 全局进度图  #/tidy 需要整理  #/feeds 接收与分拣  #/log 动态
+ *       #/t/<任务> 看板  #/t/<任务>/map 进度图  #/t/<任务>/info 背景与审查  #/t/<任务>/watch 外部输入  #/t/<任务>/log 时间线  #/t/<任务>/artifacts 产物  #/f/<数据目录里的路径> 读文件
  *       #/s/<任务> 一屏摘要（截图用）
  * 点事项在右侧抽屉看详情，不跳页。键盘：? 看全部快捷键。 */
 "use strict";
@@ -245,11 +245,13 @@ function homeTop(d) {
   // 卡片：主数字是事项数（要你动手的量），上一行小字写它们分属几个任务；「x 个任务的 x 个事项」
   const tile = (v, c, label, desc, k, unit = "事项") => `<button class="tile k-${k}${c.items ? " hot" : ""}${view === v ? " on" : ""}${v === "ask" ? " ask" : ""}" data-view="${v}"><span class="lb">${label}</span><span class="of">${c.tasks} 个任务的</span><span class="n"><b>${c.items}</b><i>个${unit}</i></span><span class="ds">${desc}</span></button>`;
   const need = [s.asks && `${s.asks} 个待决定`, s.you && `${s.you} 项等你`, s.blocked && `${s.blocked} 项卡住`, s.chaseDue && `${s.chaseDue} 项该催`].filter(Boolean);
-  const tabs = [["todo", "待办", ""], ["map", "进度图", ""], ["tidy", "需要整理", d.tidy.length], ["log", "动态与已关闭", ""]];
+  const bad = sick(d);
+  const tabs = [["todo", "待办", ""], ["map", "进度图", ""], ["tidy", "需要整理", d.tidy.length], ["feeds", "接收与分拣", bad.length || ""], ["log", "动态与已关闭", ""]];
   return `<div class="top">
     <div class="eyebrow">${esc(d.today)} · 总览</div>
     <h1>${need.length ? `现在要你动手：${need.join("、")}` : "现在没有要你动手的事"}</h1>
     <p class="sub">${s.tasks} 个任务在跑，${s.items} 项未关闭；等别人 <b>${s.waiting}</b>，待审查 <b>${s.review}</b>，进行中 <b>${items.filter(i => i.kind === "active").length}</b></p>
+    ${bad.length ? `<p class="warn">⚠ 接收程序${bad.map(h => `「${esc(h.label)}」上次成功 ${ago(h.ok_at)}（预期每 ${every(h.every_s)}）`).join("，")}：这段时间的外部消息可能没进来。<a class="u" href="#/feeds">看接收与分拣 →</a></p>` : ""}
     <div class="focus">
       ${tile("ask", s.cards.ask, "待我决定", "问题等你拍板", "ask", "提问")}
       ${tile("you", s.cards.you, "等我", "事项在等你", "you")}
@@ -257,7 +259,7 @@ function homeTop(d) {
       ${tile("chase", s.cards.chase, "今天该催", "催办日已到", "chase")}
       ${tile("done", s.cards.done, "已完成", `${closedTasks(d).length} 个任务已关闭 · 点开回看`, "done")}
     </div>
-    <nav class="tabs">${tabs.map(([k, n, c]) => `<a href="#/${k === "todo" ? "" : k}" class="${rt.tab === k ? "cur" : ""}">${n}${c !== "" ? `<small>${c}</small>` : ""}</a>`).join("")}</nav></div>`;
+    <nav class="tabs">${tabs.map(([k, n, c]) => `<a href="#/${k === "todo" ? "" : k}" class="${rt.tab === k ? "cur" : ""}${k === "feeds" && c ? " al" : ""}">${n}${c !== "" ? `<small>${c}</small>` : ""}</a>`).join("")}</nav></div>`;
 }
 
 // 已完成：关闭的任务（点进去是只读存档）和所有已完成、已取消的事项，新的在前，按任务分组
@@ -317,10 +319,112 @@ function homeLog(d) {
     <div class="panel"><h3>已关闭任务 <small class="muted mono">${d.closed.length}</small></h3><ul class="tl">${d.closed.map(t => `<li><span class="when">${when(t.updated)}</span><span>${esc(t.name)} <span class="muted">${esc(t.title)} · ${esc(t.status)}</span></span></li>`).join("") || "<li>（无）</li>"}</ul></div></div>`;
 }
 
+// ---------- 接收与分拣 ----------
+// 接收程序的健康：state 由服务端按 health.ts 判（late = 超过 2.5 倍间隔，down = 输入框上方也会报的故障）
+const HSTATE = { ok: ["正常", "done"], partial: ["有报错", "chase"], late: ["迟了", "you"], down: ["故障", "blocked"] };
+const ago = ts => {
+  if (!ts) return "从没有";
+  const m = Math.max(0, Math.round((Date.now() - new Date(ts)) / 6e4));
+  return m < 1 ? "刚刚" : m < 90 ? `${m} 分钟前` : m < 2880 ? `${Math.round(m / 60)} 小时前` : `${Math.round(m / 1440)} 天前`;
+};
+const every = s => (s < 120 ? `${s} 秒` : s < 7200 ? `${Math.round(s / 60)} 分钟` : `${Math.round(s / 3600)} 小时`);
+const sick = d => d.monitors.health.filter(h => h.state === "late" || h.state === "down");
+const ext = (href, text) => (href ? `<a class="u" href="${esc(href)}" target="_blank" rel="noreferrer">${esc(text)}</a>` : esc(text));
+
+function healthRow(h, late) {
+  const [label, k] = HSTATE[h.state];
+  const gone = h.ok_at ? (Date.now() - new Date(h.ok_at)) / 1000 : Infinity;
+  const pct = Math.min(100, (gone / (h.every_s * late)) * 100);
+  return `<div class="hrow k-${k} s-${h.state}">
+    <span class="hl"><i class="dot"></i><b>${esc(h.label)}</b></span>
+    <span class="fuse" title="距上次成功 / ${late} 倍预期间隔；刻度是 1 倍"><i style="width:${pct}%"></i><em style="left:${100 / late}%"></em></span>
+    <span class="ha mono" title="${esc(h.ok_at ?? "")}">${ago(h.ok_at)}</span>
+    <span class="he mono">每 ${every(h.every_s)}</span>
+    <span class="hs">${h.state === "ok" ? `<span class="muted">${label}</span>` : tag(`k-${k}`, label)}</span>
+    ${h.error ? `<div class="herr">最近的错${h.error_since ? `（从 ${when(h.error_since)} 起）` : ""}：${esc(h.error)}</div>` : ""}</div>`;
+}
+
+// 分拣类别：拦下的只记在分拣记录里；其余三类照样送达，理由作为 note 带进主会话
+const TCAT = [["irrelevant", "拦下", "parked"], ["unsure", "存疑 · 已送", "you"], ["task", "可能归任务 · 已送", "active"], ["relevant", "相关 · 已送", "waiting"]];
+const TCAT_OF = Object.fromEntries(TCAT.map(([c, n, k]) => [c, { n, k }]));
+let tcat = "all";
+let triageMore = { rows: [], more: true, loading: false };
+const triageKey = r => `${r.at}|${r.who}|${r.href ?? r.summary}`;
+const triageHay = r => `${r.who} ${r.where} ${r.summary} ${r.reason} ${r.task ?? ""} ${r.link ?? ""}`.toLowerCase();
+
+function triageRow(r) {
+  const c = TCAT_OF[r.category];
+  const known = r.task && everyTask(data).some(t => t.name === r.task);
+  const task = r.task ? (known ? `<a class="tk mono" href="#/t/${enc(r.task)}">→ ${esc(r.task)}</a>` : `<span class="tk mono">→ ${esc(r.task)}</span>`) : "";
+  return `<div class="trg k-${c.k} c-${r.category}">
+    <span class="when mono">${when(r.at)}</span>
+    <span class="tc">${tag(`k-${c.k}`, c.n)}${task}</span>
+    <div class="tb"><div class="t1"><b>${esc(r.who)}</b><span class="muted">${esc(r.where)}</span>${r.href ? ext(r.href, "原消息 ↗") : ""}</div>
+    <div class="ts">${esc(r.summary)}</div><div class="tr">${esc(r.reason)}</div></div></div>`;
+}
+
+function gapsBlock(d) {
+  const list = d.tasks.flatMap(t => (d.monitors.tasks[t.name]?.watch ?? []).filter(w => w.why).map(w => ({ ...w, task: t.name })));
+  const all = d.tasks.reduce((n, t) => n + (d.monitors.tasks[t.name]?.watch.length ?? 0), 0);
+  const pend = list.filter(w => w.observed).length;
+  const open = gopen.has("gaps") ? gopen.get("gaps") : pend > 0;
+  const hint = `${d.tasks.length} 个任务登记了 ${all} 项，${all - list.length} 项有程序在盯${pend ? `，<b class="due">${pend} 项还没下发给接收程序</b>` : ""}`;
+  if (!list.length) return `<section class="grp sec"><div class="gh"><h2>没人盯的外部输入</h2><span class="ct">0</span><span class="hn">${hint}</span></div></section>`;
+  return `<details class="grp sec" data-g="gaps"${open ? " open" : ""}><summary><div class="gh"><h2>没人盯的外部输入</h2><span class="ct">${list.length}</span><span class="hn">${hint}</span></div></summary>
+    <div class="panel" style="padding:4px 8px"><table class="t"><tr><th>任务</th><th>类型</th><th>登记的</th><th>为什么没程序盯</th></tr>${list.map(w => `<tr><td class="mono"><a href="#/t/${enc(w.task)}/watch">${esc(w.task)}</a></td><td class="mono muted">${esc(w.kind)}</td><td>${ext(w.href, w.text)}</td><td class="${w.observed ? "due" : "muted"}">${esc(w.why)}</td></tr>`).join("")}</table></div></details>`;
+}
+
+function homeFeeds(d) {
+  const m = d.monitors, src = m.sources;
+  const has = (on, name, off = "未配置") => `<span class="${on ? "" : "muted"}">${name} ${on ? "✓" : off}</span>`;
+  const health = m.health.length ? m.health.map(h => healthRow(h, m.late)).join("") : `<p class="empty">state/health/ 下还没有任何接收程序报到。常驻服务没起，或者还没装。</p>`;
+  const rows = [...m.triage.rows, ...triageMore.rows];
+  const seen = new Set(), uniq = rows.filter(r => { const k = triageKey(r); return !seen.has(k) && seen.add(k); });
+  const hitQ = uniq.filter(r => !q || triageHay(r).includes(q.toLowerCase()));
+  const shown = hitQ.filter(r => tcat === "all" || r.category === tcat);
+  const chips = `<div class="bar">${[["all", "全部", hitQ.length], ...TCAT.map(([c, n]) => [c, n, hitQ.filter(r => r.category === c).length])].map(([c, n, k]) => `<button class="f${tcat === c ? " on" : ""}" data-tcat="${c}">${n}<small>${k}</small></button>`).join("")}${q ? `<button class="f clear" data-act="clearq">搜索「${esc(q)}」× </button>` : ""}<span class="muted" style="margin-left:auto;font-size:12px">按 <kbd>/</kbd> 搜人名、频道、摘要</span></div>`;
+  const more = triageMore.more && (m.triage.more || triageMore.rows.length) ? `<button class="btn toggle" data-act="tmore"${triageMore.loading ? " disabled" : ""}>${triageMore.loading ? "载入中…" : `再往前看 100 条（已看 ${uniq.length} 条）`}</button>` : `<p class="muted" style="font-size:12px">到头了：更早的记录已轮转出 state/triage.jsonl</p>`;
+  return `<section class="grp"><div class="gh"><h2>接收程序</h2><span class="ct">${m.health.length}</span><span class="hn">本机接收：${has(src.slack, "Slack")} · ${has(src.feishu, "飞书")} · ${has(!!src.ado, src.ado ? `ADO ${esc(src.ado)}` : "ADO")} · GitHub PR 轮询 · 超过 ${m.late} 倍间隔没成功算迟了</span></div>
+    <div class="panel hpanel">${health}</div></section>
+    ${gapsBlock(d)}
+    <section class="grp"><div class="gh"><h2>分拣记录</h2><span class="ct">${uniq.length}</span><span class="hn">拦下的只记在这里，不进收件箱；其余照样送达，理由作为 note 带给主会话</span></div>
+    ${chips}<div class="trgs">${shown.map(triageRow).join("") || `<p class="empty">${q ? `最近 ${uniq.length} 条里没有匹配「${esc(q)}」的，可以再往前看` : "这一类没有记录"}</p>`}</div>${more}</section>`;
+}
+
+async function loadMoreTriage() {
+  triageMore.loading = true;
+  paint(true);
+  try {
+    const res = await fetch(`triage.json?skip=${data.monitors.triage.rows.length + triageMore.rows.length}`, { cache: "no-store" });
+    const page = await res.json();
+    triageMore = { rows: [...triageMore.rows, ...page.rows], more: page.more, loading: false };
+  } catch { triageMore.loading = false; }
+  paint(true);
+}
+
+// 任务页「外部输入」：登记的每一项、有没有程序盯、最近一条消息；下面是送到这个任务的消息和分拣器认为可能归它的
+const receivedLi = r => `<li><span class="when">${when(r.at)}</span><span><b>${esc(r.who)}</b> <span class="muted">${esc(r.where)}</span>${r.href ? ` ${ext(r.href, "↗")}` : ""}${r.text ? `<span class="rx">${esc(r.text)}</span>` : ""}</span></li>`;
+function watchTab(t) {
+  const m = data.monitors.tasks[t.name];
+  if (!m) return t.watch.length ? `<div class="panel"><p class="muted">任务已关闭，接收程序不再盯这些：</p><ul>${t.watch.map(w => `<li>${link(w)}</li>`).join("")}</ul></div>` : `<p class="empty">这个任务没有登记外部输入</p>`;
+  const on = m.watch.filter(w => w.observed && !w.why).length;
+  const rows = m.watch.map(w => {
+    const st = !w.observed ? ["off", "靠负责 agent", "plain"] : w.why ? ["pend", "还没下发", "k-you"] : ["on", "程序在盯", "k-done"];
+    const last = w.last ? `<span class="mono muted">${ago(w.last.at)}</span> <b>${esc(w.last.who)}</b>${w.last.text ? `：${esc(w.last.text)}` : ""}` : `<span class="muted">${w.observed ? "最近没收到过" : "—"}</span>`;
+    return `<div class="wrow w-${st[0]}"><span class="wk mono">${esc(w.kind)}</span>
+      <div class="wm">${ext(w.href, w.text)}${w.thread ? `<div class="why mono">thread 始于 ${when(new Date(Number(w.thread) * 1000).toISOString())}</div>` : ""}${w.why ? `<div class="why">${esc(w.why)}</div>` : ""}</div>
+      <div class="wl">${last}</div><span class="ws">${st[0] === "on" ? `<span class="ok-dot">${st[1]}</span>` : tag(st[2], st[1])}</span></div>`;
+  }).join("");
+  return `<p class="sub" style="margin:0 0 12px">登记 <b>${m.watch.length}</b> 项 · 程序在盯 <b>${on}</b> 项${m.watch.length - on ? ` · 其余 <b>${m.watch.length - on}</b> 项要负责 agent 自己去看，或等清单下发` : ""}</p>
+    ${rows ? `<div class="panel wpanel">${rows}</div>` : `<p class="empty">这个任务没有登记外部输入。主会话用 tasktable_task 的 watch_add 登记链接，接收程序就会去读。</p>`}
+    <div class="two"><div class="panel"><h3>最近送到这个任务的消息 <small class="muted mono">${m.inbox.length}</small></h3><ul class="tl">${m.inbox.map(receivedLi).join("") || "<li>（无）</li>"}</ul></div>
+    <div class="panel"><h3>分拣器认为可能归它的 <small class="muted mono">${m.triage.length}</small></h3><div class="trgs">${m.triage.map(triageRow).join("") || '<p class="muted">（最近 600 条分拣记录里没有）</p>'}</div></div></div>`;
+}
+
 const mmBox = (id, title, sub, t) => `<div class="mmwrap"><div class="cap"><h2>${title}</h2><span>${sub}</span></div><div class="mm" data-mm="${esc(id)}"><div class="mm-load">图表载入中…</div></div>${legend(t, true)}</div>`;
 
 function home(d) {
-  const body = rt.tab === "map" ? mmBox("global", "全局进度：任务 → 事项状态", "线越粗事项越多；点任务名进入该任务", null) : rt.tab === "tidy" ? homeTidy(d) : rt.tab === "log" ? homeLog(d) : homeTodo(d);
+  const body = rt.tab === "map" ? mmBox("global", "全局进度：任务 → 事项状态", "线越粗事项越多；点任务名进入该任务", null) : rt.tab === "tidy" ? homeTidy(d) : rt.tab === "log" ? homeLog(d) : rt.tab === "feeds" ? homeFeeds(d) : homeTodo(d);
   return homeTop(d) + `<div class="body">${body}</div>`;
 }
 
@@ -347,7 +451,7 @@ function boardTab(t) {
 function infoTab(t) {
   const reviews = [t.review && reviewHtml("整个任务", t.review), ...t.items.filter(i => i.review).map(i => reviewHtml(`${i.id} ${i.title}`, i.review))].filter(Boolean).join("");
   return `<div class="two"><div>
-    <div class="panel"><h3>目标</h3><p>${esc(t.goal || "（无）")}</p><h3>完成判据</h3><p>${esc(t.doneWhen || "（无）")}</p>${t.watch.length ? `<h3>盯的外部输入</h3><ul>${t.watch.map(w => `<li>${link(w)}</li>`).join("")}</ul>` : ""}</div>
+    <div class="panel"><h3>目标</h3><p>${esc(t.goal || "（无）")}</p><h3>完成判据</h3><p>${esc(t.doneWhen || "（无）")}</p></div>
     <div class="panel"><h3>已定 <small class="muted mono">${t.decisions.length}</small></h3><ul class="tl">${t.decisions.map(x => `<li><span class="when">${esc(x.date)}</span><span>${esc(x.text)}</span></li>`).join("") || "<li>（无）</li>"}</ul></div></div>
     <div>${reviews || `<div class="panel"><h3>审查记录</h3><p class="muted">（无）</p></div>`}</div></div>`;
 }
@@ -380,8 +484,8 @@ function detail(d) {
   const t = everyTask(d).find(x => x.name === rt.task);
   if (!t) return `<div class="body"><p class="err">没有这个任务「${esc(rt.task)}」。</p><p><a href="#/">回总览</a></p></div>`;
   const base = `#/t/${enc(t.name)}`;
-  const tabs = [["board", "看板", ""], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["artifacts", "产物", artCount(t)], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
-  const body = rt.tab === "map" ? mmBox(`task:${t.name}`, "事项进度流程", "卡点 → 进行中 → 待审查 → 完成；点事项看详情", t) : rt.tab === "asks" ? asksTab(t) : rt.tab === "artifacts" ? filesTab(t) : rt.tab === "info" ? infoTab(t) : rt.tab === "log" ? logTab(t) : boardTab(t);
+  const tabs = [["board", "看板", ""], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["artifacts", "产物", artCount(t)], ["watch", "外部输入", t.watch.length], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
+  const body = rt.tab === "map" ? mmBox(`task:${t.name}`, "事项进度流程", "卡点 → 进行中 → 待审查 → 完成；点事项看详情", t) : rt.tab === "asks" ? asksTab(t) : rt.tab === "artifacts" ? filesTab(t) : rt.tab === "watch" ? watchTab(t) : rt.tab === "info" ? infoTab(t) : rt.tab === "log" ? logTab(t) : boardTab(t);
   const open = t.items.filter(isOpen);
   const rv = t.review ? (t.review.verdict === "pass" ? '<b class="verdict pass">通过</b>' : '<b class="verdict fail">不通过</b>') : "无";
   return `<div class="top">
@@ -600,7 +704,7 @@ function parseRoute() {
   if (p[0] === "s") return { page: "s", task: dec(p[1] ?? "") };
   if (p[0] === "f") return { page: "f", path: dec(p.slice(1).join("/")) };
   if (p[0] === "t") return { page: "t", task: dec(p[1] ?? ""), tab: p[2] || "board" };
-  return { page: "home", tab: ["map", "tidy", "log"].includes(p[0]) ? p[0] : "todo" };
+  return { page: "home", tab: ["map", "tidy", "feeds", "log"].includes(p[0]) ? p[0] : "todo" };
 }
 
 function paint(keep) {
@@ -629,7 +733,11 @@ async function load(keep) {
   }
   idx = index(data);
   if (sel && !idx.has(sel)) sel = null;
-  $("#gen").textContent = `生成于 ${when(data.generated)}`;
+  // 顶栏状态点：接收程序整体健康，点开是「接收与分拣」
+  const bad = sick(data), warn = data.monitors.health.some(h => h.state === "partial");
+  const gen = $("#gen");
+  gen.className = `chip${bad.some(h => h.state === "down") ? " bad" : bad.length ? " late" : warn ? " warn" : ""}`;
+  gen.textContent = `${bad.length ? `${bad.map(h => h.label).join("、")} 异常` : warn ? "接收有报错" : "接收正常"} · ${when(data.generated)}`;
   paint(keep);
 }
 
@@ -660,7 +768,7 @@ function showHelp(on) {
   if (on) h.innerHTML = `<div class="box"><h2>快捷键</h2><dl>
     <dt><kbd>/</kbd></dt><dd>搜索事项、任务、下一步</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在事项列表里下移 / 上移</dd>
     <dt><kbd>Enter</kbd></dt><dd>打开选中事项的详情抽屉</dd><dt><kbd>Esc</kbd></dt><dd>关抽屉 / 清搜索 / 关帮助</dd>
-    <dt><kbd>1</kbd>–<kbd>4</kbd></dt><dd>切换当前页的标签</dd><dt><kbd>h</kbd></dt><dd>回总览</dd>
+    <dt><kbd>1</kbd>–<kbd>7</kbd></dt><dd>切换当前页的标签</dd><dt><kbd>h</kbd></dt><dd>回总览</dd>
     <dt><kbd>c</kbd></dt><dd>任务页：复制给同事的文字</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl></div>`;
 }
 
@@ -675,6 +783,9 @@ document.addEventListener("click", e => {
   if (act === "help") return showHelp(true);
   if (act === "closed") { showClosed = !showClosed; return paint(true); }
   if (act === "clearq") { q = ""; $("#q").value = ""; return paint(true); }
+  if (act === "tmore") return loadMoreTriage();
+  const tc = t.closest("[data-tcat]")?.dataset.tcat;
+  if (tc) { tcat = tc; return paint(true); }
   const v = t.closest("[data-view]")?.dataset.view;
   if (v) return setView(v);
   const mmNode = t.closest(".mm .node");
@@ -692,7 +803,7 @@ document.addEventListener("toggle", e => { const g = e.target.dataset?.g; if (g)
 window.addEventListener("hashchange", () => (/^#\/(f\/|t\/[^/]+\/artifacts)/.test(location.hash) ? load(false) : paint(false)));
 $("#q").addEventListener("input", e => {
   q = e.target.value.trim();
-  if (q && (rt.page === "home" ? rt.tab !== "todo" : true)) { location.hash = "#/"; return; }
+  if (q && (rt.page === "home" ? rt.tab !== "todo" && rt.tab !== "feeds" : true)) { location.hash = "#/"; return; }
   paint(true);
 });
 document.addEventListener("keydown", e => {
@@ -712,7 +823,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Enter" && sel && e.target.closest?.("[data-open]") !== null || (e.key === "Enter" && sel && document.activeElement === document.body)) setSel(sel, true);
   else if (e.key === "h") location.hash = "#/";
   else if (e.key === "c" && rt.page === "t") $("[data-copy]")?.click();
-  else if (/^[1-4]$/.test(e.key)) $$(".tabs a")[Number(e.key) - 1]?.click();
+  else if (/^[1-7]$/.test(e.key)) $$(".tabs a")[Number(e.key) - 1]?.click();
 });
 
 // 任务表或任务材料一变就重画（打开着的文件页也重新载入），保留滚动位置。初始版本在页面加载时先取，头一个轮询周期内的改动也能发现

@@ -12,6 +12,8 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
+import hashlib
+
 from inbox import CONFIG, health, line_of, load_state, save_state, watch_plan, write_event
 
 ADO_RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798"  # Azure DevOps 的 AAD 资源 ID，固定值
@@ -58,6 +60,15 @@ def iso_ago(seconds):
 
 def iso_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_write_event = write_event
+
+
+def write_event(source, who, where, link, *, note=None, **kw):
+    """同一条动态（链接加类型）只进一次收件箱：游标没存下来（轮询中途被重启、状态文件被重置）重读时不会重复推送。"""
+    key = hashlib.sha1(f"{link}|{note}".encode()).hexdigest()[:16]
+    return _write_event(source, who, where, link, note=note, key=key, **kw)
 
 
 def wanted_hit(kind, body):
@@ -165,7 +176,8 @@ def github(state, watched, failed):
         if p.get("state") != "open":
             repo, n = m.group(1), m.group(2)
             try:  # 两轮之间收到的评论（比如「合并后记得回填工单」）关闭前沿同一游标补读一次；读不了就不清状态，下一轮再来
-                emit(collect(repo, n, seen[url]), seen[url], me, url, f"{repo}#{n} {p['title'][:60]}", line_of(p["title"]), repo, n, {}, {})
+                since = max(seen[url], iso_ago(2 * 86400))  # 老版本不清已关闭 PR 的游标，存着的可能是几周前的：只补读最近两天，不把旧评论全翻出来
+                emit(collect(repo, n, since), since, me, url, f"{repo}#{n} {p['title'][:60]}", line_of(p["title"]), repo, n, {}, {})
             except Exception as exc:
                 failed.append(f"github {repo}#{n} final read: {exc}")
                 continue

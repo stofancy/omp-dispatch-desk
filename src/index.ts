@@ -455,8 +455,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	pi.registerCommand("dispatch-setting", setupCommand);
 
 	// 整频道监听的提问：不管是用户编号短答，还是模型用 tasktable_ask 的 close/decide 记下批准，答「批准」才写进任务的盯办项
-	const applyWatchApproval = (ask: Ask | undefined, outcome: string, sid: string, ctx?: Ctx) => {
-		if (ask?.watchPending && /^\s*(批准|同意|可以|是|yes|ok)\s*$/i.test(outcome)) record({ sid, kind: "task", line: ask.watchPending.task, watch_add: ask.watchPending.entries }, ctx);
+	// 只有用户本人的编号短答（「N 批准」）才启用；模型的 tasktable_ask close/decide 只能关掉提问，不会启用监听
+	const applyWatchApproval = (ask: Ask | undefined, outcome: string, sid: string) => {
+		if (ask?.watchPending && /^\s*(批准|同意|可以|是|yes|ok)\s*$/i.test(outcome)) record({ sid, kind: "task", line: ask.watchPending.task, watch_add: ask.watchPending.entries });
 	};
 	const recordInput = async (text: string, ctx: Ctx) => {
 		if (!naming.getSessionName?.()) await naming.setSessionName?.(TITLE); // 会话还没名字：赶在 omp 按第一句话自动起名之前定下来
@@ -735,7 +736,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			}
 			const { task: _task, agent: _agent, ...rest } = p;
 			const fields = Object.fromEntries(Object.entries({ ...rest, agent }).filter(([, v]) => (Array.isArray(v) ? v.length : typeof v === "string")));
-			if (!Object.keys(fields).length) throw new Error("nothing to change");
+			if (!Object.keys(fields).length) {
+				if (held.length) return { content: [{ type: "text", text: `channel watch needs the operator's approval: registered question ${readTable().lastAsk}; nothing else changed` }] };
+				throw new Error("nothing to change");
+			}
 			record({ sid: s, kind: "task", line: task, ...fields }, ctx);
 			const blind = p.watch_add?.length ? screen.coverage(p.watch_add) : "";
 			return { content: [{ type: "text", text: `${isNew ? `created ${task}. Now spawn its owner with the task tool, name="${agent}".` : `updated ${task}`}${blind}` }] };
@@ -796,9 +800,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const line = p.task?.trim() || (p.n === undefined ? undefined : readTable().asks.get(p.n)?.line) || GENERAL;
 			if (p.action === "close") {
 				if (p.n === undefined || !readTable().asks.has(p.n)) throw new Error(`no open question ${p.n}`);
-				const closing = readTable().asks.get(p.n);
 				record({ sid: s, kind: "ask_close", line, n: p.n, outcome: p.outcome ?? "", by: "model" }, ctx);
-				applyWatchApproval(closing, p.outcome ?? "", s, ctx);
 				return { content: [{ type: "text", text: `closed ${p.n}` }] };
 			}
 			if (!p.text) throw new Error("text is required");
@@ -814,11 +816,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				return { content: [{ type: "text", text: `question number ${n}${decided ? `\n${decided}\nIf one of these already answers it, close ${n} now (action=close) instead of asking.` : ""}` }] };
 			}
 			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }) }, ctx);
-			const answered = p.n === undefined ? undefined : readTable().asks.get(p.n);
-			if (p.n !== undefined && answered) {
-				record({ sid: s, kind: "ask_close", line, n: p.n, outcome: p.text, by: "operator" });
-				applyWatchApproval(answered, p.text, s, ctx);
-			}
+			if (p.n !== undefined && readTable().asks.has(p.n)) record({ sid: s, kind: "ask_close", line, n: p.n, outcome: p.text, by: "operator" });
 			return { content: [{ type: "text", text: "decision recorded" }] };
 		},
 	};

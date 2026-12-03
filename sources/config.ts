@@ -7,7 +7,7 @@ export const HOME = process.env.DISPATCH_DESK_HOME ?? join(process.env.XDG_DATA_
 const INBOX = join(HOME, "inbox");
 
 export interface Secret { file: string; json_key?: string }
-export interface SlackConfig { domain: string; me: string; user_token: Secret; app_token: Secret; channels: Record<string, { name: string; line?: string }> }
+export interface SlackConfig { domain: string; me: string; user_token: Secret; app_token: Secret; channels: Record<string, { name: string; line?: string }>; groups?: string[]; muted_threads?: string[] }
 export interface FeishuAccount { profile: string; bot: boolean; poll: boolean }
 export interface FeishuConfig { accounts: FeishuAccount[] }
 export interface Config { slack?: SlackConfig; feishu?: FeishuConfig; triage?: { about?: string; model?: string; command?: string }; reminders?: { file?: string } }
@@ -77,6 +77,15 @@ export function writeHealth(key: string, label: string, everyS: number, error?: 
 export interface SlackWatch { channels: Map<string, string>; threads: Map<string, string> }
 interface ChatWatch { slack: SlackWatch; feishu: Map<string, string | undefined> }
 let watchCache: { mtime: number; watch: ChatWatch } | undefined;
+// 未完成任务的名字（watch.json 的 tasks）；没有这份清单返回 undefined，不过滤。频道配置里写死的任务关了就不再算归属
+export function openTaskNames(): Set<string> | undefined {
+	try {
+		const tasks = JSON.parse(readFileSync(join(HOME, "state", "watch.json"), "utf8")).tasks;
+		return Array.isArray(tasks) ? new Set(tasks.map((t: { name: string }) => t.name)) : undefined;
+	} catch {
+		return undefined;
+	}
+}
 function chatWatch(): ChatWatch {
 	const path = join(HOME, "state", "watch.json");
 	let mtime = 0;

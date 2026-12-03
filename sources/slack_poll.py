@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from inbox import CONFIG, TRIAGE, earlier_in_thread, health, load_state, log_triage, read_secret, save_state, seen, slack_hook, slack_thread_key, triage, triage_reason, watch_plan, write_event
+from inbox import CONFIG, bind_channels, muted, open_tasks, TRIAGE, earlier_in_thread, health, load_state, log_triage, read_secret, save_state, seen, slack_hook, slack_thread_key, triage, triage_reason, watch_plan, write_event
 
 SLACK = CONFIG["slack"]
 ME = SLACK["me"]
@@ -99,14 +99,10 @@ def main():
     found = []
     failed = []
     plan = watch_plan().get("slack", [])
-    channels = dict(SLACK["channels"])
-    for w in plan:  # 任务登记的整个频道或私信：和配置里的频道一样读。配置里没归到任务的频道被任务登记了，就算那个任务的，不再分拣
-        if w.get("thread"):
-            continue
-        if w["channel"] not in channels:
-            channels[w["channel"]] = {"name": place_name(w["channel"], users), "line": w["task"]}
-        elif not channels[w["channel"]].get("line"):
-            channels[w["channel"]] = {**channels[w["channel"]], "line": w["task"]}
+    open_names = open_tasks()
+    channels, ignored = bind_channels(SLACK["channels"], plan, open_names, lambda ch: place_name(ch, users))
+    if ignored:
+        print(f"{time.strftime('%F %T')} ignoring channels with no open task: {', '.join(ignored)}")
     # 整个频道在读时，任务登记过的单条 thread 里的消息直接归那个任务、不分拣：不靠下面单读 thread 那一遍（刚登记的 thread 第一次只记位置，单读也可能失败）
     threads = {(w["channel"], w["thread"]): w["task"] for w in plan if w.get("thread")}
 
@@ -127,6 +123,8 @@ def main():
                 ts = float(m["ts"])
                 newest = max(newest, ts)
                 here = linked(meta, ch, m.get("thread_ts") or m["ts"])  # 广播到频道的 thread 回复归它所在的 thread
+                if muted(ch, m.get("thread_ts") or m["ts"]):
+                    here = {**here, "line": None}
                 if ts > cur and m.get("user") != ME and m.get("subtype") in (None, "thread_broadcast"):
                     got.append((ch, here, m, None, None))
                 if float(m.get("latest_reply", 0)) > cur:

@@ -114,3 +114,43 @@ toolTest("下一步提到已有事项但没有登记依赖时，返回文字提�
 	const linked = await update({ task: "A", id: "T2", next: "等 T1 完成", after_add: ["T1"] });
 	assert.equal(linked.content[0].text, "recorded A/T2");
 `);
+
+test("整频道监听：tasktable_task 先登记提问不生效（只加频道时也返回提问编号）；模型 close/decide 不能启用；用户编号短答「批准」才写进盯办", () => {
+	const root = mkdtempSync(join(tmpdir(), "dispatch-chan-test-"));
+	try {
+		const result = Bun.spawnSync([process.execPath, "-e", `
+			import assert from "node:assert/strict";
+			import install from "./index";
+			import { setOn } from "./switch";
+			import { readTable } from "./table";
+			const schema = { describe: () => schema, optional: () => schema };
+			const zod = Object.fromEntries(["array", "enum", "number", "object", "string"].map(k => [k, () => schema]));
+			const ctx = { cwd: process.cwd(), isIdle: () => true, sessionManager: { getSessionFile: () => "main.jsonl" }, setInterval() {}, ui: { notify() {} } };
+			setOn("main", true);
+			const on = new Map(), tools = new Map();
+			install({ zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool: t => tools.set(t.name, t), getSessionName: () => "调度" }, async () => ({ ok: true }))
+			await on.get("session_start")({}, ctx);
+			const task = p => tools.get("tasktable_task").execute("id", p, undefined, undefined, ctx);
+			const ask = p => tools.get("tasktable_ask").execute("id", p, undefined, undefined, ctx);
+			const CH = "https://x.slack.com/archives/C0A82JJNUE5", TH = "https://x.slack.com/archives/C0A82JJNUE5/p1796266960570799";
+			const watch = t => readTable().tasks.get(t).watch;
+			const open = () => [...readTable().asks.keys()][0];
+			await task({ task: "T", agent: "ownerT", done_when: "x", watch_add: [CH, TH] });
+			assert.deepEqual(watch("T"), [TH]);
+			await ask({ action: "close", n: open(), outcome: "批准" }); // 模型不能启用
+			assert.deepEqual(watch("T"), [TH]);
+			const r = await task({ task: "T", watch_add: [CH] }); // 只加频道：返回提问编号、不报 nothing to change
+			assert.match(r.content[0].text, /question [0-9]+/);
+			await ask({ action: "decide", n: open(), text: "批准" });
+			assert.deepEqual(watch("T"), [TH]);
+			const r2 = await task({ task: "T", watch_add: [CH] });
+			const n = readTable().lastAsk;
+			await on.get("input")({ text: n + " 批准" }, ctx); // 用户本人的编号短答
+			assert.deepEqual(watch("T"), [TH, CH]);
+		`], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root } });
+		expect(result.stderr.toString()).toBe("");
+		expect(result.exitCode).toBe(0);
+	} finally {
+		rmSync(root, { recursive: true });
+	}
+});

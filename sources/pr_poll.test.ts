@@ -1,0 +1,148 @@
+// GitHub 事件过滤：评论、改动请求照推；approve 不直接推，凑齐可合并才推一次。
+import { expect, test } from "bun:test";
+
+function py(code: string): unknown {
+	const r = Bun.spawnSync(["python3", "-c", `import json, sys, os, tempfile\nos.environ["DISPATCH_DESK_HOME"] = tempfile.mkdtemp()\nopen(os.environ["DISPATCH_DESK_HOME"] + "/config.json", "w").write("{}")\nsys.path.insert(0, ${JSON.stringify(import.meta.dir)})\nfrom pr_poll import *\n${code}`]);
+	if (r.exitCode) throw new Error(r.stderr.toString());
+	return JSON.parse(r.stdout.toString());
+}
+
+test("wanted_hit: 评论和改动请求推；approve、空正文的 COMMENTED 外壳、DISMISSED 不推", () => {
+	expect(py(`print(json.dumps([wanted_hit("comment", "x"), wanted_hit("review comment", "x"), wanted_hit("review CHANGES_REQUESTED", ""), wanted_hit("review COMMENTED", "总体意见"), wanted_hit("review COMMENTED", ""), wanted_hit("review APPROVED", "lgtm"), wanted_hit("review DISMISSED", "")]))`))
+		.toEqual([true, true, true, true, false, false, false]);
+});
+
+test("ready_to_merge: 审查齐了且合并状态放行才算；必需检查没过（BLOCKED）、草稿、冲突、还在算（UNKNOWN）都不算", () => {
+	expect(py(`v = lambda d, m, draft=False: {"reviewDecision": d, "mergeStateStatus": m, "isDraft": draft}
+print(json.dumps([ready_to_merge(v("APPROVED", "CLEAN")), ready_to_merge(v("APPROVED", "UNSTABLE")), ready_to_merge(v("APPROVED", "BLOCKED")), ready_to_merge(v("APPROVED", "UNKNOWN")), ready_to_merge(v("APPROVED", "DIRTY")), ready_to_merge(v("APPROVED", "CLEAN", True)), ready_to_merge(v("", "CLEAN")), ready_to_merge(v(None, "BLOCKED")), ready_to_merge(v("REVIEW_REQUIRED", "CLEAN")), ready_to_merge(v("CHANGES_REQUESTED", "CLEAN"))]))`))
+		.toEqual([true, true, false, false, false, false, true, false, false, false]);
+});
+
+
+// 假 gh：一个打开的 PR（别人开的、任务登记的），评论/review 由测试给；pr view 的结果和是否报错由测试给
+const sim = (rounds: string) => py(`
+import pr_poll
+from pr_poll import iso_ago
+pr_poll.gh_event = lambda *a, **k: EVENTS.append(k.get("note"))
+EVENTS = []
+URL = "https://github.com/o/r/pull/7"
+S = {"gh_me": "me", "gh": {URL: "2026-01-01T00:00:00Z"}}
+R = {"reviews": [], "comments": [], "view": {}, "view_fail": False, "t": 0}
+def fake(args):
+    a = " ".join(args)
+    if "search prs" in a: return []
+    if args[:2] == ["gh", "api"] and args[2].endswith("/pulls/7"): return {"state": "open", "html_url": URL, "number": 7, "title": "t", "updated_at": f"2026-01-0{R['t']}T00:00:00Z"}
+    if "/issues/7/comments" in a: return R["comments"]
+    if "/pulls/7/comments" in a: return []
+    if "/pulls/7/reviews" in a: return R["reviews"]
+    if args[:3] == ["gh", "pr", "view"]:
+        if R["view_fail"]: raise RuntimeError("boom")
+        return R["view"]
+pr_poll.run_json = fake
+PLAN = [{"repo": "o/r", "number": 7, "task": "T"}]
+FAILED = []
+def rnd(t, reviews=(), comments=(), view=None, fail=False):
+    R.update(t=t, reviews=list(reviews), comments=list(comments), view=view or {}, view_fail=fail)
+    pr_poll.github(S, PLAN, FAILED)
+def approve(t): return {"submitted_at": f"2026-01-0{t}T01:00:00Z", "user": {"login": "bob"}, "html_url": f"u{t}", "state": "APPROVED", "body": ""}
+OK = {"reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN", "isDraft": False}
+${rounds}
+print(json.dumps({"events": EVENTS, "failed": len(FAILED), "seen": S["gh"][URL]}))`) as { events: string[]; failed: number; seen: string };
+
+test("approve 凑齐可合并只推一次：之后再来 approve、decision 仍是 APPROVED 也不再推；decision 变过再回来才重新等", () => {
+	const out = sim(`
+rnd(2, [approve(2)], view={"reviewDecision": "REVIEW_REQUIRED", "mergeStateStatus": "BLOCKED", "isDraft": False})
+rnd(3, [approve(2), approve(3)], view=OK)
+rnd(4, [approve(2), approve(3), approve(4)], view=OK)
+rnd(5, [approve(2), approve(3), approve(4), approve(5)], view=OK)
+rnd(6, [], view={"reviewDecision": "CHANGES_REQUESTED", "mergeStateStatus": "BLOCKED", "isDraft": False})
+rnd(7, [approve(7)], view=OK)`);
+	expect(out.events).toEqual(["review APPROVED: ready to merge", "review APPROVED: ready to merge"]);
+});
+
+test("gh pr view 失败：评论已写出的游标照样前进（不重推）、记进 failed、不中止", () => {
+	const c = { created_at: "2026-01-02T02:00:00Z", user: { login: "bob" }, html_url: "c1", body: "请看" };
+	const out = sim(`
+rnd(2, [approve(2)], [${JSON.stringify(c)}], fail=True)
+rnd(3, [approve(2)], [${JSON.stringify(c)}], fail=True)`);
+	expect(out.events).toEqual(["comment"]);
+	expect(out.failed).toBe(2);
+	expect(out.seen >= "2026-01-03").toBe(true);
+});
+
+test("CI 先阻塞后放行：BLOCKED 时不推「可合并」，放行那一轮才推一次", () => {
+	const out = sim(`
+BLK = {"reviewDecision": "APPROVED", "mergeStateStatus": "BLOCKED", "isDraft": False}
+rnd(2, [approve(2)], view=BLK)
+rnd(3, [approve(2)], view=BLK)
+rnd(4, [approve(2)], view=OK)
+rnd(5, [approve(2)], view=OK)`);
+	expect(out.events).toEqual(["review APPROVED: ready to merge"]);
+});
+
+test("带正文的 approve：正文照评论推，批准状态另记，之后凑齐照推「可合并」", () => {
+	const out = sim(`
+a = approve(2); a["body"] = "合并前先补截图"
+rnd(2, [a], view={"reviewDecision": "APPROVED", "mergeStateStatus": "BLOCKED", "isDraft": False})
+rnd(3, [a], view=OK)`);
+	expect(out.events).toEqual(["review APPROVED", "review APPROVED: ready to merge"]);
+});
+
+test("两轮之间收到评论并合并：关闭前补读评论，再推 merged；读不了就不清状态下一轮再来", () => {
+	const out = sim(`
+URL2 = "https://github.com/o/r/pull/8"
+S["gh"][URL2] = "2026-01-01T00:00:00Z"
+def fake2(args):
+    a = " ".join(args)
+    if args[:2] == ["gh", "api"] and args[2].endswith("/pulls/8"): return {"state": "closed", "html_url": URL2, "title": "t8", "merged_at": "2999-01-02T00:00:00Z", "merged_by": {"login": "bob"}}
+    if "/issues/8/comments" in a: return [{"created_at": iso_ago(3600), "user": {"login": "bob"}, "html_url": "c8", "body": "合并后记得回填工单"}]
+    if "/pulls/8/" in a: return []
+    return fake(args)
+pr_poll.run_json = fake2
+rnd(2)`);
+	expect(out.events).toEqual(["comment", "merged"]);
+});
+
+test("同一条动态重复写只进一次收件箱：游标丢了重读不会重复推送", () => {
+	const r = Bun.spawnSync(["python3", "-c", `import json, sys, os, tempfile
+os.environ["DISPATCH_DESK_HOME"] = tempfile.mkdtemp()
+open(os.environ["DISPATCH_DESK_HOME"] + "/config.json", "w").write("{}")
+sys.path.insert(0, ${JSON.stringify(import.meta.dir)})
+import pr_poll, glob
+a = pr_poll.gh_event("bob", "o/r#1 t", "https://x/pull/1#c1", note="comment", text="hi")
+b = pr_poll.gh_event("bob", "o/r#1 t", "https://x/pull/1#c1", note="comment", text="hi")
+c = pr_poll.gh_event("bob", "o/r#1 t", "https://x/pull/1#c2", note="comment", text="hi")
+print(json.dumps([a, b, c, len(glob.glob(os.environ["DISPATCH_DESK_HOME"] + "/inbox/new/*.json"))]))`]);
+	if (r.exitCode) throw new Error(r.stderr.toString());
+	expect(JSON.parse(r.stdout.toString())).toEqual([true, false, true, 2]);
+});
+
+test("很久以前已关闭、游标还停在旧日期的 PR：只补读最近两天的评论，旧评论不重新推", () => {
+	const out = sim(`
+URL2 = "https://github.com/o/r/pull/8"
+S["gh"][URL2] = "2026-01-01T00:00:00Z"
+def fake2(args):
+    a = " ".join(args)
+    if args[:2] == ["gh", "api"] and args[2].endswith("/pulls/8"): return {"state": "closed", "html_url": URL2, "title": "t8", "merged_at": "2026-01-02T00:00:00Z", "merged_by": {"login": "bob"}}
+    if "/issues/8/comments" in a: return [{"created_at": "2026-01-02T00:00:00Z", "user": {"login": "bob"}, "html_url": "old", "body": "旧评论"}, {"created_at": iso_ago(3600), "user": {"login": "bob"}, "html_url": "new", "body": "新评论"}]
+    if "/pulls/8/" in a: return []
+    return fake(args)
+pr_poll.run_json = fake2
+rnd(2)`);
+	expect(out.events).toEqual(["comment"]);
+});
+
+test("ADO 事件不去重：同一个讨论串的第二条回复、第二位审批人的投票都照推", () => {
+	const r = Bun.spawnSync(["python3", "-c", `import json, sys, os, tempfile, glob
+os.environ["DISPATCH_DESK_HOME"] = tempfile.mkdtemp()
+open(os.environ["DISPATCH_DESK_HOME"] + "/config.json", "w").write("{}")
+sys.path.insert(0, ${JSON.stringify(import.meta.dir)})
+import pr_poll
+a = pr_poll.write_event("ado", "ann", "w", "https://dev/pr/1?discussionId=5", note="comment", text="first")
+b = pr_poll.write_event("ado", "bob", "w", "https://dev/pr/1?discussionId=5", note="comment", text="second")
+c = pr_poll.write_event("ado", "ann", "w", "https://dev/pr/1", note="vote: approved")
+d = pr_poll.write_event("ado", "bob", "w", "https://dev/pr/1", note="vote: approved")
+print(json.dumps([a, b, c, d, len(glob.glob(os.environ["DISPATCH_DESK_HOME"] + "/inbox/new/*.json"))]))`]);
+	if (r.exitCode) throw new Error(r.stderr.toString());
+	expect(JSON.parse(r.stdout.toString())).toEqual([true, true, true, true, 4]);
+});

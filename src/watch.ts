@@ -123,6 +123,12 @@ export function targetOf(entry: string): Target {
 	return { kind: "none" };
 }
 
+// 整频道级的监听（Slack 公开/私有频道，没有指到 thread 或消息）：新加要用户批准。私信（D 开头）和 thread、PR 不算
+export function isChannelWatch(entry: string): boolean {
+	const t = targetOf(entry);
+	return t.kind === "slack" && !t.thread && /^[CG]/.test(t.channel);
+}
+
 // 本机配了哪些接收程序（config.json）：GitHub 的 PR 轮询不用配置
 export interface Sources { slack: boolean; feishu: boolean; ado?: string }
 

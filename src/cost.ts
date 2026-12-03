@@ -312,8 +312,17 @@ type RoleMatch =
 	| { kind: "task"; task: string; role: "owner" | "helper" | "reviewer"; fileBase: string }
 	| { kind: "unassigned" };
 
-function classifyFile(filePath: string, sids: string[], agentToTask: Map<string, string>): RoleMatch {
+function classifyFile(
+	filePath: string,
+	sids: string[],
+	sessionAgentToTask: Map<string, string>,
+	fallbackAgentToTask: Map<string, string>,
+): RoleMatch {
 	const norm = filePath.replace(/\\/g, "/");
+	const resolve = (sid: string, rawName: string): string | undefined => {
+		const k = squash(rawName);
+		return sessionAgentToTask.get(`${sid}\0${k}`) ?? fallbackAgentToTask.get(k);
+	};
 	for (const sid of sids) {
 		if (norm.endsWith(`/${sid}.jsonl`) || norm === `${sid}.jsonl`) return { kind: "main" };
 		const marker = `/${sid}/`;
@@ -325,10 +334,10 @@ function classifyFile(filePath: string, sids: string[], agentToTask: Map<string,
 			const name = parts[0].slice(0, -6);
 			const rev = /^(.+?)Review\d*$/i.exec(name);
 			if (rev) {
-				const task = agentToTask.get(squash(rev[1]));
+				const task = resolve(sid, rev[1]);
 				if (task) return { kind: "task", task, role: "reviewer", fileBase: name };
 			}
-			const task = agentToTask.get(squash(name));
+			const task = resolve(sid, name);
 			if (task) return { kind: "task", task, role: "owner", fileBase: name };
 			return { kind: "unassigned" };
 		}
@@ -336,10 +345,10 @@ function classifyFile(filePath: string, sids: string[], agentToTask: Map<string,
 			const parent = parts[0];
 			const rev = /^(.+?)Review\d*$/i.exec(parent);
 			if (rev) {
-				const task = agentToTask.get(squash(rev[1]));
+				const task = resolve(sid, rev[1]);
 				if (task) return { kind: "task", task, role: "reviewer", fileBase: parent };
 			}
-			const task = agentToTask.get(squash(parent));
+			const task = resolve(sid, parent);
 			if (task) return { kind: "task", task, role: "helper", fileBase: parent };
 			return { kind: "unassigned" };
 		}
@@ -372,16 +381,26 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 	const table = foldEvents(events.map(e => JSON.stringify(e)));
 
 	const bornOf = new Map<string, string>();
-	const agentToTask = new Map<string, string>();
-	// 记录每个任务下的事项更新事件时间线，以及审查者名字到具体事项的精确映射
+	// 按「会话 + agent」精确记录归属；若同名 agent 在不同会话归属不同任务，不互相覆盖，全局兜底仅保留无歧义的唯一映射
+	const sessionAgentToTask = new Map<string, string>();
+	const agentTaskSet = new Map<string, Set<string>>();
+	const recordAgent = (sid: string, agentName: string, taskName: string) => {
+		const k = squash(agentName);
+		if (!k) return;
+		if (sid) sessionAgentToTask.set(`${sid}\0${k}`, taskName);
+		let set = agentTaskSet.get(k);
+		if (!set) agentTaskSet.set(k, (set = new Set()));
+		set.add(taskName);
+	};
 	const itemTimeline = new Map<string, Array<{ ts: number; id: string }>>();
 	const reviewerToItem = new Map<string, string>(); // `${task}\0${squash(reviewer)}` -> itemId
 	for (const ev of events) {
 		const line = String(ev.line ?? "");
 		if (!line || line === GENERAL) continue;
+		const sid = String(ev.sid ?? "").trim();
 		if (ev.ts && !bornOf.has(line)) bornOf.set(line, ev.ts);
 		if (ev.kind === "task" && typeof ev.agent === "string" && ev.agent.trim()) {
-			agentToTask.set(squash(ev.agent.trim()), line);
+			recordAgent(sid, ev.agent.trim(), line);
 		}
 		if (ev.kind === "item" && typeof ev.id === "string" && ev.id) {
 			const ts = Date.parse(ev.ts) || 0;
@@ -396,8 +415,12 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 	for (const tl of itemTimeline.values()) tl.sort((a, b) => a.ts - b.ts);
 	for (const t of table.tasks.values()) {
 		if (t.name === GENERAL) continue;
-		if (t.agent) agentToTask.set(squash(t.agent), t.name);
-		if (!agentToTask.has(squash(t.name))) agentToTask.set(squash(t.name), t.name);
+		if (t.agent) recordAgent("", t.agent, t.name);
+		if (!agentTaskSet.has(squash(t.name))) recordAgent("", t.name, t.name);
+	}
+	const fallbackAgentToTask = new Map<string, string>();
+	for (const [k, set] of agentTaskSet) {
+		if (set.size === 1) fallbackAgentToTask.set(k, [...set][0]);
 	}
 
 	const dbRows = queryStatsDb(dbPath, sids);
@@ -452,7 +475,7 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 	for (const r of allRows) {
 		addCall(total, r);
 		addModel(globalModels, r);
-		const m = classifyFile(r.sessionFile, sids, agentToTask);
+		const m = classifyFile(r.sessionFile, sids, sessionAgentToTask, fallbackAgentToTask);
 		if (m.kind === "main") {
 			addCall(main, r);
 		} else if (m.kind === "task") {

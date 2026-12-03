@@ -4,7 +4,7 @@
  *       #/f/<路径> 文件阅读 · #/s/<任务> 一屏摘要 */
 "use strict";
 
-let data, costData, costLoading = false, rt, tasks, q = "", sel = null, flt = null, nextFlt = null, shelf = "all";
+let data, costData, costLoading = false, costError = "", costFetchedAt = 0, rt, tasks, q = "", sel = null, flt = null, nextFlt = null, shelf = "all";
 const folds = new Map();
 const STALE = "看板服务在跑旧程序，重启常驻服务后生效";
 const $ = (s, r = document) => r.querySelector(s);
@@ -659,10 +659,17 @@ const fmtPct = (part, total) => (total > 0 ? `${Math.round((part / total) * 100)
 async function loadCost(force = false) {
   if (costLoading || (costData && !force)) return;
   costLoading = true;
+  if (force) costError = "";
   try {
     const res = await fetch("cost.json", { cache: "no-store" });
-    if (res.ok) costData = await res.json();
-  } catch {} finally {
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    costData = await res.json();
+    costError = "";
+    costFetchedAt = Date.now();
+  } catch (e) {
+    costError = e?.message || "请求失败";
+    costFetchedAt = Date.now();
+  } finally {
     costLoading = false;
     paint(true);
   }
@@ -677,7 +684,7 @@ function modelTable(models, totalUsd) {
 
 function pageCost() {
   if (!costData) {
-    void loadCost(false);
+    if (costError) return `<div class="eye">${esc(data.today)} · 开销</div><h1>读不到开销数据</h1><p class="err">${esc(costError)}（若刚升级，请重启常驻服务）</p><button class="btn" data-act="retrycost" style="margin-top:8px">重试</button>`;
     return `<div class="eye">${esc(data.today)} · 开销</div><h1>正在加载开销统计…</h1>`;
   }
   if (!costData.available) {
@@ -712,7 +719,7 @@ function pageCost() {
 
 function taskCostTab(t) {
   if (!costData) {
-    void loadCost(false);
+    if (costError) return `<p class="err" style="margin-top:14px">读不到开销数据：${esc(costError)}　<button class="btn" data-act="retrycost">重试</button></p>`;
     return `<p class="quiet" style="margin-top:14px">正在加载开销统计…</p>`;
   }
   if (!costData.available) return `<p class="quiet" style="margin-top:14px">未找到本机 omp 开销数据。</p>`;
@@ -942,6 +949,7 @@ document.addEventListener("click", e => {
   if (d.act === "close") return setSel(null);
   if (d.act === "clearq") { clearSearch(); return paint(true); }
   if (d.act === "tmore") return loadMoreTriage();
+  if (d.act === "retrycost") return loadCost(true);
   if (d.tcat) { tcat = d.tcat; return paint(true); }
   if (d.jump) {
     if (flt) { flt = null; paint(true); }
@@ -1007,8 +1015,11 @@ setInterval(async () => {
   void preview?.reader.check();
   try {
     const v = await currentVersion();
-    if ((!data || v !== await version) && !await load(true)) return;
+    const changed = !data || v !== await version;
+    if (changed && !await load(true)) return;
     version = v;
+    // 无新任务事件时也定期刷新开销（30 秒节奏），不影响产物阅读页
+    if (data?.stats && rt.page !== "f" && Date.now() - costFetchedAt >= 30_000) void loadCost(true);
   } catch {} finally { polling = false; }
 }, 5000);
 rt = parseRoute();

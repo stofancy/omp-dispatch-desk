@@ -165,6 +165,30 @@ test("聚合 stats.db 与帮手目录：按任务/角色/模型精确汇总，�
 	}
 });
 
+test("两个会话分别使用同名 agent 归属到各自任务，不串账", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-same-agent-"));
+	clearHelperCache();
+	try {
+		const sid1 = "2026-12-01T10-00-00-000Z_s1";
+		const sid2 = "2026-12-02T10-00-00-000Z_s2";
+		const dbPath = join(root, "stats.db");
+		makeStatsDb(dbPath, [
+			{ session_file: `/s/p/${sid1}/Fixer.jsonl`, entry_id: "a1", model: "claude-opus-5-5", cost_total: 1.5 },
+			{ session_file: `/s/p/${sid2}/Fixer.jsonl`, entry_id: "b1", model: "claude-opus-5-5", cost_total: 2.5 },
+		]);
+		const events: Ev[] = [
+			{ ts: "2026-12-01T10:00:00.000Z", sid: sid1, kind: "task", line: "TaskA", title: "任务A", agent: "Fixer", done_when: "ok" },
+			{ ts: "2026-12-01T11:00:00.000Z", sid: sid1, kind: "task", line: "TaskA", status: "完成" },
+			{ ts: "2026-12-02T10:00:00.000Z", sid: sid2, kind: "task", line: "TaskB", title: "任务B", agent: "Fixer", done_when: "ok" },
+		];
+		const res = buildCostOverview(events, { statsDb: dbPath, sessionsDir: join(root, "none") });
+		expect(res.tasks.find(t => t.task === "TaskA")?.total.usd).toBe(1.5);
+		expect(res.tasks.find(t => t.task === "TaskB")?.total.usd).toBe(2.5);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("stats.db 与 sessions 目录均不存在时优雅降级返回 available=false", () => {
 	const res = buildCostOverview([{ ts: "2026-12-01T13:00:00.000Z", sid: "s1", kind: "task", line: "A", title: "测试" }], {
 		statsDb: "/nonexistent/stats.db",

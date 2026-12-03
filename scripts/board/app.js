@@ -625,8 +625,8 @@ async function loadCost(force = false) {
 
 function modelTable(models, totalUsd) {
   if (!models?.length) return `<p class="quiet">暂无模型调用记录。</p>`;
-  return `<div class="panel" style="padding:4px 12px;overflow-x:auto"><table class="t cost-t"><thead><tr><th>模型</th><th class="num">调用 / 429</th><th class="num">Output</th><th class="num">CacheWrite</th><th class="num">CacheRead</th><th class="num">Input</th><th class="num">生成耗时</th><th class="num">折算美元</th></tr></thead><tbody>
-    ${models.map(m => `<tr><td class="mono">${esc(m.model)}</td><td class="num mono">${m.calls}${m.failed429 ? ` <span class="due">/ ${m.failed429}</span>` : ""}</td><td class="num mono">${fmtTok(m.tokens.output)}</td><td class="num mono">${fmtTok(m.tokens.cacheWrite)}</td><td class="num mono dim">${fmtTok(m.tokens.cacheRead)}</td><td class="num mono dim">${fmtTok(m.tokens.input)}</td><td class="num mono">${fmtDur(m.genSec)}</td><td class="num mono"><b>${fmtUsd(m.usd)}</b> <small class="dim">${fmtPct(m.usd, totalUsd)}</small></td></tr>`).join("")}
+  return `<div class="panel" style="padding:4px 12px;overflow-x:auto"><table class="t cost-t"><thead><tr><th>模型</th><th class="num">调用</th><th class="num">429</th><th class="num">输出</th><th class="num">输入</th><th class="num">缓存写</th><th class="num">缓存读</th><th class="num">生成耗时</th><th class="num">折算美元</th></tr></thead><tbody>
+    ${models.map(m => `<tr><td class="mono">${esc(m.model)}</td><td class="num mono">${m.calls}</td><td class="num mono">${m.failed429 ? `<span class="due">${m.failed429}</span>` : `<span class="dim">0</span>`}</td><td class="num mono">${fmtTok(m.tokens.output)}</td><td class="num mono">${fmtTok(m.tokens.input)}</td><td class="num mono">${fmtTok(m.tokens.cacheWrite)}</td><td class="num mono dim">${fmtTok(m.tokens.cacheRead)}</td><td class="num mono">${fmtDur(m.genSec)}</td><td class="num mono"><b>${fmtUsd(m.usd)}</b> <small class="dim">${fmtPct(m.usd, totalUsd)}</small></td></tr>`).join("")}
   </tbody></table></div>`;
 }
 
@@ -644,24 +644,24 @@ function pageCost() {
     const r = t.byRole;
     const roleStr = `负责 ${fmtUsd(r.owner.usd)}${r.helpers.calls ? ` · 帮手 ${fmtUsd(r.helpers.usd)}` : ""}${r.reviewers.calls ? ` · 审 ${fmtUsd(r.reviewers.usd)}` : ""}`;
     const topM = t.byModel.slice(0, 2).map(m => m.model.replace(/^claude-/, "")).join(" / ");
-    return `<tr class="crow" data-go="${enc(t.task)}" data-totab="cost" tabindex="0"><td><span class="nm">${esc(t.title)}</span>${t.title !== t.task ? `<span class="ti mono">${esc(t.task)}</span>` : ""}</td><td class="mono dim">${esc(topM || "—")}</td><td class="mono dim">${roleStr}</td><td class="num mono">${fmtTok(t.total.tokens.output)} / ${fmtTok(t.total.tokens.cacheWrite)}</td><td class="num mono">${t.total.calls}${t.total.failed429 ? ` <span class="due">/ ${t.total.failed429}</span>` : ""}</td><td class="num mono">${fmtDur(t.wallSec)} / ${fmtDur(t.total.genSec)}</td><td class="num mono"><b>${fmtUsd(t.total.usd)}</b></td></tr>`;
+    return `<tr class="crow" data-go="${enc(t.task)}" data-totab="cost" tabindex="0"><td><span class="nm">${esc(t.title)}</span>${t.title !== t.task ? `<span class="ti mono">${esc(t.task)}</span>` : ""}</td><td class="mono dim">${esc(topM || "—")}</td><td class="mono dim">${roleStr}</td><td class="num mono">${fmtTok(t.total.tokens.output)}</td><td class="num mono">${fmtTok(t.total.tokens.input + t.total.tokens.cacheWrite)}</td><td class="num mono">${t.total.calls}${t.total.failed429 ? ` <span class="due">(${t.total.failed429})</span>` : ""}</td><td class="num mono">${fmtDur(t.total.genSec)} <small class="dim">· 墙钟 ${fmtDur(t.wallSec)}</small></td><td class="num mono"><b>${fmtUsd(t.total.usd)}</b></td></tr>`;
   }).join("");
   const extraRows = [
-    c.main.calls ? `<tr class="dim"><td>调度中枢（主会话）</td><td class="mono">—</td><td class="mono">单列不分摊</td><td class="num mono">${fmtTok(c.main.tokens.output)} / ${fmtTok(c.main.tokens.cacheWrite)}</td><td class="num mono">${c.main.calls}${c.main.failed429 ? ` <span class="due">/ ${c.main.failed429}</span>` : ""}</td><td class="num mono">— / ${fmtDur(c.main.genSec)}</td><td class="num mono"><b>${fmtUsd(c.main.usd)}</b></td></tr>` : "",
-    c.unassigned.calls ? `<tr class="dim"><td>未归属子代理</td><td class="mono">—</td><td class="mono">历史未登记 agent</td><td class="num mono">${fmtTok(c.unassigned.tokens.output)} / ${fmtTok(c.unassigned.tokens.cacheWrite)}</td><td class="num mono">${c.unassigned.calls}${c.unassigned.failed429 ? ` <span class="due">/ ${c.unassigned.failed429}</span>` : ""}</td><td class="num mono">— / ${fmtDur(c.unassigned.genSec)}</td><td class="num mono"><b>${fmtUsd(c.unassigned.usd)}</b></td></tr>` : "",
+    c.main.calls ? `<tr class="dim"><td>调度中枢（主会话）</td><td class="mono">—</td><td class="mono">单列不分摊</td><td class="num mono">${fmtTok(c.main.tokens.output)}</td><td class="num mono">${fmtTok(c.main.tokens.input + c.main.tokens.cacheWrite)}</td><td class="num mono">${c.main.calls}${c.main.failed429 ? ` <span class="due">(${c.main.failed429})</span>` : ""}</td><td class="num mono">${fmtDur(c.main.genSec)}</td><td class="num mono"><b>${fmtUsd(c.main.usd)}</b></td></tr>` : "",
+    c.unassigned.calls ? `<tr class="dim"><td>未归属子代理</td><td class="mono">—</td><td class="mono">历史未登记 agent</td><td class="num mono">${fmtTok(c.unassigned.tokens.output)}</td><td class="num mono">${fmtTok(c.unassigned.tokens.input + c.unassigned.tokens.cacheWrite)}</td><td class="num mono">${c.unassigned.calls}${c.unassigned.failed429 ? ` <span class="due">(${c.unassigned.failed429})</span>` : ""}</td><td class="num mono">${fmtDur(c.unassigned.genSec)}</td><td class="num mono"><b>${fmtUsd(c.unassigned.usd)}</b></td></tr>` : "",
   ].join("");
   return `<div class="eye">${esc(data.today)} · 开销 · ${c.sessions} 个调度会话 · 扫描 ${c.scanMs}ms</div>
     <h1>总折算 ${fmtUsd(tot.usd)}</h1>
     <div class="ckpis">
       ${kpi("折算总费用（按 omp 价目）", fmtUsd(tot.usd), `含附带调用 ${fmtUsd(tot.sideUsd)}（${tot.sideCalls} 次）`)}
-      ${kpi("总调用 / 429 限流", `${tot.calls.toLocaleString()} 次`, tot.failed429 ? `429 限流 ${tot.failed429} 次 · 错误 ${tot.errors} 次` : "无 429 限流", tot.failed429 ? "red" : "")}
+      ${kpi("总调用", `${tot.calls.toLocaleString()} 次`, tot.failed429 ? `429 限流 ${tot.failed429} 次 · 错误 ${tot.errors} 次` : "无 429 限流", tot.failed429 ? "red" : "")}
       ${kpi("调度中枢（主会话）", fmtUsd(c.main.usd), `占总计 ${fmtPct(c.main.usd, tot.usd)} · 单列不分摊`)}
       ${kpi("模型生成总耗时", fmtDur(tot.genSec), `最长单次请求 ${fmtDur(tot.maxReqSec)}`)}
     </div>
     <h2>按模型拆分<small>${c.byModel.length}</small></h2>
     ${modelTable(c.byModel, tot.usd)}
     <h2>按任务排行<small>${c.tasks.filter(t => t.total.calls > 0).length}</small></h2>
-    <div class="panel" style="padding:4px 12px;overflow-x:auto"><table class="t cost-t"><thead><tr><th>任务</th><th>主要模型</th><th>角色拆分</th><th class="num">Out / CacheWrite</th><th class="num">调用 / 429</th><th class="num">墙钟 / 生成</th><th class="num">折算美元</th></tr></thead><tbody>${taskRows}${extraRows}</tbody></table></div>
+    <div class="panel" style="padding:4px 12px;overflow-x:auto"><table class="t cost-t"><thead><tr><th>任务</th><th>主要模型</th><th>角色拆分</th><th class="num">输出</th><th class="num">输入+缓存写</th><th class="num">调用 (429)</th><th class="num">生成 · 墙钟</th><th class="num">折算美元</th></tr></thead><tbody>${taskRows}${extraRows}</tbody></table></div>
     ${c.unrecognized ? `<p class="note">注：帮手会话文件中有 ${c.unrecognized} 条缺少 usage 的调用记录未计入。</p>` : ""}`;
 }
 
@@ -673,14 +673,15 @@ function taskCostTab(t) {
   if (!costData.available) return `<p class="quiet" style="margin-top:14px">未找到本机 omp 开销数据。</p>`;
   const tc = costData.tasks.find(x => x.task === t.name);
   if (!tc || !tc.total.calls) return `<p class="quiet" style="margin-top:14px">这个任务还没有记录到模型调用开销。</p>`;
-  const tot = tc.total, r = tc.byRole;
+  const tot = tc.total, r = tc.byRole, tk = tot.tokens;
+  const totalTok = tk.input + tk.output + tk.cacheRead + tk.cacheWrite;
   const kpi = (lb, val, sub, cls = "") => `<div class="ckpi ${cls}"><span class="lb">${lb}</span><b>${val}</b><small>${sub}</small></div>`;
   const roleCard = (lb, b, extra) => `<div class="ckpi"><span class="lb">${lb}</span><b>${fmtUsd(b.usd)}</b><small>${b.calls} 次${b.failed429 ? ` · 429 ${b.failed429}` : ""} · 生成 ${fmtDur(b.genSec)}${extra ? ` · ${extra}` : ""}</small></div>`;
   return `<div class="ckpis" style="margin-top:14px">
       ${kpi("任务折算总费用", fmtUsd(tot.usd), `含附带 ${fmtUsd(tot.sideUsd)}（${tot.sideCalls} 次）`)}
-      ${kpi("调用 / 429", `${tot.calls} 次`, tot.failed429 ? `429 限流 ${tot.failed429} 次` : "无 429 限流", tot.failed429 ? "red" : "")}
-      ${kpi("墙钟 / 模型生成", `${fmtDur(tc.wallSec)} / ${fmtDur(tot.genSec)}`, `最长单次请求 ${fmtDur(tot.maxReqSec)}`)}
-      ${kpi("Output / CacheWrite", `${fmtTok(tot.tokens.output)} / ${fmtTok(tot.tokens.cacheWrite)}`, `CacheRead ${fmtTok(tot.tokens.cacheRead)} · Input ${fmtTok(tot.tokens.input)}`)}
+      ${kpi("调用次数", `${tot.calls} 次`, tot.failed429 ? `429 限流 ${tot.failed429} 次` : "无 429 限流", tot.failed429 ? "red" : "")}
+      ${kpi("模型生成耗时", fmtDur(tot.genSec), `墙钟 ${fmtDur(tc.wallSec)} · 最长单次 ${fmtDur(tot.maxReqSec)}`)}
+      ${kpi("Token 合计", fmtTok(totalTok), `输出 ${fmtTok(tk.output)} · 输入 ${fmtTok(tk.input)} · 写 ${fmtTok(tk.cacheWrite)} · 读 ${fmtTok(tk.cacheRead)}`)}
     </div>
     <h2>按角色拆分</h2>
     <div class="ckpis ckpis-3">

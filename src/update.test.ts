@@ -3,15 +3,16 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-test("tasktable_update 走真实调用路径：合法状态记进任务表，不规范的写法被拒", () => {
-	const root = mkdtempSync(join(tmpdir(), "dispatch-update-test-"));
-	try {
-		// 任务表目录在导入时确定，另开进程，不碰本机数据
-		const result = Bun.spawnSync([process.execPath, "-e", `
+function toolTest(name: string, body: string) {
+	test(name, () => {
+		const root = mkdtempSync(join(tmpdir(), "dispatch-tools-test-"));
+		try {
+			// 任务表目录在导入时确定，另开进程，不碰本机数据。
+			const result = Bun.spawnSync([process.execPath, "-e", `
 			import assert from "node:assert/strict";
 			import install from "./index";
 			import { setOn } from "./switch";
-			import { readTable } from "./table";
+			import { append, readTable } from "./table";
 
 			const schema = { describe: () => schema, optional: () => schema };
 			const zod = Object.fromEntries(["array", "enum", "number", "object", "string"].map(k => [k, () => schema]));
@@ -22,20 +23,94 @@ test("tasktable_update 走真实调用路径：合法状态记进任务表，不
 			const tools = new Map();
 			install({ zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool: t => tools.set(t.name, t), getSessionName: () => "调度" }, async () => ({ ok: true }));
 			await on.get("session_start")({}, ctx);
-			const tool = tools.get("tasktable_update");
-			assert.ok(tool, "tasktable_update 应已注册");
-			const run = p => tool.execute("id", p, undefined, undefined, ctx);
+			const run = (name, p) => tools.get("tasktable_" + name).execute("id", p, undefined, undefined, ctx);
+			const task = p => run("task", p);
+			const update = p => run("update", p);
+			const ask = p => run("ask", p);
+			const create = (name = "A") => task({ task: name, agent: name, done_when: "验收结果" });
+			const open = p => ask({
+				action: "open", task: "A", text: "今天上线吗", checked: "查了已定事项", background: "发布窗口今天关闭",
+				options: [{ option: "做", consequence: "今天上线" }, { option: "不做", consequence: "下周再发" }],
+				recommend: "做", why: "窗口今天关闭", ...p,
+			});
+			${body}
+			`], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root } });
+			expect(result.stderr.toString()).toBe("");
+			expect(result.exitCode).toBe(0);
+		} finally {
+			rmSync(root, { recursive: true });
+		}
+	});
+}
 
-			await run({ task: "示例任务", id: "T1", title: "写测试", state: "进行中", next: "跑测试" });
-			await run({ task: "示例任务", id: "T2", title: "等回复", status: "等别人（Bo 回复）", waiting_on: "Bo", waiting_who: ["Bo"], chase: "2026-12-03" });
-			const items = readTable().items.get("示例任务");
-			assert.equal(items.get("T1").state, "进行中");
-			assert.equal(items.get("T2").state, "等别人");
-			await assert.rejects(run({ task: "示例任务", id: "T3", status: "低优先级" }), /搁置/);
-		`], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root } });
-		expect(result.stderr.toString()).toBe("");
-		expect(result.exitCode).toBe(0);
-	} finally {
-		rmSync(root, { recursive: true });
-	}
-});
+toolTest("tasktable_update 走真实调用路径：合法状态记进任务表，不规范的写法被拒", `
+	await update({ task: "A", id: "T1", title: "写测试", state: "进行中", next: "跑测试" });
+	await update({ task: "A", id: "T2", title: "等回复", status: "等别人（Bo 回复）", waiting_on: "Bo", waiting_who: ["Bo"], chase: "2026-12-03" });
+	const items = readTable().items.get("A");
+	assert.equal(items.get("T1").state, "进行中");
+	assert.equal(items.get("T2").state, "等别人");
+	assert.deepEqual(items.get("T2").waiting_who, ["Bo"]);
+	await assert.rejects(update({ task: "A", id: "T3", status: "低优先级" }), /搁置/);
+`);
+
+toolTest("任务完成缺正式产出被拒，同次登记产出能通过，关闭后也能补登记", `
+	await create();
+	append({ sid: "main", kind: "review", line: "A", verdict: "pass" });
+	await assert.rejects(task({ task: "A", status: "完成" }), /no formal output/);
+	await task({ task: "A", status: "完成", output_add: [{ kind: "结论", title: "已验证" }] });
+	await task({ task: "A", output_add: [{ kind: "PR", title: "合入修复", ref: "https://example.org/pr/1" }] });
+	assert.equal(readTable().tasks.get("A").status, "完成");
+	assert.deepEqual(readTable().tasks.get("A").outputs.map(o => o.title), ["已验证", "合入修复"]);
+`);
+
+toolTest("取消任务前必须关掉或改挂没答的提问", `
+	await create();
+	await open();
+	await assert.rejects(task({ task: "A", status: "取消" }), /unanswered questions: #1.*action=move/);
+`);
+
+toolTest("提问改挂后归到新任务及指定事项，无效事项号会列出已有事项", `
+	await create();
+	await create("B");
+	await update({ task: "B", id: "T2", title: "核对结果", state: "等你" });
+	await open();
+	await assert.rejects(ask({ action: "move", n: 1, task: "B", item: "T9" }), /B has no item T9; items: T2/);
+	await ask({ action: "move", n: 1, task: "B", item: "T2" });
+	const moved = readTable().asks.get(1);
+	assert.equal(moved.line, "B");
+	assert.equal(moved.item, "T2");
+	await ask({ action: "move", n: 1, task: "A" });
+	assert.equal(readTable().asks.get(1).line, "A");
+	assert.equal(readTable().asks.get(1).item, undefined);
+`);
+
+toolTest("已关闭任务不能再开提问或接收改挂", `
+	await create();
+	await task({ task: "A", status: "取消" });
+	await assert.rejects(open(), /A is closed/);
+	await open({ task: "日常" });
+	await assert.rejects(ask({ action: "move", n: 1, task: "A" }), /A is closed/);
+`);
+
+toolTest("任务有未关事项时，开提问未指明事项才提示补挂", `
+	await update({ task: "A", id: "T1", title: "核对结果", state: "等你" });
+	const unlinked = await open();
+	assert.match(unlinked.content[0].text, /action=move n=1 item=<item id>/);
+	await assert.rejects(open({ item: "T9" }), /A has no item T9; items: T1/);
+	const linked = await open({ item: "T1" });
+	assert.doesNotMatch(linked.content[0].text, /action=move/);
+`);
+
+toolTest("登记成环的事项先后关系被拒", `
+	await update({ task: "A", id: "T1", state: "进行中" });
+	await update({ task: "A", id: "T2", state: "搁置", after_add: ["T1"] });
+	await assert.rejects(update({ task: "A", id: "T1", after_add: ["T2"] }), /would create a cycle/);
+`);
+
+toolTest("下一步提到已有事项但没有登记依赖时，返回文字提示 after_add", `
+	await update({ task: "A", id: "T1", state: "进行中" });
+	const result = await update({ task: "A", id: "T2", state: "搁置", next: "等 T1 完成" });
+	assert.match(result.content[0].text, /^recorded A\\/T2\\nThis update mentions T1\\..*after_add/);
+	const linked = await update({ task: "A", id: "T2", next: "等 T1 完成", after_add: ["T1"] });
+	assert.equal(linked.content[0].text, "recorded A/T2");
+`);

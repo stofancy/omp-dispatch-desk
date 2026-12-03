@@ -95,14 +95,14 @@ function wrap(s: string, max: number): string[] {
 	return out;
 }
 
-// 输入框上方的待定卡片：未关的提问按任务合并，每件由登记时的字段直接拼出（背景、选项和后果、推荐和理由），不靠模型复述。
-// 看板的「待定」栏用同一份数据（pendingByTask）
-export function askCards(groups: Pick<PendingGroup, "task" | "title" | "asks">[], cols: number): string[] {
+// 提问和单独等用户动手的事项按任务合并，和看板「总览」用同一组数据。
+export function askCards(groups: PendingGroup[], cols: number): string[] {
 	if (!groups.length) return [];
 	const w = Math.max(20, cols - 1);
-	const total = groups.reduce((n, g) => n + g.asks.length, 0);
-	const first = groups[0].asks[0];
-	const out = [clipTo(`⏳ 待你定 ${total} 件 · 回复「编号 选项」，如「${first.n} ${first.recommend ?? first.options?.[0]?.option ?? "做"}」`, w)];
+	const total = groups.reduce((n, g) => n + g.asks.length + g.items.length, 0);
+	const first = groups.find(g => g.asks.length)?.asks[0];
+	const reply = first ? ` · 拍板的回复「编号 选项」，如「${first.n} ${first.recommend ?? first.options?.[0]?.option ?? "做"}」` : "";
+	const out = [clipTo(`⏳ 等你 ${total} 件${reply}`, w)];
 	const indent = (prefix: string, text: string, lines = 3) => {
 		const room = Math.max(10, w - width(prefix));
 		const body = wrap(text.replace(/\s+/g, " "), room);
@@ -113,7 +113,7 @@ export function askCards(groups: Pick<PendingGroup, "task" | "title" | "asks">[]
 	let drawn = 0;
 	for (const g of groups) {
 		if (drawn >= ASK_CARD_MAX) break;
-		out.push(clipTo(`┌ ${g.task}${g.title ? ` ${g.title}` : ""} · ${g.asks.length} 件`, w));
+		out.push(clipTo(`┌ ${g.task}${g.title ? ` ${g.title}` : ""} · ${g.asks.length + g.items.length} 件`, w));
 		for (const a of g.asks) {
 			if (drawn >= ASK_CARD_MAX) break;
 			drawn++;
@@ -122,9 +122,15 @@ export function askCards(groups: Pick<PendingGroup, "task" | "title" | "asks">[]
 			for (const o of a.options ?? []) out.push(...indent(`│    ${o.option === a.recommend ? "★" : "·"} ${o.option} → `, o.consequence, 2));
 			if (a.recommend) out.push(...indent("│    推荐：", `${a.recommend}${a.why ? `（${a.why}）` : ""}`, 2));
 		}
+		for (const i of g.items) {
+			if (drawn >= ASK_CARD_MAX) break;
+			drawn++;
+			out.push(...indent("│ ◆ ", `${i.id} ${i.title}（等你动手）`, 2));
+			if (i.next) out.push(...indent("│    ", i.next, 2));
+		}
 		out.push("└");
 	}
-	if (total > drawn) out.push(`   … 还有 ${total - drawn} 件，见看板「待定」`);
+	if (total > drawn) out.push(clipTo(`   … 还有 ${total - drawn} 件，见看板「总览」`, w));
 	return out;
 }
 
@@ -225,7 +231,7 @@ export function createScreen(deps: ScreenDeps) {
 		if (busy.length) tail.push(`🏃 在跑：${busy.join("；")}`);
 		if (current.length) tail.push(`⚠️ ${current.map(f => f.text).join("；")}`);
 		if (stale) tail.push("🔄 插件已更新：重启会话（omp -c）后生效");
-		const groups = pendingByTask(l).filter(g => g.asks.length);
+		const groups = pendingByTask(l);
 		const next = JSON.stringify([groups, tail]);
 		if (next === shown) return;
 		shown = next;

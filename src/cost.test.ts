@@ -112,7 +112,10 @@ test("聚合 stats.db 与帮手目录：按任务/角色/模型精确汇总，�
 
 		const events: Ev[] = [
 			{ ts: "2026-12-01T13:00:00.000Z", sid, kind: "task", line: "DeskBoardJourney", title: "看板改版", agent: "DeskBoardJourney", done_when: "ok" },
+			{ ts: "2026-12-01T13:30:00.000Z", sid, kind: "item", line: "DeskBoardJourney", id: "T1", title: "设计", state: "完成" },
 			{ ts: "2026-12-01T14:00:00.000Z", sid, kind: "task", line: "DeskBoardJourney", agent: "DeskBoardRedesign" },
+			{ ts: "2026-12-01T14:30:00.000Z", sid, kind: "item", line: "DeskBoardJourney", id: "T2", title: "实现", state: "进行中" },
+			{ ts: "2026-12-01T14:40:00.000Z", sid, kind: "review", line: "DeskBoardJourney", item: "T2", verdict: "pass", by: "DeskBoardRedesignReview2" },
 			{ ts: "2026-12-01T15:00:00.000Z", sid, kind: "task", line: "DeskBoardJourney", status: "完成" },
 		];
 
@@ -142,6 +145,9 @@ test("聚合 stats.db 与帮手目录：按任务/角色/模型精确汇总，�
 		expect(t.helperFiles).toBe(1);
 		expect(t.reviewerFiles).toBe(1);
 		expect(t.byModel.map(m => m.model)).toEqual(["claude-fable-5-2", "claude-opus-5-5"]);
+		// 事项级：T2 收到独立审查（reviewUsd=0.8）以及无时间戳回退的估算调用
+		expect(t.items.T2.reviewUsd).toBe(0.8);
+		expect(t.items.T2.estimated).toBe(true);
 
 		// 缓存复用验证：未修改文件再次调用结果一致，修改后重新解析
 		const res2 = buildCostOverview(events, { statsDb: dbPath, sessionsDir, now: Date.parse("2026-12-01T16:00:00.000Z") });

@@ -393,6 +393,10 @@ body.artifact-page{overflow:auto}
 .cost-t tr.crow{cursor:pointer}.cost-t tr.crow:hover,.cost-t tr.crow:focus{background:var(--bg2)}
 .cost-t .nm{font:600 13.5px var(--serif);color:var(--hi);display:block}
 .cost-t .ti{font-size:11.5px;color:var(--text3);display:block}
+.cost-tag{display:block;font:11.5px var(--mono);color:var(--text2);margin-top:2px}
+.cost-inline{color:var(--text2);font-weight:500}
+.cost-pill{font:12px var(--mono);color:var(--text);border-bottom:1px dotted var(--hair3)}
+.cost-pill:hover{color:var(--hi);border-color:var(--text2)}
 @media (max-width:1100px){.ckpis,.ckpis-3{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
 /* 接收与分拣、任务外部输入 */

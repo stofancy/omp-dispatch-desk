@@ -24,6 +24,8 @@ const when = hm;
 const T = name => tasks.get(name);
 const labelOf = t => (t?.title || t?.name || "");
 const codeOf = t => (t?.title && t.title !== t.name ? t.name : "");
+const taskCostOf = name => costData?.available ? costData.tasks.find(x => x.task === name) : undefined;
+const itemCostOf = (task, id) => taskCostOf(task)?.items?.[id];
 const taskHref = (name, tab = "items") => `#/t/${enc(name)}${tab === "items" ? "" : `/${tab}`}`;
 const keyOf = (task, id) => `${enc(task)}/${enc(id)}`;
 const due = i => isOpen(i) && !!i.chase && i.chase <= data.today;
@@ -132,11 +134,17 @@ function stepOf(t, b) {
   if (p) return `${g("parked")} ${esc(p.id)} ${esc(p.title)}${due(p) ? tag(`催办日 ${p.chase.slice(5)} 已到`, true) : ""}${(n => (n.startsWith("搁置 · ") ? tag(n.slice(5)) : ""))(rowNote({ type: "i", t, i: p })[0])}${stale}<small>搁置：${esc(p.next ?? p.status)}</small>`;
   return `<span class="dim">事项都关了，任务还没记完成</span>${stale}<small>等主会话验收后记完成，或继续加事项</small>`;
 }
-const ledgerRow = (t, b) => `<div class="row" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
-  <span class="st">${stepOf(t, b)}${t.outputs.length ? `<span class="outs">正式产出　${t.outputs.map(o => outLink(o)).join("　")}</span>` : ""}</span><span class="pgc">${bar(t)}<small>${t.items.length ? `已关 ${shutN(t)}/${t.items.length}` : "没有事项"}</small></span><span class="age">${ago(t.updated)}</span></div>`;
-const shipRow = t => `<div class="srow" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
+const ledgerRow = (t, b) => {
+  const tc = taskCostOf(t.name);
+  return `<div class="row" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
+  <span class="st">${stepOf(t, b)}${t.outputs.length ? `<span class="outs">正式产出　${t.outputs.map(o => outLink(o)).join("　")}</span>` : ""}</span><span class="pgc">${bar(t)}<small>${t.items.length ? `已关 ${shutN(t)}/${t.items.length}` : "没有事项"}</small></span><span class="age">${ago(t.updated)}${tc?.total.calls ? `<span class="cost-tag">${fmtUsd(tc.total.usd)}</span>` : ""}</span></div>`;
+};
+const shipRow = t => {
+  const tc = taskCostOf(t.name);
+  return `<div class="srow" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
   <span>${t.outputs.length ? t.outputs.map(o => `<div class="out"><span class="k">${esc(o.kind)}</span>${outLink(o)}</div>`).join("") : `<span class="miss">${noOutput(t)}</span>`}</span>
-  <span class="meta">${esc(t.status)} · ${hm(t.closedAt ?? t.updated).slice(6)}<br>${[rounds(t.rounds), t.reopens && `重开过 ${t.reopens} 次`, `过程产物 ${t.proc.length}`].filter(Boolean).join(" · ")}</span></div>`;
+  <span class="meta">${esc(t.status)} · ${hm(t.closedAt ?? t.updated).slice(6)}${tc?.total.calls ? ` · <b class="cost-inline">${fmtUsd(tc.total.usd)}</b>` : ""}<br>${[rounds(t.rounds), t.reopens && `重开过 ${t.reopens} 次`, `过程产物 ${t.proc.length}`].filter(Boolean).join(" · ")}</span></div>`;
+};
 
 const FLT = { you: "等你的事", blocked: "有事项卡住的任务", chase: "催办到期的任务", review: "有事项待审查的任务", us: "在做的任务", them: "等别人的任务", none: "没人推的任务", today: "今天交付的任务" };
 function moreOn(t) {
@@ -349,8 +357,12 @@ function pageTask(name, tab) {
   const t = T(name);
   if (!t) return `<h1>没有这个任务</h1><p class="lede"><a class="lk" href="#/">回到总览</a></p>`;
   const m = mineOf(t), b = t.ball;
-  const irow = i => `<div class="irow${isOpen(i) ? "" : " shut"}${sel === keyOf(t.name, i.id) ? " sel" : ""}" data-item="${enc(t.name)}/${enc(i.id)}" tabindex="0">${g(i.kind)}<span class="id">${esc(i.id)}</span><span>${esc(i.title)}${i.next && isOpen(i) ? `<span class="nx">${esc(i.next)}</span>` : ""}</span>
-    <span class="s">${L[i.kind]}${i.kind === "waiting" && i.waitingOn ? ` · ${esc(cut(i.waitingOn, 12))}` : ""}${i.chase && isOpen(i) ? ` · ${due(i) ? "催办已到" : i.chase.slice(5) + " 催"}` : ""}${i.rounds[0] ? ` · ${rounds(i.rounds)}` : ""}${i.pr ? " · PR" : ""}</span></div>`;
+  const irow = i => {
+    const ic = itemCostOf(t.name, i.id);
+    const icStr = ic?.calls ? ` · ${ic.estimated ? "估 " : ""}${fmtUsd(ic.usd)}` : "";
+    return `<div class="irow${isOpen(i) ? "" : " shut"}${sel === keyOf(t.name, i.id) ? " sel" : ""}" data-item="${enc(t.name)}/${enc(i.id)}" tabindex="0">${g(i.kind)}<span class="id">${esc(i.id)}</span><span>${esc(i.title)}${i.next && isOpen(i) ? `<span class="nx">${esc(i.next)}</span>` : ""}</span>
+    <span class="s">${L[i.kind]}${i.kind === "waiting" && i.waitingOn ? ` · ${esc(cut(i.waitingOn, 12))}` : ""}${i.chase && isOpen(i) ? ` · ${due(i) ? "催办已到" : i.chase.slice(5) + " 催"}` : ""}${i.rounds[0] ? ` · ${rounds(i.rounds)}` : ""}${i.pr ? " · PR" : ""}${icStr}</span></div>`;
+  };
   const tabs = [["items", "事项", t.items.length], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["proc", "过程产物", t.proc.length], ["watch", "外部输入", t.watch.length], ["cost", "开销", ""], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
   let body;
   if (tab === "items") {
@@ -381,7 +393,9 @@ function pageTask(name, tab) {
       <div class="box"><h3>审查<small>${rounds(t.rounds) || "没审过"}</small></h3>${t.review ? `<div>最近一次：${t.review.verdict === "pass" ? "通过" : "不通过"} · ${esc(t.review.by)} · ${hm(t.review.at)}</div><div class="note" style="white-space:pre-wrap">${esc(t.review.evidence || "")}</div>${t.review.findings ? `<div class="note" style="white-space:pre-wrap">发现：${esc(t.review.findings)}</div>` : ""}` : `<div class="dim">整个任务还没有审查记录；事项的审查在各事项里。</div>`}</div>`;
   } else if (tab === "log") body = `<ul class="tl">${t.timeline.map(e => `<li><span class="w">${hm(e.ts)}</span><span>${esc(evText(e))}</span></li>`).join("") || "<li><span></span><span class='dim'>（无）</span></li>"}</ul>`;
   else body = mapBlock({ only: t.name, shut: true });
-  const sub = t.closed ? `${esc(t.status)}于 ${hm(t.closedAt ?? t.updated)}${rounds(t.rounds) ? ` · ${rounds(t.rounds)}` : ""}${t.reopens ? ` · 重开过 ${t.reopens} 次` : ""}` : `现在轮到：<b>${b === "you" ? `你（${m.n} 件）` : b === "us" ? "我们" : b === "them" ? "别人" : "没人"}</b> · 负责 <span class="mono">${esc(t.agent || "—")}</span> · 最后动静 ${ago(t.updated)}`;
+  const tc = taskCostOf(t.name);
+  const costPill = tc?.total.calls ? ` · <a class="cost-pill" href="${taskHref(t.name, "cost")}" title="查看开销明细">开销 ${fmtUsd(tc.total.usd)} · 生成 ${fmtDur(tc.total.genSec)}${tc.total.failed429 ? ` · <span class="due">429 ${tc.total.failed429}</span>` : ""}</a>` : "";
+  const sub = (t.closed ? `${esc(t.status)}于 ${hm(t.closedAt ?? t.updated)}${rounds(t.rounds) ? ` · ${rounds(t.rounds)}` : ""}${t.reopens ? ` · 重开过 ${t.reopens} 次` : ""}` : `现在轮到：<b>${b === "you" ? `你（${m.n} 件）` : b === "us" ? "我们" : b === "them" ? "别人" : "没人"}</b> · 负责 <span class="mono">${esc(t.agent || "—")}</span> · 最后动静 ${ago(t.updated)}`) + costPill;
   return `<div class="eye"><a href="#/${t.closed ? "done" : ""}">${t.closed ? "交付" : "总览"}</a> / ${esc(t.name)}</div>
     <div class="phead"><div><h1>${esc(t.title || t.name)}</h1><p class="lede">${sub}</p></div><div class="r"><a class="btn" href="#/s/${enc(t.name)}">一屏摘要</a><button class="btn" data-share="${esc(t.name)}">复制给同事</button></div></div>
     ${tstat(t)}
@@ -419,7 +433,11 @@ function drawer() {
   if (!i) { setMarkup(el, ""); return; }
   const asks = t.askLog.filter(a => a.item === i.id);
   const hist = t.history[i.id] ?? [];
-  const kv = [["任务", `<a class="lk" href="#/t/${enc(t.name)}">${esc(t.name)}</a>${t.closed ? " · 已完成" : ""}`], i.waitingOn && ["等谁", esc(i.waitingOn)], i.chase && ["催办", `${esc(i.chase)}${due(i) ? " · 已到" : ""}`], i.pr && ["PR", link(i.pr)], ["更新", `${hm(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`], i.review && ["审查", `${i.review.verdict === "pass" ? "通过" : "不通过"} · ${esc(i.review.by)}${i.rounds[0] > 1 ? ` · ${rounds(i.rounds)}` : ""}`]].filter(Boolean);
+  const kv = [["任务", `<a class="lk" href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${t.closed ? " · 已完成" : ""}`], i.waitingOn && ["等谁", esc(i.waitingOn)], i.chase && ["催办", `${esc(i.chase)}${due(i) ? " · 已到" : ""}`], i.pr && ["PR", link(i.pr)], ["更新", `${hm(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`], i.review && ["审查", `${i.review.verdict === "pass" ? "通过" : "不通过"} · ${esc(i.review.by)}${i.rounds[0] > 1 ? ` · ${rounds(i.rounds)}` : ""}`]].filter(Boolean);
+  const ic = itemCostOf(t.name, i.id);
+  if (ic?.calls) {
+    kv.push(["开销", `<span class="mono">${ic.estimated ? "估 " : ""}<b>${fmtUsd(ic.usd)}</b> · ${ic.calls} 次${ic.failed429 ? ` · <span class="due">429 ${ic.failed429}</span>` : ""} · 生成 ${fmtDur(ic.genSec)}${ic.reviewUsd ? ` · 含本项审查 ${fmtUsd(ic.reviewUsd)}` : ""}</span>　<a class="lk" href="${taskHref(t.name, "cost")}">明细 →</a>`]);
+  }
   if (i.source) kv.splice(-1, 0, ["来源", pathLinks(i.source)]);
   const tidy = t.tidy.find(x => x.id === i.id);
   if (tidy) kv.push(["需要整理", `${esc(tidy.tidyLabel)}：${esc(tidy.reasons.join("；"))}<br>${esc(tidy.fix)}`]);
@@ -826,7 +844,7 @@ async function load(keep) {
     if (!T(name)?.items.some(i => i.id === id)) sel = null;
   }
   paint(keep);
-  if (rt.page === "cost" || (rt.page === "t" && rt.tab === "cost")) void loadCost(true);
+  void loadCost(keep && (rt.page === "cost" || (rt.page === "t" && rt.tab === "cost")));
   return true;
 }
 

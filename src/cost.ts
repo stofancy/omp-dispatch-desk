@@ -37,6 +37,8 @@ export interface ItemCost {
 	genSec: number;
 	reviewUsd: number;
 	estimated: boolean;
+	topModel: string;
+	tokens: TokenStats;
 }
 
 export interface TaskCost {
@@ -414,7 +416,7 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		helpers: CostBucket;
 		reviewers: CostBucket;
 		models: Map<string, ModelCost>;
-		items: Map<string, ItemCost>;
+		items: Map<string, ItemCost & { modelUsd: Map<string, number> }>;
 		helperFiles: Set<string>;
 		reviewerFiles: Set<string>;
 	}>();
@@ -426,13 +428,25 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		}
 		return a;
 	};
-	const itemAccOf = (acc: ReturnType<typeof accOf>, id: string): ItemCost => {
+	const itemAccOf = (acc: ReturnType<typeof accOf>, id: string) => {
 		let ic = acc.items.get(id);
 		if (!ic) {
-			ic = { usd: 0, calls: 0, failed429: 0, genSec: 0, reviewUsd: 0, estimated: false };
+			ic = { usd: 0, calls: 0, failed429: 0, genSec: 0, reviewUsd: 0, estimated: false, topModel: "", tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, modelUsd: new Map() };
 			acc.items.set(id, ic);
 		}
 		return ic;
+	};
+	const addItemCall = (ic: ReturnType<typeof itemAccOf>, r: CallRow, isReviewer: boolean) => {
+		ic.usd += r.usd;
+		ic.calls += 1;
+		if (r.is429) ic.failed429 += 1;
+		ic.genSec += r.durMs / 1000;
+		ic.tokens.input += r.input;
+		ic.tokens.output += r.output;
+		ic.tokens.cacheRead += r.cacheRead;
+		ic.tokens.cacheWrite += r.cacheWrite;
+		if (isReviewer) ic.reviewUsd += r.usd;
+		ic.modelUsd.set(r.model, (ic.modelUsd.get(r.model) ?? 0) + r.usd + 1e-9);
 	};
 
 	for (const r of allRows) {
@@ -459,12 +473,7 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 			const itemCount = taskItems?.size ?? 0;
 			if (itemCount === 1) {
 				const onlyId = [...taskItems!.keys()][0];
-				const ic = itemAccOf(acc, onlyId);
-				ic.usd += r.usd;
-				ic.calls += 1;
-				if (r.is429) ic.failed429 += 1;
-				ic.genSec += r.durMs / 1000;
-				if (m.role === "reviewer") ic.reviewUsd += r.usd;
+				addItemCall(itemAccOf(acc, onlyId), r, m.role === "reviewer");
 			} else if (itemCount > 1) {
 				let targetId: string | undefined;
 				let exact = false;
@@ -477,11 +486,7 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 				}
 				if (targetId) {
 					const ic = itemAccOf(acc, targetId);
-					ic.usd += r.usd;
-					ic.calls += 1;
-					if (r.is429) ic.failed429 += 1;
-					ic.genSec += r.durMs / 1000;
-					if (m.role === "reviewer") ic.reviewUsd += r.usd;
+					addItemCall(ic, r, m.role === "reviewer");
 					if (!exact) ic.estimated = true;
 				}
 			}
@@ -500,6 +505,7 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		const itemsObj: Record<string, ItemCost> = {};
 		if (acc) {
 			for (const [id, ic] of acc.items) {
+				const topModel = [...ic.modelUsd.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "";
 				itemsObj[id] = {
 					usd: Math.round(ic.usd * 10000) / 10000,
 					calls: ic.calls,
@@ -507,6 +513,8 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 					genSec: Math.round(ic.genSec * 10) / 10,
 					reviewUsd: Math.round(ic.reviewUsd * 10000) / 10000,
 					estimated: ic.estimated,
+					topModel,
+					tokens: ic.tokens,
 				};
 			}
 		}

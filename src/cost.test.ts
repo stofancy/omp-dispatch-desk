@@ -148,6 +148,8 @@ test("聚合 stats.db 与帮手目录：按任务/角色/模型精确汇总，�
 		// 事项级：T2 收到独立审查（reviewUsd=0.8）以及无时间戳回退的估算调用
 		expect(t.items.T2.reviewUsd).toBe(0.8);
 		expect(t.items.T2.estimated).toBe(true);
+		expect(t.items.T2.topModel).toBe("claude-fable-5-2");
+		expect(t.items.T2.tokens.output).toBeGreaterThan(0);
 
 		// 缓存复用验证：未修改文件再次调用结果一致，修改后重新解析
 		const res2 = buildCostOverview(events, { statsDb: dbPath, sessionsDir, now: Date.parse("2026-12-01T16:00:00.000Z") });

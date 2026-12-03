@@ -134,16 +134,43 @@ function stepOf(t, b) {
   if (p) return `${g("parked")} ${esc(p.id)} ${esc(p.title)}${due(p) ? tag(`催办日 ${p.chase.slice(5)} 已到`, true) : ""}${(n => (n.startsWith("搁置 · ") ? tag(n.slice(5)) : ""))(rowNote({ type: "i", t, i: p })[0])}${stale}<small>搁置：${esc(p.next ?? p.status)}</small>`;
   return `<span class="dim">事项都关了，任务还没记完成</span>${stale}<small>等主会话验收后记完成，或继续加事项</small>`;
 }
+const shortModel = m => String(m ?? "").replace(/^claude-/, "");
+const tokSum = tk => (tk?.input ?? 0) + (tk?.output ?? 0) + (tk?.cacheRead ?? 0) + (tk?.cacheWrite ?? 0);
+const cacheHitPct = tk => {
+  const denom = (tk?.input ?? 0) + (tk?.cacheRead ?? 0) + (tk?.cacheWrite ?? 0);
+  return denom > 0 ? `${((tk.cacheRead / denom) * 100).toFixed(1)}%` : "";
+};
+function costChip({ model, tokens, usd, genSec, href }) {
+  const total = tokSum(tokens);
+  const hit = cacheHitPct(tokens);
+  const parts = [
+    model && `<span class="cm">${esc(shortModel(model))}</span>`,
+    total && `${fmtTok(total)} tok`,
+    hit && `缓存命中 ${hit}`,
+    `<b>${fmtUsd(usd)}</b>`,
+    genSec ? fmtDur(genSec) : "",
+  ].filter(Boolean).join(`<span class="sep">·</span>`);
+  const pop = `<div class="cost-pop"><div class="cp-h"><span>Token 用量</span><b>${total.toLocaleString()} tok</b></div>
+    <div class="cp-r"><span>缓存命中</span><span>${hit || "—"}</span></div>
+    <div class="cp-r"><span>未缓存输入</span><span>${(tokens?.input ?? 0).toLocaleString()} tok</span></div>
+    <div class="cp-r"><span>缓存写入</span><span>${(tokens?.cacheWrite ?? 0).toLocaleString()} tok</span></div>
+    <div class="cp-r"><span>缓存读取</span><span>${(tokens?.cacheRead ?? 0).toLocaleString()} tok</span></div>
+    <div class="cp-r"><span>输出</span><span>${(tokens?.output ?? 0).toLocaleString()} tok</span></div></div>`;
+  const tag = href ? `<a class="cost-chip" href="${href}">${parts}</a>` : `<span class="cost-chip">${parts}</span>`;
+  return `<span class="cost-wrap">${tag}${pop}</span>`;
+}
 const ledgerRow = (t, b) => {
   const tc = taskCostOf(t.name);
+  const m = tc?.byModel?.[0]?.model;
   return `<div class="row" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
-  <span class="st">${stepOf(t, b)}${t.outputs.length ? `<span class="outs">正式产出　${t.outputs.map(o => outLink(o)).join("　")}</span>` : ""}</span><span class="pgc">${bar(t)}<small>${t.items.length ? `已关 ${shutN(t)}/${t.items.length}` : "没有事项"}</small></span><span class="age">${ago(t.updated)}${tc?.total.calls ? `<span class="cost-tag">${fmtUsd(tc.total.usd)}</span>` : ""}</span></div>`;
+  <span class="st">${stepOf(t, b)}${t.outputs.length ? `<span class="outs">正式产出　${t.outputs.map(o => outLink(o)).join("　")}</span>` : ""}</span><span class="pgc">${bar(t)}<small>${t.items.length ? `已关 ${shutN(t)}/${t.items.length}` : "没有事项"}</small></span><span class="age">${ago(t.updated)}${tc?.total.calls ? `<span class="cost-tag">${m ? `${esc(shortModel(m))} · ` : ""}${fmtUsd(tc.total.usd)}</span>` : ""}</span></div>`;
 };
 const shipRow = t => {
   const tc = taskCostOf(t.name);
+  const m = tc?.byModel?.[0]?.model;
   return `<div class="srow" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
   <span>${t.outputs.length ? t.outputs.map(o => `<div class="out"><span class="k">${esc(o.kind)}</span>${outLink(o)}</div>`).join("") : `<span class="miss">${noOutput(t)}</span>`}</span>
-  <span class="meta">${esc(t.status)} · ${hm(t.closedAt ?? t.updated).slice(6)}${tc?.total.calls ? ` · <b class="cost-inline">${fmtUsd(tc.total.usd)}</b>` : ""}<br>${[rounds(t.rounds), t.reopens && `重开过 ${t.reopens} 次`, `过程产物 ${t.proc.length}`].filter(Boolean).join(" · ")}</span></div>`;
+  <span class="meta">${esc(t.status)} · ${hm(t.closedAt ?? t.updated).slice(6)}${tc?.total.calls ? ` · <b class="cost-inline">${m ? `${esc(shortModel(m))} ` : ""}${fmtUsd(tc.total.usd)}</b>` : ""}<br>${[rounds(t.rounds), t.reopens && `重开过 ${t.reopens} 次`, `过程产物 ${t.proc.length}`].filter(Boolean).join(" · ")}</span></div>`;
 };
 
 const FLT = { you: "等你的事", blocked: "有事项卡住的任务", chase: "催办到期的任务", review: "有事项待审查的任务", us: "在做的任务", them: "等别人的任务", none: "没人推的任务", today: "今天交付的任务" };
@@ -359,7 +386,7 @@ function pageTask(name, tab) {
   const m = mineOf(t), b = t.ball;
   const irow = i => {
     const ic = itemCostOf(t.name, i.id);
-    const icStr = ic?.calls ? ` · ${ic.estimated ? "估 " : ""}${fmtUsd(ic.usd)}` : "";
+    const icStr = ic?.calls ? ` · ${ic.topModel ? `${esc(shortModel(ic.topModel))} ` : ""}${fmtUsd(ic.usd)}` : "";
     return `<div class="irow${isOpen(i) ? "" : " shut"}${sel === keyOf(t.name, i.id) ? " sel" : ""}" data-item="${enc(t.name)}/${enc(i.id)}" tabindex="0">${g(i.kind)}<span class="id">${esc(i.id)}</span><span>${esc(i.title)}${i.next && isOpen(i) ? `<span class="nx">${esc(i.next)}</span>` : ""}</span>
     <span class="s">${L[i.kind]}${i.kind === "waiting" && i.waitingOn ? ` · ${esc(cut(i.waitingOn, 12))}` : ""}${i.chase && isOpen(i) ? ` · ${due(i) ? "催办已到" : i.chase.slice(5) + " 催"}` : ""}${i.rounds[0] ? ` · ${rounds(i.rounds)}` : ""}${i.pr ? " · PR" : ""}${icStr}</span></div>`;
   };
@@ -394,10 +421,10 @@ function pageTask(name, tab) {
   } else if (tab === "log") body = `<ul class="tl">${t.timeline.map(e => `<li><span class="w">${hm(e.ts)}</span><span>${esc(evText(e))}</span></li>`).join("") || "<li><span></span><span class='dim'>（无）</span></li>"}</ul>`;
   else body = mapBlock({ only: t.name, shut: true });
   const tc = taskCostOf(t.name);
-  const costPill = tc?.total.calls ? ` · <a class="cost-pill" href="${taskHref(t.name, "cost")}" title="查看开销明细">开销 ${fmtUsd(tc.total.usd)} · 生成 ${fmtDur(tc.total.genSec)}${tc.total.failed429 ? ` · <span class="due">429 ${tc.total.failed429}</span>` : ""}</a>` : "";
-  const sub = (t.closed ? `${esc(t.status)}于 ${hm(t.closedAt ?? t.updated)}${rounds(t.rounds) ? ` · ${rounds(t.rounds)}` : ""}${t.reopens ? ` · 重开过 ${t.reopens} 次` : ""}` : `现在轮到：<b>${b === "you" ? `你（${m.n} 件）` : b === "us" ? "我们" : b === "them" ? "别人" : "没人"}</b> · 负责 <span class="mono">${esc(t.agent || "—")}</span> · 最后动静 ${ago(t.updated)}`) + costPill;
+  const costRow = tc?.total.calls ? `<div class="task-cost-line">${costChip({ model: tc.byModel?.[0]?.model, tokens: tc.total.tokens, usd: tc.total.usd, genSec: tc.total.genSec, href: taskHref(t.name, "cost") })}</div>` : "";
+  const sub = t.closed ? `${esc(t.status)}于 ${hm(t.closedAt ?? t.updated)}${rounds(t.rounds) ? ` · ${rounds(t.rounds)}` : ""}${t.reopens ? ` · 重开过 ${t.reopens} 次` : ""}` : `现在轮到：<b>${b === "you" ? `你（${m.n} 件）` : b === "us" ? "我们" : b === "them" ? "别人" : "没人"}</b> · 负责 <span class="mono">${esc(t.agent || "—")}</span> · 最后动静 ${ago(t.updated)}`;
   return `<div class="eye"><a href="#/${t.closed ? "done" : ""}">${t.closed ? "交付" : "总览"}</a> / ${esc(t.name)}</div>
-    <div class="phead"><div><h1>${esc(t.title || t.name)}</h1><p class="lede">${sub}</p></div><div class="r"><a class="btn" href="#/s/${enc(t.name)}">一屏摘要</a><button class="btn" data-share="${esc(t.name)}">复制给同事</button></div></div>
+    <div class="phead"><div><h1>${esc(t.title || t.name)}</h1><p class="lede">${sub}</p>${costRow}</div><div class="r"><a class="btn" href="#/s/${enc(t.name)}">一屏摘要</a><button class="btn" data-share="${esc(t.name)}">复制给同事</button></div></div>
     ${tstat(t)}
     ${t.daily ? ""
       : `${t.outputs.length || t.closed ? `<div class="box"><h3>正式产出<small>${t.outputs.length || ""}</small></h3>${t.outputs.length ? t.outputs.map(o => `<div class="big"><span class="k">${esc(o.kind)}</span>${outLink(o)}</div>`).join("") : `<div class="miss">${noOutput(t, true)}。</div>`}</div>` : ""}${t.closed ? "" : gate(t)}`}
@@ -436,7 +463,7 @@ function drawer() {
   const kv = [["任务", `<a class="lk" href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${t.closed ? " · 已完成" : ""}`], i.waitingOn && ["等谁", esc(i.waitingOn)], i.chase && ["催办", `${esc(i.chase)}${due(i) ? " · 已到" : ""}`], i.pr && ["PR", link(i.pr)], ["更新", `${hm(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`], i.review && ["审查", `${i.review.verdict === "pass" ? "通过" : "不通过"} · ${esc(i.review.by)}${i.rounds[0] > 1 ? ` · ${rounds(i.rounds)}` : ""}`]].filter(Boolean);
   const ic = itemCostOf(t.name, i.id);
   if (ic?.calls) {
-    kv.push(["开销", `<span class="mono">${ic.estimated ? "估 " : ""}<b>${fmtUsd(ic.usd)}</b> · ${ic.calls} 次${ic.failed429 ? ` · <span class="due">429 ${ic.failed429}</span>` : ""} · 生成 ${fmtDur(ic.genSec)}${ic.reviewUsd ? ` · 含本项审查 ${fmtUsd(ic.reviewUsd)}` : ""}</span>　<a class="lk" href="${taskHref(t.name, "cost")}">明细 →</a>`]);
+    kv.push(["开销", `${costChip({ model: ic.topModel, tokens: ic.tokens, usd: ic.usd, genSec: ic.genSec, href: taskHref(t.name, "cost") })}`]);
   }
   if (i.source) kv.splice(-1, 0, ["来源", pathLinks(i.source)]);
   const tidy = t.tidy.find(x => x.id === i.id);

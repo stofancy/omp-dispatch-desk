@@ -283,7 +283,9 @@ test("等别人必须登记名字；整组替换，离开等别人时清空", ()
 	const before = foldEvents([p]).items.get("A")!.get("T1");
 	expect(checkItemState(waiting).error).toContain("needs waiting_who");
 	const legacy = foldEvents([ev("item", "A", waiting)]).items.get("A")!.get("T1");
-	expect(checkItemState({}, legacy).error).toContain("needs waiting_who");
+	expect(checkItemState({}, legacy).error).toBeUndefined();
+	expect(checkItemState({ chase: "2026-12-06" }, legacy).error).toBeUndefined();
+	expect(checkItemState({ waiting_who: [" "] }, legacy).error).toContain("needs waiting_who");
 	expect(checkItemState({ waiting_who: [" "] }, before).error).toContain("needs waiting_who");
 	expect(checkItemState({ state: "进行中", waiting_who: [] }, before).error).toContain("only for state 等别人");
 	const fix = checkItemState({ waiting_who: [" ", " Bo ", " Li"] }, before);

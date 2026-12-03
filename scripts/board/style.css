@@ -37,12 +37,14 @@ kbd{font:11px var(--mono);color:var(--text3);border:1px solid var(--hair2);borde
 .search input{width:100%;background:var(--bg);border:1px solid var(--hair2);border-radius:4px;padding:5px 32px 5px 10px;color:var(--text);outline:none;font:inherit}
 .search input:focus{border-color:var(--cold)}
 .search kbd{position:absolute;right:8px;top:8px}
-.lamp{margin-left:auto;font:12px var(--mono);color:var(--text2);display:flex;gap:7px;align-items:center;white-space:nowrap}
-.lamp::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--cold)}
+.lamp{margin-left:auto;font:12px var(--mono);color:var(--text2);display:flex;gap:7px;align-items:center;white-space:nowrap;min-width:0;max-width:360px;overflow:hidden;text-overflow:ellipsis}
+.lamp::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--cold);flex:none}
 .lamp.bad{color:var(--red)}.lamp.bad::before{background:var(--red)}
-.ghost{border:1px solid var(--hair2);border-radius:4px;width:28px;height:28px;text-align:center;color:var(--text2)}
+.ghost{border:1px solid var(--hair2);border-radius:4px;width:28px;height:28px;text-align:center;color:var(--text2);flex:none}
 
 .shell{display:grid;grid-template-columns:232px minmax(0,1fr) auto;grid-template-rows:minmax(0,1fr);flex:1;min-height:0}
+body.wide .shell{grid-template-columns:minmax(0,1fr) auto}
+body.wide #side{display:none}
 #side{border-right:1px solid var(--hair);overflow:auto;padding:10px 8px 30px;background:var(--bg2)}
 #main{display:flex;flex-direction:column;min-width:0;min-height:0;outline:none}
 #main>.body{flex:1;min-height:0;overflow:auto;padding:26px 34px 70px}
@@ -79,37 +81,40 @@ h1 em{font-style:normal;color:var(--warm)}
 .b-you .gut b,.b-you .gut .n{color:var(--warm)}
 .quiet{color:var(--text2);padding:4px 0 2px}
 
-/* 总览首屏：一个主块（等你）+ 四个次级块 + 一行任务分布。位置固定；没有数时变暗，不消失 */
-.top{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr));gap:12px;margin-top:8px}
-.hero{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 28px;align-items:center;border:1px solid var(--hair2);border-radius:8px;padding:16px 26px 16px 26px;background:var(--bg2);min-height:204px}
-.hero .hn{display:grid;grid-template-columns:auto auto;align-items:baseline;column-gap:6px}
-.hero .hn small{grid-column:1/3;font:600 15px var(--serif);letter-spacing:.3em;color:var(--text2)}
-.hero .hn b{font:700 112px/1 var(--serif);color:var(--text3);letter-spacing:-.02em}
-.hero .hn i{font:normal 15px var(--sans);color:var(--text3)}
-.hero h1{font-size:24px}
-.hero p{margin:6px 0 0;color:var(--text2);font-size:13px;line-height:1.6}
-.hero .hc{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
-.hero .hc button{border:1px solid var(--hair3);border-radius:4px;padding:1px 9px;font-size:12.5px}
-.hero .hc button b{font:700 13px var(--mono);margin-left:4px}
+/* 总览首屏：一个主块（等你）+ 四个次级块 + 紧凑状态带。压薄高度让待处理票留在首屏 */
+.top{display:grid;grid-template-columns:minmax(360px,1.15fr) minmax(320px,1fr);gap:10px;margin-top:6px}
+.hero{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 22px;align-items:center;border:1px solid var(--hair2);border-radius:8px;padding:12px 22px;background:var(--bg2);min-height:132px}
+.hero .hn{display:grid;grid-template-columns:auto auto;align-items:baseline;column-gap:5px}
+.hero .hn small{grid-column:1/3;font:600 13px var(--serif);letter-spacing:.26em;color:var(--text2)}
+.hero .hn b{font:700 72px/1 var(--serif);color:var(--text3);letter-spacing:-.02em}
+.hero .hn i{font:normal 13px var(--sans);color:var(--text3)}
+.hero h1{font-size:20px;line-height:1.3}
+.hero p{margin:3px 0 0;color:var(--text2);font-size:12.5px;line-height:1.5}
+.hero .hc{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.hero .hc button{border:1px solid var(--hair3);border-radius:4px;padding:1px 8px;font-size:12px}
+.hero .hc button b{font:700 12.5px var(--mono);margin-left:4px}
 .hero.lit{background:var(--warm);border-color:var(--warm);cursor:pointer}
 .hero.lit .hn small,.hero.lit .hn i,.hero.lit p{color:#4a3510}
 .hero.lit .hn b,.hero.lit h1{color:#17100a}
-.hero.lit .hc button{border-color:rgba(23,16,10,.4);color:#17100a}
+.hero.lit .hc button{border-color:rgba(23,16,10,.36);color:#17100a}
 .hero.lit .hc button:hover{background:rgba(23,16,10,.12)}
 .hero.on,.tile.on{outline:2px solid var(--hi);outline-offset:2px}
-.tiles{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.tile{display:flex;flex-direction:column;justify-content:space-between;border:1px solid var(--hair);border-radius:8px;padding:9px 16px 9px;background:var(--bg2);min-height:96px;min-width:0}
-.tile .lb{font:600 13.5px var(--serif);letter-spacing:.14em;color:var(--text3)}
-.tile .n{display:flex;align-items:baseline;gap:6px;color:var(--text3)}
-.tile .n b{font:700 40px/1.05 var(--serif)}
-.tile .n i{font:normal 12px var(--sans)}
-.tile .ds{font-size:12px;color:var(--text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.tile{display:flex;flex-direction:column;justify-content:space-between;border:1px solid var(--hair);border-radius:8px;padding:7px 14px;background:var(--bg2);min-height:62px;min-width:0}
+.tile .lb{font:600 12.5px var(--serif);letter-spacing:.12em;color:var(--text3)}
+.tile .n{display:flex;align-items:baseline;gap:5px;color:var(--text3)}
+.tile .n b{font:700 28px/1.05 var(--serif)}
+.tile .n i{font:normal 11.5px var(--sans)}
+.tile .ds{font-size:11.5px;color:var(--text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tile:hover{border-color:var(--hair3)}
 .tile.hot{border-color:var(--hair3);background:var(--panel2)}
 .tile.hot .lb{color:var(--text)}.tile.hot .n{color:var(--hi)}.tile.hot .ds{color:var(--text2)}
 .tile.hot.red{border-color:var(--red);background:rgba(229,115,95,.12)}
 .tile.hot.red .n,.tile.hot.red .lb{color:var(--red)}
 .tile.hot.cold .n{color:var(--cold)}
+.strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px;margin-top:10px;padding:6px 12px;border:1px solid var(--hair);border-radius:6px;background:var(--bg2)}
+.strip .holds{margin-top:0}
+.strip-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:12.5px;margin-left:auto}
 .dist{margin-top:12px;border:1px solid var(--hair);border-radius:8px;padding:10px 16px 9px;background:var(--bg2)}
 .mix{display:flex;gap:2px;height:6px;border-radius:3px;overflow:hidden;margin-bottom:8px;background:var(--hair)}
 .mix i{display:block}
@@ -144,13 +149,13 @@ h1 em{font-style:normal;color:var(--warm)}
 .mini small{font-size:10.5px;color:var(--text3)}
 .mini button:hover{border-color:var(--hair3)}
 .mini .hot b{color:var(--hi)}.mini .hot small{color:var(--text2)}
-.mini .w.hot{background:var(--warm);border-color:var(--warm)}.mini .w.hot b,.mini .w.hot small{color:#17100a}
+.mini .w.hot{background:var(--warm-soft);border-color:var(--warm-line)}.mini .w.hot b,.mini .w.hot small{color:var(--warm)}
 .mini .r.hot{border-color:var(--red)}.mini .r.hot b,.mini .r.hot small{color:var(--red)}
 .mini .c.hot b{color:var(--cold)}
 .tr .bar{grid-column:2/4;margin:3px 0 2px}
 .tr .bds{grid-column:2/4;display:flex;gap:5px;margin:2px 0 4px}
 .bd{font:normal 11px var(--mono);padding:0 6px;border-radius:3px;border:1px solid var(--hair2);color:var(--text2)}
-.bd.w{background:var(--warm);border-color:var(--warm);color:#17100a;font-weight:700}
+.bd.w{background:var(--warm-soft);border-color:var(--warm-line);color:var(--warm);font-weight:600}
 .bd.r{border-color:var(--red);color:var(--red)}
 /* 总览底部：最近你答的、最近远端写入 */
 .foot{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:0 34px;margin-top:30px;border-top:1px solid var(--hair2)}
@@ -206,8 +211,10 @@ h1 em{font-style:normal;color:var(--warm)}
 .lk{border-bottom:1px solid var(--hair3);color:var(--text)}
 .lk:hover{color:var(--hi);border-color:var(--text2)}
 .opts{margin:7px 0 0;padding:0;list-style:none;font-size:13px}
-.opts li{padding:2px 0 2px 11px;border-left:2px solid var(--hair2);margin:3px 0;color:var(--text2)}
-.opts li.rec{border-left-color:var(--warm);color:var(--text)}
+.opts li{margin:3px 0}
+.optb{display:block;width:100%;padding:3px 8px 3px 11px;border-left:2px solid var(--hair2);border-radius:0 4px 4px 0;color:var(--text2);transition:background .12s}
+.optb:hover{background:rgba(148,178,216,.09);color:var(--hi)}
+.opts li.rec .optb{border-left-color:var(--warm);color:var(--text)}
 .opts li b{color:var(--text)}
 .act{display:flex;gap:8px;margin-top:9px;align-items:center}
 .btn{border:1px solid var(--hair3);border-radius:4px;padding:2px 10px;font-size:12.5px;color:var(--text)}
@@ -253,9 +260,10 @@ h1 em{font-style:normal;color:var(--warm)}
 .box h3 small{font:11px var(--mono);color:var(--text3);letter-spacing:0}
 .big{display:flex;gap:12px;align-items:baseline;padding:3px 0;font:600 16px/1.6 var(--serif);color:var(--hi)}
 .big .k{font:11px var(--mono);color:var(--text3);width:32px;flex:none;font-weight:400}
-.gate{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px 18px;font-size:13px}
-.gate div{display:flex;gap:6px;align-items:baseline}
-.gate .no{color:var(--hi)}
+.gatebar{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center;margin-top:12px;padding:7px 14px;border:1px solid var(--hair2);border-radius:5px;background:var(--bg2);font-size:12.5px}
+.gatebar .gl{font:600 12px var(--serif);letter-spacing:.1em;color:var(--text3);margin-right:4px}
+.gatebar .gi{display:inline-flex;gap:4px;align-items:baseline}
+.gatebar .gi.ok{color:var(--text3)}.gatebar .gi.no{color:var(--hi)}
 .note{font-size:12px;color:var(--text3);margin-top:6px}
 .tabs{display:flex;gap:2px;margin-top:22px;border-bottom:1px solid var(--hair2)}
 .tabs a{padding:7px 13px;color:var(--text3);border-bottom:2px solid transparent;margin-bottom:-1px}
@@ -461,7 +469,7 @@ a.u:hover{color:#fff}
   #side>a,#side>.sh,#side>.mini{flex:none;white-space:nowrap}.sall,.sh{gap:10px;padding:4px 6px}.tr{max-width:190px}.mini button{min-width:44px}
   #main>.body,.file-top{padding:16px 14px 40px}.file-top{padding-bottom:0}
   #drawer{position:fixed;inset:52px 0 0 auto;width:min(430px,100%);z-index:3;box-shadow:-12px 0 24px #0008}
-  .tabs{overflow-x:auto;white-space:nowrap}.band{gap:0 12px}.row,.srow{gap:8px}
+  .tabs{overflow-x:auto;white-space:nowrap}.band{gap:0 12px}.row,.srow{gap:8px}.top{grid-template-columns:1fr}
 }
 @media (max-width:620px){
   #nav a b{font-size:12px;letter-spacing:0}.brand{font-size:14px;letter-spacing:0}.search{min-width:54px}.search kbd{display:none}.search input{padding-right:6px}

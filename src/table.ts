@@ -97,7 +97,9 @@ export function checkItemState(p: { state?: string; status?: string; waiting_on?
 		out.waiting_on = who;
 		if (state === "等别人" && !(out.chase ?? old?.chase?.trim())) return { error: "state 等别人 needs chase: a YYYY-MM-DD date to check again (it cannot be cleared while waiting)" };
 	}
-	if (state === "等别人" && !(out.waiting_who ?? old?.waiting_who)?.length) return { error: 'state 等别人 needs waiting_who: the names of the people you are waiting for, e.g. waiting_who=["Bo"]' };
+	const wasWaiting = !!old && stateOf(old.status, old.state) === "等别人";
+	const needWho = state === "等别人" && (!wasWaiting || p.waiting_who !== undefined);
+	if (needWho && !(out.waiting_who ?? old?.waiting_who)?.length) return { error: 'state 等别人 needs waiting_who: the names of the people you are waiting for, e.g. waiting_who=["Bo"]' };
 	return out;
 }
 

@@ -25,7 +25,7 @@ import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow, readReviewing } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type AskOption, type Ev, GENERAL, OUTPUT_KINDS, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, logError, needsReview, openTasks, readTable, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
+import { type AskOption, type Ev, GENERAL, OUTPUT_KINDS, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, logError, needsReview, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
@@ -712,7 +712,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				ref: z.string().optional().describe("Where to find it (file path or link). Required for 文档 and PR, optional for 消息; omit for 结论."),
 			})).optional().describe("Formal outputs to register on the task. Use the title for a one-sentence conclusion."),
 			output_remove: z.array(z.string()).optional().describe("Titles of formal outputs to remove."),
-			after_add: z.array(z.string()).optional().describe("Names of registered tasks that must finish before this one."),
+			after_add: z.array(z.string()).optional().describe("Names of registered tasks that strictly block this task (hard dependencies only; do not record soft scheduling order)."),
 			after_remove: z.array(z.string()).optional().describe("Task dependencies to remove, by task name."),
 			status: z.string().optional().describe("Leave empty while in progress. 完成, 取消 and 不归我们 close the task."),
 		}),
@@ -770,7 +770,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			source: z.string().optional().describe("Evidence link or place."),
 			artifacts_add: z.array(z.string()).optional().describe("Deliverables of this item to attach: files (absolute path or path under the data dir, normally <data_dir>/lines/<task>/...) or links. The board lists them on the item and on the task's artifacts page so the operator can open them; attach every deliverable here, not only in next or source."),
 			artifacts_remove: z.array(z.string()).optional().describe("Artifacts to detach (exactly as attached)."),
-			after_add: z.array(z.string()).optional().describe("Items that must finish before this item: T6 in the same task, or TaskName/T6 in another task."),
+			after_add: z.array(z.string()).optional().describe("Items that strictly block this item (hard dependencies only): T6 in the same task, or TaskName/T6 in another task."),
 			after_remove: z.array(z.string()).optional().describe("Item dependencies to remove (exactly as added)."),
 		}),
 		async execute(_id: string, p: UpdateParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
@@ -786,8 +786,15 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			}
 			const { task: _task, ...fields } = p;
 			record({ sid: s, kind: "item", line, ...fields, ...fix, by: isMain(ctx) ? "main" : (ctx.agent?.id ?? "subagent") }, ctx);
-			const hint = p.next || p.status ? afterHint(readTable(), line, p.id, `${p.next ?? ""}\n${p.status ?? ""}`) : undefined;
-			return { content: [{ type: "text", text: `recorded ${line}/${p.id}${hint ? `\n${hint}` : ""}` }] };
+			const updated = readTable();
+			const afterItem = updated.items.get(line)?.get(p.id);
+			const hints = [
+				p.next || p.status ? afterHint(updated, line, p.id, `${p.next ?? ""}\n${p.status ?? ""}`) : undefined,
+				afterItem && stateOf(afterItem.status, afterItem.state) === "等别人" && !afterItem.waiting_who?.length
+					? 'This legacy 等别人 item has no waiting_who yet; add waiting_who=["<name>"] when convenient so the board can group blockers by person.'
+					: undefined,
+			].filter(Boolean);
+			return { content: [{ type: "text", text: `recorded ${line}/${p.id}${hints.length ? `\n${hints.join("\n")}` : ""}` }] };
 		},
 	};
 

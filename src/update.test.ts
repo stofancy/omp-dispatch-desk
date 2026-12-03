@@ -27,7 +27,7 @@ test("tasktable_update 走真实调用路径：合法状态记进任务表，不
 			const run = p => tool.execute("id", p, undefined, undefined, ctx);
 
 			await run({ task: "示例任务", id: "T1", title: "写测试", state: "进行中", next: "跑测试" });
-			await run({ task: "示例任务", id: "T2", title: "等回复", status: "等别人（Bo 回复）", waiting_on: "Bo", chase: "2026-12-03" });
+			await run({ task: "示例任务", id: "T2", title: "等回复", status: "等别人（Bo 回复）", waiting_on: "Bo", waiting_who: ["Bo"], chase: "2026-12-03" });
 			const items = readTable().items.get("示例任务");
 			assert.equal(items.get("T1").state, "进行中");
 			assert.equal(items.get("T2").state, "等别人");

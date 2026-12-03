@@ -8,13 +8,17 @@ export const GENERAL = "日常"; // 不属于任何任务的事
 
 export type Ev = { ts: string; sid: string; kind: string; line?: string; [k: string]: unknown };
 export interface Review { verdict: "pass" | "fail"; by: string; at: string; evidence: string; findings: string }
+export const OUTPUT_KINDS = ["文档", "PR", "消息", "结论"] as const;
+export type OutputKind = (typeof OUTPUT_KINDS)[number];
+export interface Output { kind: OutputKind; title: string; ref?: string }
+export interface OutputChange { add?: Output[]; remove?: string[] }
 // 事项的固定状态；status 是可选的补充说明，写成「状态（说明）」。搁置 = 有意放着、不在等谁；不归我们 = 别人在跟，我们不做（关闭，不用审查）
 export const STATES = ["进行中", "等你", "等别人", "卡住", "待审查", "搁置", "完成", "取消", "不归我们"] as const;
 export type State = (typeof STATES)[number];
-export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; review?: Review }
+export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; waiting_who?: string[]; after?: string[]; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; review?: Review }
 // 提问的结构化字段：背景（读者不看会话也懂）、选项（每项带后果）、推荐和理由。旧数据没有，只有问题本身
 export interface AskOption { option: string; consequence: string }
-export interface Ask { n: number; line: string; text: string; opened: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }
+export interface Ask { n: number; line: string; text: string; opened: string; item?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }
 export interface Correction extends Ask { rule?: string; ask?: number } // ask：规则提议登记成的那个提问的编号
 export interface Task {
 	name: string;
@@ -25,6 +29,10 @@ export interface Task {
 	doneWhen: string;
 	status: string; // 空 = 进行中
 	watch: string[]; // 要盯的外部输入：链接或标识
+	outputs: Output[];
+	after: string[];
+	closedAt?: string;
+	reopens?: number;
 	review?: Review; // 最近一次审查的结论：没有通过的审查，任务记不成「完成」
 	reopened?: boolean; // 记成完成之后又打开过：再完成要整个任务重新审，事项各自审过不算
 }
@@ -32,6 +40,7 @@ export interface Table {
 	tasks: Map<string, Task>;
 	items: Map<string, Map<string, Item>>; // 任务 → 事项号 → 事项
 	asks: Map<number, Ask>; // 待用户决定
+	answered: Map<string, string>; // 任务/事项 → 用户答掉指向它的提问的最近时间
 	lastAsk: number; // 编号只增不复用：迟到的「1 做」不会落到别的问题上
 	corrections: Map<number, Correction>; // 用户的纠正，还没决定要不要写成规则
 	lastCorrection: number;
@@ -43,7 +52,8 @@ export interface Table {
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
 }
 
-export const today = () => new Date().toLocaleDateString("sv-SE"); // YYYY-MM-DD，本地时区
+export const localDay = (date: string | Date) => (typeof date === "string" ? new Date(date) : date).toLocaleDateString("sv-SE");
+export const today = () => localDay(new Date()); // YYYY-MM-DD，本地时区
 export const isDone = (s: string) => /^(完成|done|closed|已完成|取消|cancelled|merged|不归我们)/i.test(s.trim());
 // 记成这些状态要先有通过的审查；「取消」「不归我们」不用
 export const needsReview = (s: string) => isDone(s) && !/^(取消|cancelled|不归我们)/i.test(s.trim());
@@ -60,11 +70,11 @@ export const waitingOn = (i: { status: string; waiting_on?: string }) => i.waiti
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const HINT = `Fixed states: ${STATES.join(" / ")}. Pass state; put any note in status as 「状态（说明）」, e.g. state="搁置" status="搁置（等 #369 合并）". 搁置 = parked on purpose, not waiting on anyone (低优先级 → 搁置); 不归我们 = someone else owns it, say who in waiting_on; 审查通过/知会 → 完成; 待验收 → 待审查.`;
 // 记事项时的校验（tasktable_update）：状态只收固定写法，只给 status 时从开头认出 state 一并记下；两个都给时 status 要以 state 开头；
-// 等别人要写等谁和催办日期，不归我们要写谁在跟（旧事项括号里写过的也算，并补记进 waiting_on，下次不再缺）。
-// chase 去掉首尾空白，空的是清掉催办日期；只改 chase 或 waiting_on 时按事项原来的状态校验，等别人的催办日期清不掉。
+// 等别人要写等谁的名字、回复来源和催办日期；不归我们要写谁在跟。
+// 旧事项括号里的回复来源仍可用；chase 为空表示清掉，但等别人不能清。
 // 返回要覆盖记下的字段，或给模型看的错误（英文，带正确写法）
-export type ItemFix = { state?: State; waiting_on?: string; chase?: string; error?: string };
-export function checkItemState(p: { state?: string; status?: string; waiting_on?: string; chase?: string }, old?: Item): ItemFix {
+export type ItemFix = { state?: State; waiting_on?: string; waiting_who?: string[]; chase?: string; error?: string };
+export function checkItemState(p: { state?: string; status?: string; waiting_on?: string; waiting_who?: string[]; chase?: string }, old?: Item): ItemFix {
 	const out: ItemFix = {};
 	if (p.chase !== undefined) {
 		out.chase = p.chase.trim();
@@ -76,12 +86,18 @@ export function checkItemState(p: { state?: string; status?: string; waiting_on?
 		state = stateOf(p.status ?? "", p.state);
 		if (!state) return { error: `status "${p.status}" does not start with a fixed state. ${HINT}` };
 		out.state = state;
-	} else if (p.chase !== undefined || p.waiting_on !== undefined) state = old && stateOf(old.status, old.state);
-	if (state !== "等别人" && state !== "不归我们") return out;
-	const who = p.waiting_on !== undefined ? p.waiting_on.trim() : (p.status ? waitingOn({ status: p.status }) : "") || (old ? waitingOn(old).trim() : "");
-	if (!who) return { error: `state ${state} needs waiting_on: ${state === "等别人" ? "who, and where the reply will come from" : 'who owns it now, e.g. waiting_on="Andy 和 Booking.com 在跟"'}. ${HINT}` };
-	out.waiting_on = who;
-	if (state === "等别人" && !(out.chase ?? old?.chase?.trim())) return { error: "state 等别人 needs chase: a YYYY-MM-DD date to check again (it cannot be cleared while waiting)" };
+	} else if (old) state = stateOf(old.status, old.state);
+	if (p.waiting_who !== undefined) {
+		if (state !== "等别人") return { error: "waiting_who is only for state 等别人" };
+		out.waiting_who = strings(p.waiting_who);
+	}
+	if ((out.state || out.chase !== undefined || p.waiting_on !== undefined || out.waiting_who !== undefined) && (state === "等别人" || state === "不归我们")) {
+		const who = p.waiting_on !== undefined ? p.waiting_on.trim() : (p.status ? waitingOn({ status: p.status }) : "") || (old ? waitingOn(old).trim() : "");
+		if (!who) return { error: `state ${state} needs waiting_on: ${state === "等别人" ? "who, and where the reply will come from" : 'who owns it now, e.g. waiting_on="Andy 和 Booking.com 在跟"'}. ${HINT}` };
+		out.waiting_on = who;
+		if (state === "等别人" && !(out.chase ?? old?.chase?.trim())) return { error: "state 等别人 needs chase: a YYYY-MM-DD date to check again (it cannot be cleared while waiting)" };
+	}
+	if (state === "等别人" && !(out.waiting_who ?? old?.waiting_who)?.length) return { error: 'state 等别人 needs waiting_who: the names of the people you are waiting for, e.g. waiting_who=["Bo"]' };
 	return out;
 }
 
@@ -98,7 +114,7 @@ export function tidyOf(i: Item, day: string): Omit<Tidy, "item"> | undefined {
 		return { kind: "badState", reasons: [`「${i.status}」不是固定写法`], fix: to ? `改成 ${to}，原话放进括号说明` : `改成 ${STATES.join("、")} 之一` };
 	}
 	if (state === "等别人") {
-		const r = [...(i.chase ? [] : ["没写催办日期"]), ...(waitingOn(i) ? [] : ["没写等谁"])];
+		const r = [...(i.chase ? [] : ["没写催办日期"]), ...(waitingOn(i) ? [] : ["没写等谁"]), ...(i.waiting_who?.length ? [] : ["没登记等的是谁"])];
 		if (r.length) return { kind: "waitingGap", reasons: r, fix: "补上等谁、回复从哪来和哪天再看；其实不在等人就改状态" };
 	}
 	if (state === "进行中") {
@@ -121,7 +137,7 @@ export const EVENTS = join(TASKS, "events.jsonl");
 let cache: { key: string; table: Table } | undefined;
 
 export function foldEvents(rawLines: Iterable<string>): Table {
-	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], unrecorded: new Map() };
+	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], unrecorded: new Map() };
 	for (const raw of rawLines) {
 		if (!raw.trim()) continue;
 		try {
@@ -143,13 +159,51 @@ export function readTable(): Table {
 }
 
 // 只有事项、没有任务记录的旧任务也要在 tasks 里
+export const blankTask = (name: string): Task => ({ name, recorded: false, title: "", agent: "", goal: "", doneWhen: "", status: "", watch: [], outputs: [], after: [] });
 function taskOf(l: Table, name: string): Task {
 	let t = l.tasks.get(name);
-	if (!t) l.tasks.set(name, (t = { name, recorded: false, title: "", agent: "", goal: "", doneWhen: "", status: "", watch: [] }));
+	if (!t) l.tasks.set(name, (t = blankTask(name)));
 	return t;
 }
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x.trim()).map(x => x.trim()) : []);
+const changedRefs = (before: string[], add: unknown, remove: unknown): string[] => {
+	const gone = new Set(strings(remove));
+	return [...new Set([...before, ...strings(add)])].filter(ref => !gone.has(ref));
+};
+
+// 完成校验和折叠用同一顺序：先撤下，再登记；同名的登记覆盖旧值。
+export function changedOutputs(before: Output[], { add, remove }: OutputChange): Output[] {
+	if (!add?.length && !remove?.length) return before;
+	const outputs = new Map(before.map(o => [o.title, o]));
+	for (const title of strings(remove)) outputs.delete(title);
+	if (Array.isArray(add)) for (const o of add) {
+		if (!OUTPUT_KINDS.includes(o?.kind) || typeof o.title !== "string" || !o.title.trim()) continue;
+		const title = o.title.trim(), ref = typeof o.ref === "string" ? o.ref.trim() : "";
+		outputs.set(title, { kind: o.kind, title, ...(ref ? { ref } : {}) });
+	}
+	return [...outputs.values()];
+}
+
+export function askFromEvent(ev: Ev, line: string): Ask {
+	const options = Array.isArray(ev.options) ? (ev.options as AskOption[]).filter(o => o && typeof o.option === "string").map(o => ({ option: o.option, consequence: String(o.consequence ?? "") })) : undefined;
+	return {
+		n: Number(ev.n), line, text: String(ev.text), opened: ev.ts,
+		...(typeof ev.item === "string" && ev.item ? { item: ev.item } : {}),
+		...(typeof ev.background === "string" ? { background: ev.background } : {}),
+		...(options?.length ? { options } : {}),
+		...(typeof ev.recommend === "string" ? { recommend: ev.recommend } : {}),
+		...(typeof ev.why === "string" ? { why: ev.why } : {}),
+	};
+}
+
+export function moveAsk(ask: Ask, line: string, item: unknown): void {
+	ask.line = line;
+	if (typeof item === "string") {
+		if (item) ask.item = item;
+		else delete ask.item;
+	}
+}
 
 function fold(l: Table, ev: Ev): void {
 	const line = String(ev.line ?? "");
@@ -162,12 +216,17 @@ function fold(l: Table, ev: Ev): void {
 				const v = ev[key];
 				if (typeof v === "string") t[field] = v;
 			}
-			if (wasDone && !isDone(t.status)) {
+			const done = isDone(t.status);
+			if (wasDone && !done) {
 				t.review = undefined; // 重新打开的任务：之前的审查不算数，再完成要重新审
 				t.reopened = true;
-			}
+				delete t.closedAt;
+				t.reopens = (t.reopens ?? 0) + 1;
+			} else if (!wasDone && done) t.closedAt = ev.ts;
 			const removed = new Set(strings(ev.watch_remove));
 			t.watch = [...new Set([...t.watch, ...strings(ev.watch_add)])].filter(w => !removed.has(w));
+			if (ev.after_add !== undefined || ev.after_remove !== undefined) t.after = changedRefs(t.after, ev.after_add, ev.after_remove);
+			if (Array.isArray(ev.output_add) || Array.isArray(ev.output_remove)) t.outputs = changedOutputs(t.outputs, { add: ev.output_add as Output[] | undefined, remove: ev.output_remove as string[] | undefined });
 			break;
 		}
 		case "review": {
@@ -195,6 +254,9 @@ function fold(l: Table, ev: Ev): void {
 				next.artifacts = [...new Set([...(next.artifacts ?? []), ...strings(ev.artifacts_add)])].filter(a => !gone.has(a));
 			}
 			if (typeof ev.state === "string" && typeof ev.status !== "string") next.status = ev.state; // 只给了 state：status 跟着变，isDone 等老逻辑照常工作
+			if (stateOf(next.status, next.state) !== "等别人") delete next.waiting_who;
+			else if (Array.isArray(ev.waiting_who)) next.waiting_who = strings(ev.waiting_who);
+			if (ev.after_add !== undefined || ev.after_remove !== undefined) next.after = changedRefs(next.after ?? [], ev.after_add, ev.after_remove);
 			if (wasDone && !isDone(next.status)) next.review = undefined; // 重新打开的事项：之前的审查不算数
 			byTask.set(id, next);
 			// 只有负责 agent 本人（或它的帮手）记账才清掉漏记提示；主会话或别人改事项不算
@@ -202,23 +264,22 @@ function fold(l: Table, ev: Ev): void {
 			break;
 		}
 		case "ask": {
-			const options = Array.isArray(ev.options) ? (ev.options as AskOption[]).filter(o => o && typeof o.option === "string").map(o => ({ option: o.option, consequence: String(o.consequence ?? "") })) : undefined;
-			l.asks.set(Number(ev.n), {
-				n: Number(ev.n),
-				line,
-				text: String(ev.text),
-				opened: ev.ts,
-				...(typeof ev.background === "string" ? { background: ev.background } : {}),
-				...(options?.length ? { options } : {}),
-				...(typeof ev.recommend === "string" ? { recommend: ev.recommend } : {}),
-				...(typeof ev.why === "string" ? { why: ev.why } : {}),
-			});
-			l.lastAsk = Math.max(l.lastAsk, Number(ev.n));
+			const ask = askFromEvent(ev, line);
+			l.asks.set(ask.n, ask);
+			l.lastAsk = Math.max(l.lastAsk, ask.n);
 			break;
 		}
-		case "ask_close":
-			l.asks.delete(Number(ev.n));
+		case "ask_move": {
+			const ask = l.asks.get(Number(ev.n));
+			if (ask) moveAsk(ask, line, ev.item);
 			break;
+		}
+		case "ask_close": {
+			const n = Number(ev.n), ask = l.asks.get(n);
+			if (ev.by === "operator" && ask?.item) l.answered.set(`${ask.line}/${ask.item}`, ev.ts);
+			l.asks.delete(n);
+			break;
+		}
 		case "decision":
 			l.decisions.push(ev);
 			break;
@@ -270,18 +331,6 @@ export function openTasks(l: Table): Task[] {
 	return [...l.tasks.values()].filter(t => t.name !== GENERAL && !isDone(t.status) && (t.recorded || [...(l.items.get(t.name)?.values() ?? [])].some(i => !isDone(i.status))));
 }
 
-// 待定：未关的提问按任务合并（任务按最早一件提问的先后，任务内按编号）。输入框上方的卡片和看板的「待定」栏都用它
-export interface PendingGroup { task: string; title: string; asks: Ask[] }
-export function pendingByTask(l: Table): PendingGroup[] {
-	const groups = new Map<string, PendingGroup>();
-	for (const a of [...l.asks.values()].sort((x, y) => x.n - y.n)) {
-		let g = groups.get(a.line);
-		if (!g) groups.set(a.line, (g = { task: a.line, title: l.tasks.get(a.line)?.title ?? "", asks: [] }));
-		g.asks.push(a);
-	}
-	return [...groups.values()];
-}
-
 const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 
 // 子代理的名字对应哪个未完成任务：比较任务登记的负责 agent；旧任务没登记的，按名字比较任务名（PROJ-123 ↔ Proj123）。
@@ -319,18 +368,102 @@ export function taskOfReviewer(l: Table, id: string): Task | undefined {
 
 const latest = (r?: Review) => (r ? `${r.verdict} by ${r.by}` : "none");
 
-// 任务现在能不能记成完成：不能时返回原因（给模型看，英文）。agent、doneWhen 是这次调用里一并传的。
-// 两条路：整个任务有通过的审查；或者（没重新打开过的任务）事项都已关闭，其中记成完成的每一项都有自己通过的审查。
+export function taskAsks(l: Table, name: string): Ask[] {
+	return [...l.asks.values()].filter(a => a.line === name).sort((a, b) => a.n - b.n);
+}
+
+export function completionGate(l: Table, name: string) {
+	const t = l.tasks.get(name);
+	const asks = taskAsks(l, name).map(a => a.n);
+	const items: string[] = [];
+	let finished = 0, reviewed = 0;
+	for (const i of l.items.get(name)?.values() ?? []) {
+		if (!isDone(i.status)) items.push(i.id);
+		else if (needsReview(i.status)) {
+			finished++;
+			if (i.review?.verdict === "pass") reviewed++;
+		}
+	}
+	const reopened = t?.reopened ?? false;
+	const review: "" | "task" | "items" = t?.review?.verdict === "pass" ? "task" : !reopened && !items.length && finished > 0 && reviewed === finished ? "items" : "";
+	return { asks, items, outputs: t?.outputs.length ?? 0, review, reopened };
+}
+
 // 事项记成完成不拦：要不要审由主会话按事项大小定
-export function doneBlocker(l: Table, name: string, agent?: string, doneWhen?: string): string | undefined {
+export function doneBlocker(l: Table, name: string, agent?: string, doneWhen?: string, change?: OutputChange): string | undefined {
 	const t = l.tasks.get(name);
 	const owner = agent || t?.agent;
 	if (!owner || !(doneWhen?.trim() || t?.doneWhen)) return `${name} has no owner agent or no done_when; register both before closing it as 完成, or close it as 取消`;
-	if (t?.review?.verdict === "pass") return undefined;
-	const items = [...(l.items.get(name)?.values() ?? [])];
-	const finished = items.filter(i => needsReview(i.status)); // 取消的不算
-	if (!t?.reopened && finished.length && items.every(i => isDone(i.status)) && finished.every(i => i.review?.verdict === "pass")) return undefined;
-	return `${name} has no passing review of the task as a whole (latest: ${latest(t?.review)}), and its items are not all closed with a passing review each${t?.reopened ? " (a reopened task needs a new review of the task as a whole)" : ""}. Spawn a reviewer with the task tool, name="${owner}Review" (add a number for a re-review, e.g. ${owner}Review2), and give it only where the result is. It records its verdict with tasktable_review.`;
+	const gate = completionGate(l, name);
+	const missing: string[] = [];
+	if (gate.asks.length) missing.push(`unanswered questions: ${gate.asks.map(n => `#${n}`).join(", ")}`);
+	if (gate.items.length) missing.push(`open items: ${gate.items.join(", ")}`);
+	if (!(change ? changedOutputs(t?.outputs ?? [], change).length : gate.outputs)) missing.push("no formal output; register at least one with output_add");
+	if (missing.length) return `${name} cannot close as 完成: ${missing.join("; ")}.`;
+	if (gate.review) return undefined;
+	return `${name} has no passing review of the task as a whole (latest: ${latest(t?.review)}), and its items are not all closed with a passing review each${gate.reopened ? " (a reopened task needs a new review of the task as a whole)" : ""}. Spawn a reviewer with the task tool, name="${owner}Review" (add a number for a re-review, e.g. ${owner}Review2), and give it only where the result is. It records its verdict with tasktable_review.`;
+}
+
+export function closeBlocker(l: Table, name: string): string | undefined {
+	const asks = taskAsks(l, name);
+	if (asks.length) return `${name} still has unanswered questions: ${asks.map(a => `#${a.n}`).join(", ")}. Use tasktable_ask action=close or action=move before closing the task.`;
+}
+
+export function askBlocker(l: Table, task: string): string | undefined {
+	const t = l.tasks.get(task);
+	if (task !== GENERAL && t && isDone(t.status)) return `${task} is closed. Attach the question to an open task, a new task, or ${GENERAL}.`;
+}
+
+export function itemRef(l: Table, task: string, ref: string): Item | undefined {
+	const i = ref.lastIndexOf("/");
+	return i < 0 ? l.items.get(task)?.get(ref) : l.items.get(ref.slice(0, i))?.get(ref.slice(i + 1));
+}
+
+export function afterError(l: Table, task: string, id: string | undefined, add: string[]): string | undefined {
+	const taskKey = (name: string) => `${name}\0`;
+	const itemKey = (name: string, item: string) => `${name}\0${item}`;
+	const source = id === undefined ? taskKey(task) : itemKey(task, id);
+	const targets: string[] = [];
+	for (const ref of strings(add)) {
+		const item = id === undefined ? undefined : itemRef(l, task, ref);
+		const key = id === undefined ? taskKey(ref) : item ? itemKey(item.line, item.id) : undefined;
+		if (source === key || (id !== undefined && (ref === id || ref === `${task}/${id}`))) return `after_add cannot refer to itself: ${ref}`;
+		if (key === undefined || (id === undefined && !l.tasks.get(ref)?.recorded)) return `after_add refers to a ${id === undefined ? "task that is not registered" : "nonexistent item"}: ${ref}`;
+		targets.push(key);
+	}
+	if (!targets.length) return;
+	// 新增任务边也让本任务的每个事项等前置任务；只需找能绕回这些新边起点的路径。
+	const sources = new Set([source]);
+	if (id === undefined) for (const item of l.items.get(task)?.keys() ?? []) sources.add(itemKey(task, item));
+	const seen = new Set<string>();
+	while (targets.length) {
+		const key = targets.pop()!;
+		if (sources.has(key)) return "after_add would create a cycle between tasks or items. Remove a dependency before adding it.";
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const split = key.indexOf("\0"), name = key.slice(0, split), item = key.slice(split + 1);
+		for (const ref of l.tasks.get(name)?.after ?? []) targets.push(taskKey(ref));
+		if (item) {
+			for (const ref of l.items.get(name)?.get(item)?.after ?? []) {
+				const dep = itemRef(l, name, ref);
+				if (dep) targets.push(itemKey(dep.line, dep.id));
+			}
+		} else {
+			for (const dep of l.items.get(name)?.keys() ?? []) targets.push(itemKey(name, dep));
+			if (name === task && id !== undefined) targets.push(source);
+		}
+	}
+}
+
+export function afterHint(l: Table, task: string, id: string, text: string): string | undefined {
+	const items = l.items.get(task);
+	if (!items) return;
+	const after = items.get(id)?.after ?? [];
+	const missing = new Set<string>();
+	for (const [ref] of text.matchAll(/T\d+/g)) {
+		if (ref !== id && items.has(ref) && !after.includes(ref) && !after.includes(`${task}/${ref}`)) missing.add(ref);
+	}
+	if (missing.size) return `This update mentions ${[...missing].join(", ")}. If this item goes after them, register them with after_add; otherwise ignore this hint.`;
 }
 
 // 负责 agent 的名字在未完成的任务里不能重复：程序靠名字把子代理对到任务

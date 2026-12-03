@@ -12,7 +12,8 @@ import { type Fault, faults, readHealth } from "./health";
 import { HEADS, HELD, PLUGIN_ROOT, REVIEWING, WATCH_PLAN } from "./paths";
 import { settings } from "./rules";
 import { sources } from "./setup";
-import { type PendingGroup, type Table, logError, openItems, openTasks, ownerOfReviewer, pendingByTask, readTable, taskOfReviewer, writeAtomic } from "./table";
+import { pendingByTask, type PendingGroup } from "./derive";
+import { type Table, logError, openItems, openTasks, ownerOfReviewer, readTable, taskOfReviewer, writeAtomic } from "./table";
 import type { Monitoring } from "./views";
 import { observed, watchPlan } from "./watch";
 
@@ -96,7 +97,7 @@ function wrap(s: string, max: number): string[] {
 
 // 输入框上方的待定卡片：未关的提问按任务合并，每件由登记时的字段直接拼出（背景、选项和后果、推荐和理由），不靠模型复述。
 // 看板的「待定」栏用同一份数据（pendingByTask）
-export function askCards(groups: PendingGroup[], cols: number): string[] {
+export function askCards(groups: Pick<PendingGroup, "task" | "title" | "asks">[], cols: number): string[] {
 	if (!groups.length) return [];
 	const w = Math.max(20, cols - 1);
 	const total = groups.reduce((n, g) => n + g.asks.length, 0);
@@ -224,7 +225,7 @@ export function createScreen(deps: ScreenDeps) {
 		if (busy.length) tail.push(`🏃 在跑：${busy.join("；")}`);
 		if (current.length) tail.push(`⚠️ ${current.map(f => f.text).join("；")}`);
 		if (stale) tail.push("🔄 插件已更新：重启会话（omp -c）后生效");
-		const groups = pendingByTask(l);
+		const groups = pendingByTask(l).filter(g => g.asks.length);
 		const next = JSON.stringify([groups, tail]);
 		if (next === shown) return;
 		shown = next;

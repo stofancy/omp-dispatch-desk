@@ -3,11 +3,15 @@
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { type AskOption, EVENTS, type Ev, GENERAL, type Item, type Review, type State, TIDY_KINDS, type Task, foldEvents, isDone, openTasks, pendingByTask, stateOf, tidyItems, today, waitingOn } from "../src/table";
+import { type Ask, EVENTS, type Ev, GENERAL, type Output, type Review, TIDY_KINDS, askFromEvent, blankTask, completionGate, foldEvents, isDone, moveAsk, tidyItems, today, waitingOn } from "../src/table";
 import { type Health, type HealthState, LATE, healthState, readHealth } from "../src/health";
-import { HOME } from "../src/paths";
+import { HOME, PLUGIN_ROOT } from "../src/paths";
+import { settings } from "../src/rules";
 import { sources } from "../src/setup";
 import { type Sources, type Target, type WatchPlan, matchTask, observed, targetOf } from "../src/watch";
+import { type ItemHold, type Kind, ballOf, holdOfItem, holdOfTask, isClosedKind, itemIdle, kindOf, lacksOutput, liveTasks, stats, taskIdle } from "../src/derive";
+
+export { type Kind, isClosedKind, kindOf } from "../src/derive";
 
 // 提问的白话说明：<数据目录>/lines/<任务>/asks/<编号>.md，负责 agent 写给 Parker 看；没有就只显示问题本身
 const LINES = join(HOME, "lines");
@@ -134,33 +138,36 @@ export function fileResponse(rel: string, download: boolean, root: string = HOME
 	return new Response(readFileSync(abs), { headers });
 }
 
-// 照固定状态分类（state 优先，旧数据认 status 开头）；认不出的旧写法按字面粗分，分不出的算进行中（这些会列进「需要整理」）
-export type Kind = "you" | "blocked" | "waiting" | "review" | "active" | "parked" | "done" | "cancelled" | "notours";
-const KIND_OF_STATE: Record<State, Kind> = { 进行中: "active", 等你: "you", 等别人: "waiting", 卡住: "blocked", 待审查: "review", 搁置: "parked", 完成: "done", 取消: "cancelled", 不归我们: "notours" };
-export const isClosedKind = (k: Kind) => k === "done" || k === "cancelled" || k === "notours";
-export function kindOf(status: string, state?: string): Kind {
-	const st = stateOf(status, state);
-	if (st) return KIND_OF_STATE[st];
-	const s = status.trim();
-	if (/^cancelled/i.test(s)) return "cancelled";
-	if (isDone(s)) return "done";
-	if (/blocked/i.test(s)) return "blocked";
-	if (/要用户定|待你|等 ?Parker/i.test(s)) return "you";
-	if (/待验收|做完|审查/.test(s)) return "review";
-	if (/等待|waiting/i.test(s)) return "waiting";
-	return "active";
-}
-
-const TIMELINE_KINDS: Record<string, true> = { task: true, item: true, decision: true, review: true, ask: true, ask_close: true, action: true, correction: true, inbox: true, unrecorded: true };
+const TIMELINE_KINDS: Record<string, true> = { task: true, item: true, decision: true, review: true, ask: true, ask_move: true, ask_close: true, action: true, correction: true, inbox: true, unrecorded: true };
 const TIMELINE_MAX = 60;
 const ACTIONS_MAX = 30;
 const HISTORY_MAX = 50;
 
-const reviewOf = (r?: Review) => (r ? { verdict: r.verdict, by: r.by, at: r.at, evidence: r.evidence, findings: r.findings } : undefined);
-export interface BoardItem { id: string; title: string; status: string; state?: string; kind: Kind; waitingOn: string; next?: string; chase?: string; pr?: string; source?: string; artifacts: Artifact[]; by?: string; updated: string; review?: Review }
+type Rounds = [number, number];
+type Segment = [string, Kind];
+export interface BoardItem {
+	id: string; title: string; status: string; state?: string; kind: Kind; waitingOn: string; next?: string; chase?: string; pr?: string; source?: string; artifacts: Artifact[]; by?: string; updated: string; review?: Review;
+	segs: Segment[]; after: string[]; who: string[]; rounds: Rounds; hold: ItemHold; idle: boolean;
+}
+interface BoardOutput extends Output { path?: string; url?: string }
+interface BoardLink extends Artifact { item: string }
+interface ProcessArtifact {
+	name: string; path?: string; url?: string; items: string[]; mtime?: string;
+	kind: "文档与其他" | "冷读答卷" | "图" | "草稿" | "备份与补丁";
+}
+interface BoardTidy extends BoardItem { task: string; tidyKind: string; tidyLabel: string; reasons: string[]; fix: string }
+export interface BoardTask {
+	name: string; title: string; agent: string; goal: string; doneWhen: string; status: string; watch: string[]; review?: Review;
+	items: BoardItem[]; counts: Record<string, number>; progress: { done: number; closed: number; total: number }; chaseDue: number; updated: string;
+	askLog: BoardAsk[]; decisions: Array<{ date: string; text: string }>; timeline: Ev[]; history: Record<string, Ev[]>; tidy: BoardTidy[];
+	files: BoardFile[]; links: BoardLink[]; closed: boolean; daily: boolean; unrecorded?: { at: string; agent: string; handback: string };
+	live: boolean; ball: "you" | "us" | "them" | "none"; mine: { asks: number[]; items: string[]; n: number }; born: string; closedAt?: string; reopens: number; rounds: Rounds;
+	outputs: BoardOutput[]; lacksOutput: boolean; after: string[]; hold: string[]; idle: boolean; proc: ProcessArtifact[];
+	gate: { asks: number[]; items: string[]; outputs: number; review: "" | "task" | "items"; reopened: boolean };
+}
 // 事项的产物：artifacts 字段挂的，加上旧事项 source、next 里写到的数据目录文件（兼容旧写法，和挂的合成同一份，不另开入口）。
 // path 有值 = 看板能打开的任务材料；url = 外链；都没有 = 只显示原文（文件已不在或不在任务材料里）
-export interface Artifact { ref: string; name: string; path?: string; url?: string; legacy?: boolean }
+export interface Artifact { ref: string; name: string; path?: string; url?: string; legacy?: boolean; output?: true }
 export function artifactsOf(i: { artifacts?: string[]; source?: string; next?: string }, root: string = HOME): Artifact[] {
 	const out: Artifact[] = [];
 	const add = (a: Artifact) => {
@@ -175,9 +182,36 @@ export function artifactsOf(i: { artifacts?: string[]; source?: string; next?: s
 	for (const m of [...mentionedFiles(i.source, root), ...mentionedFiles(i.next, root)]) add({ ref: m.ref, path: m.path, name: m.path.split("/").slice(2).join("/") || m.path, legacy: true });
 	return out;
 }
-const itemOf = (i: Item): BoardItem => ({ artifacts: artifactsOf(i), id: i.id, title: i.title, status: i.status, state: i.state, kind: kindOf(i.status, i.state), waitingOn: waitingOn(i), next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: reviewOf(i.review) });
-// 提问：open 未答；closed 已答或撤回（by=operator 是 Parker 答的）。item 是提问登记时指明的对应事项
-export interface BoardAsk { n: number; line: string; text: string; opened: string; state: "open" | "closed"; item?: string; itemTitle?: string; closed?: string; outcome?: string; by?: string; detail?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }
+
+function processKind(name: string): ProcessArtifact["kind"] {
+	if (/\.(png|jpe?g|gif|svg|webp)$/i.test(name)) return "图";
+	if (/coldread|冷读/i.test(name)) return "冷读答卷";
+	if (/draft|草稿/i.test(name)) return "草稿";
+	if (/备份|backup|\.(patch|diff)$/i.test(name)) return "备份与补丁";
+	return "文档与其他";
+}
+
+function processArtifacts(files: BoardFile[], links: BoardLink[], formal: Set<string>): ProcessArtifact[] {
+	const out: ProcessArtifact[] = [], byUrl = new Map<string, ProcessArtifact>();
+	for (const { name, path, items, mtime } of files) {
+		if (!formal.has(path)) out.push({ name, path, items, mtime, kind: processKind(name.split("/").at(-1)!) });
+	}
+	for (const { url, name, item } of links) {
+		if (!url || formal.has(url)) continue;
+		let entry = byUrl.get(url);
+		if (!entry) {
+			const filename = URL.parse(url)?.pathname.split("/").filter(Boolean).at(-1) ?? name;
+			entry = { name, url, items: [], kind: processKind(filename) };
+			byUrl.set(url, entry);
+			out.push(entry);
+		}
+		if (!entry.items.includes(item)) entry.items.push(item);
+	}
+	return out;
+}
+
+// 已关闭的也保留答复和对应事项；by=operator 表示由用户作答。
+export interface BoardAsk extends Ask { state: "open" | "closed"; itemTitle?: string; closed?: string; outcome?: string; by?: string; detail?: string }
 const RECENT_ASKS = 8;
 
 function parse(lines: string[]): Ev[] {
@@ -191,107 +225,146 @@ function parse(lines: string[]): Ev[] {
 	return out;
 }
 
-export function buildBoard(lines: string[], day: string = today()) {
+function itemSegments(events: Ev[]): Segment[] {
+	const segs: Segment[] = [];
+	let status = "", state: string | undefined;
+	for (const e of events) {
+		if (typeof e.state === "string") state = e.state;
+		if (typeof e.status === "string") status = e.status;
+		else if (typeof e.state === "string") status = e.state;
+		const kind = kindOf(status, state);
+		if (segs.at(-1)?.[1] !== kind) segs.push([e.ts, kind]);
+	}
+	return segs;
+}
+
+export function buildBoard(lines: string[], day: string = today(), outputsSince = "") {
 	const l = foldEvents(lines);
 	const events = parse(lines);
-	const last = new Map<string, string>(); // 任务 → 最后一次有事件的时间
-	for (const e of events) if (e.line) last.set(e.line, e.ts);
-
-	// 提问全记录（含已关闭）：关了的也要能在任务里找到，带答复和对应事项
+	const byTask = new Map<string, Ev[]>();
 	const askLog = new Map<number, BoardAsk>();
+	const askOrigins = new Map<number, string>();
 	for (const e of events) {
-		const n = Number(e.n);
-		if (e.kind === "ask" && e.line) {
-			const a = l.asks.get(n);
-			const fields = a && a.line === e.line ? { background: a.background, options: a.options, recommend: a.recommend, why: a.why } : {};
-			askLog.set(n, { n, line: e.line, text: String(e.text ?? ""), opened: e.ts, state: "open", ...(typeof e.item === "string" && e.item ? { item: e.item } : {}), ...fields });
+		if (e.line) {
+			let list = byTask.get(e.line);
+			if (!list) byTask.set(e.line, list = []);
+			list.push(e);
 		}
-		else if (e.kind === "ask_close" && askLog.has(n)) Object.assign(askLog.get(n) as BoardAsk, { state: "closed", closed: e.ts, outcome: String(e.outcome ?? ""), by: String(e.by ?? "") });
+		if (e.kind === "ask" && e.line) {
+			const a = askFromEvent(e, e.line);
+			askLog.set(a.n, { ...a, state: "open" });
+			askOrigins.set(a.n, e.line);
+		} else if (e.kind === "ask_move" || e.kind === "ask_close") {
+			const a = askLog.get(Number(e.n));
+			if (a?.state !== "open") continue;
+			if (e.kind === "ask_move") moveAsk(a, e.line ?? "", e.item);
+			else Object.assign(a, { state: "closed", closed: e.ts, outcome: String(e.outcome ?? ""), by: String(e.by ?? "") });
+		}
 	}
-	for (const a of askLog.values()) {
+	const allAsks = [...askLog.values()].sort((a, b) => b.n - a.n);
+	const asksByTask = new Map<string, BoardAsk[]>();
+	for (const a of allAsks) {
 		const it = a.item ? l.items.get(a.line)?.get(a.item) : undefined;
 		if (it) a.itemTitle = it.title;
+		const origin = askOrigins.get(a.n)!;
+		a.detail = askDetail(a.line, a.n) ?? (origin !== a.line ? askDetail(origin, a.n) : undefined);
+		let asks = asksByTask.get(a.line);
+		if (!asks) asksByTask.set(a.line, asks = []);
+		asks.push(a);
 	}
-	const allAsks = [...askLog.values()];
+	const summary = stats(l, day, outputsSince);
+	const mines = new Map(summary.you.tasks.map(g => [g.task, g]));
+	const live = new Set(liveTasks(l).map(t => t.name));
+	const names = new Set(live);
+	for (const t of l.tasks.values()) if (isDone(t.status)) names.add(t.name);
+	// 提问允许先挂到还没立项的任务，日常也可能只有提问；要能从待办打开详情。
+	for (const name of mines.keys()) names.add(name);
+	if (byTask.has(GENERAL)) names.add(GENERAL);
 
-	const taskOf = (t: Task) => {
-		const items = [...(l.items.get(t.name)?.values() ?? [])].map(itemOf);
-		const open = items.filter(i => !isClosedKind(i.kind));
+	const tasks: BoardTask[] = [];
+	for (const name of names) {
+		const t = l.tasks.get(name) ?? blankTask(name);
+		const log = byTask.get(name) ?? [];
+		const history: Record<string, Ev[]> = Object.create(null);
+		const itemRounds = new Map<string, Rounds>();
+		const rounds: Rounds = [0, 0];
+		for (const e of log) {
+			if (e.kind === "item") (history[String(e.id)] ??= []).push(e);
+			if (e.kind !== "review") continue;
+			const failed = Number(e.verdict !== "pass");
+			rounds[0]++;
+			rounds[1] += failed;
+			if (typeof e.item === "string" && e.item) {
+				let r = itemRounds.get(e.item);
+				if (!r) itemRounds.set(e.item, r = [0, 0]);
+				r[0]++;
+				r[1] += failed;
+			}
+		}
+		const formal = new Set<string>();
+		const outputs = t.outputs.map((o): BoardOutput => {
+			const a = o.ref && artifactsOf({ artifacts: [o.ref] })[0];
+			if (a && a.path) {
+				formal.add(a.path);
+				return { ...o, path: a.path };
+			}
+			if (a && a.url) {
+				formal.add(a.url);
+				return { ...o, url: a.url };
+			}
+			return o;
+		});
+		const items: BoardItem[] = [], links: BoardLink[] = [];
 		const counts: Record<string, number> = {};
-		for (const i of items) counts[i.kind] = (counts[i.kind] ?? 0) + 1;
-		const history: Record<string, Ev[]> = {};
-		for (const e of events) if (e.kind === "item" && e.line === t.name) (history[String(e.id)] ??= []).push(e);
+		let closedItems = 0, chaseDue = 0;
+		for (const i of l.items.get(name)?.values() ?? []) {
+			const kind = kindOf(i.status, i.state);
+			counts[kind] = (counts[kind] ?? 0) + 1;
+			if (isClosedKind(kind)) closedItems++;
+			else if (i.chase && i.chase <= day) chaseDue++;
+			const artifacts = artifactsOf(i);
+			for (const a of artifacts) {
+				if (formal.has(a.path ?? a.url ?? "")) a.output = true;
+				if (a.url) links.push({ ...a, item: i.id });
+			}
+			items.push({
+				artifacts, id: i.id, title: i.title, status: i.status, state: i.state, kind, waitingOn: waitingOn(i),
+				next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: i.review,
+				segs: itemSegments(history[i.id]), after: i.after ?? [], who: i.waiting_who ?? [], rounds: itemRounds.get(i.id) ?? [0, 0],
+				hold: holdOfItem(l, name, i), idle: itemIdle(l, name, i),
+			});
+		}
+		const itemById = new Map(items.map(i => [i.id, i]));
+		const tidy = tidyItems(l, name, day).map(x => ({ ...itemById.get(x.item.id)!, task: name, tidyKind: x.kind, tidyLabel: TIDY_KINDS[x.kind], reasons: x.reasons, fix: x.fix }));
 		for (const id in history) history[id] = history[id].slice(-HISTORY_MAX).reverse();
-		const tidy = tidyItems(l, t.name, day).map(x => ({ ...itemOf(x.item), task: t.name, tidyKind: x.kind, tidyLabel: TIDY_KINDS[x.kind], reasons: x.reasons, fix: x.fix }));
-		const missed = l.unrecorded.get(t.name);
-		return {
-			name: t.name,
-			title: t.title,
-			agent: t.agent,
-			goal: t.goal,
-			doneWhen: t.doneWhen,
-			status: t.status || "进行中",
-			watch: t.watch,
-			review: reviewOf(t.review),
-			items,
-			counts,
-			progress: { done: counts.done ?? 0, closed: items.length - open.length, total: items.length },
-			chaseDue: open.filter(i => i.chase && i.chase <= day).length,
-			updated: last.get(t.name) ?? "",
-			asks: [...l.asks.values()].filter(a => a.line === t.name).map(a => a.n),
-			askLog: allAsks.filter(a => a.line === t.name).sort((a, b) => b.n - a.n).map(a => ({ ...a, detail: askDetail(a.line, a.n) })),
-			decisions: l.decisions.filter(d => d.line === t.name).map(d => ({ date: String(d.date ?? d.ts.slice(0, 10)), text: String(d.text ?? "") })),
-			timeline: events.filter(e => e.line === t.name && TIMELINE_KINDS[e.kind]).slice(-TIMELINE_MAX).reverse(),
-			history,
-			tidy,
-			files: taskFiles(t.name, items),
-			links: items.flatMap(i => i.artifacts.filter(a => a.url).map(a => ({ ...a, item: i.id }))),
-			closed: isDone(t.status),
-			daily: t.name === GENERAL,
+		const missed = l.unrecorded.get(name);
+		const asks = asksByTask.get(name) ?? [];
+		const files = taskFiles(name, items);
+		const mine = mines.get(name);
+		const born = log.find(e => e.kind === "task")?.ts ?? log[0]?.ts ?? "";
+		tasks.push({
+			name, title: t.title, agent: t.agent, goal: t.goal, doneWhen: t.doneWhen, status: t.status || "进行中", watch: t.watch, review: t.review,
+			items, counts, progress: { done: counts.done ?? 0, closed: closedItems, total: items.length }, chaseDue,
+			updated: log.at(-1)?.ts ?? "",
+			askLog: asks,
+			decisions: l.decisions.filter(d => d.line === name).map(d => ({ date: String(d.date ?? d.ts.slice(0, 10)), text: String(d.text ?? "") })),
+			timeline: log.filter(e => TIMELINE_KINDS[e.kind]).slice(-TIMELINE_MAX).reverse(),
+			history, tidy, files, links, closed: isDone(t.status), daily: name === GENERAL,
 			unrecorded: missed ? { at: missed.ts, agent: String(missed.agent ?? ""), handback: String(missed.handback ?? "") } : undefined,
-		};
-	};
-
-	const general = l.tasks.get(GENERAL);
-	const generalOpen = general && [...(l.items.get(GENERAL)?.values() ?? [])].some(i => !isDone(i.status));
-	const tasks = [...openTasks(l), ...(generalOpen ? [general] : [])].map(taskOf).sort((a, b) => b.updated.localeCompare(a.updated));
-	const openItems = tasks.flatMap(t => t.items.filter(i => !isClosedKind(i.kind)).map(i => ({ ...i, task: t.name })));
-	const count = (k: Kind) => openItems.filter(i => i.kind === k).length;
-	// 总览卡片「x 个任务的 x 个事项」：每张卡的事项数和它们分属的任务数，客户端直接用，不再自己数
-	const cardOf = (list: Array<{ task?: string; line?: string }>) => ({ tasks: new Set(list.map(i => i.task ?? i.line)).size, items: list.length });
-
-	const archive = [...l.tasks.values()].filter(t => (t.name === GENERAL ? !generalOpen && !!l.items.get(GENERAL)?.size : isDone(t.status))).map(taskOf).sort((a, b) => b.updated.localeCompare(a.updated));
-
+			live: live.has(name), ball: ballOf(l, name),
+			mine: mine ? { asks: mine.asks, items: mine.items, n: mine.asks.length + mine.items.length } : { asks: [], items: [], n: 0 },
+			born, closedAt: t.closedAt, reopens: t.reopens ?? 0, rounds, outputs, lacksOutput: lacksOutput(t, outputsSince),
+			after: t.after, hold: holdOfTask(l, t), idle: taskIdle(l, t),
+			gate: completionGate(l, name), proc: processArtifacts(files, links, formal),
+		});
+	}
+	tasks.sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated));
 	return {
 		generated: new Date().toISOString(),
 		today: day,
-		summary: {
-			tasks: tasks.filter(t => t.name !== GENERAL).length,
-			items: openItems.length,
-			you: count("you"),
-			blocked: count("blocked"),
-			waiting: count("waiting"),
-			review: count("review"),
-			chaseDue: openItems.filter(i => i.chase && i.chase <= day).length,
-			asks: l.asks.size,
-			cards: {
-				ask: cardOf([...l.asks.values()]),
-				you: cardOf(openItems.filter(i => i.kind === "you")),
-				blocked: cardOf(openItems.filter(i => i.kind === "blocked")),
-				chase: cardOf(openItems.filter(i => i.chase && i.chase <= day)),
-				done: cardOf([...tasks, ...archive].flatMap(t => t.items.filter(i => isClosedKind(i.kind)).map(i => ({ task: t.name })))),
-			},
-		},
-		asks: [...l.asks.values()].sort((a, b) => a.n - b.n).map(a => ({ ...(askLog.get(a.n) ?? { ...a, state: "open" as const }), detail: askDetail(a.line, a.n) })),
-		// 待定栏：和 omp 输入框上方的卡片同源（pendingByTask），按任务合并
-		pending: pendingByTask(l).map(g => ({ ...g, asks: g.asks.map(a => ({ ...(askLog.get(a.n) ?? { ...a, state: "open" as const }), detail: askDetail(a.line, a.n) })) })),
-		answered: allAsks.filter(a => a.state === "closed").sort((a, b) => (b.closed ?? "").localeCompare(a.closed ?? "")).slice(0, RECENT_ASKS),
-		attention: openItems.filter(i => i.kind === "you" || i.kind === "blocked" || (i.chase && i.chase <= day)),
-		tidy: tasks.flatMap(t => t.tidy),
+		stats: summary,
 		tasks,
-		// 已完成、已取消的任务整份带上：总览「已完成」卡片从这里进，详情页和进行中的任务同一个
-		archive,
-		closed: [...l.tasks.values()].filter(t => t.name !== GENERAL && isDone(t.status)).map(t => ({ name: t.name, title: t.title, status: t.status, updated: last.get(t.name) ?? "" })).sort((a, b) => b.updated.localeCompare(a.updated)),
+		answered: allAsks.filter(a => a.state === "closed").sort((a, b) => Date.parse(b.closed!) - Date.parse(a.closed!)).slice(0, RECENT_ASKS),
 		actions: l.actions.filter(a => a.kind === "action").slice(-ACTIONS_MAX).reverse(),
 	};
 }
@@ -545,6 +618,20 @@ export function triagePage(skip: number, root: string = HOME): { rows: TriageRow
 	return { rows: triageRows(records, channelNames(records)), more };
 }
 
+// 服务启动时记下实际加载的版本；轮询仍读磁盘上的内容，替换同大小的文件也能发现。
+function codeStamp(): string {
+	const h = new Bun.CryptoHasher("sha1");
+	const src = readdirSync(join(PLUGIN_ROOT, "src")).filter(n => n.endsWith(".ts") && !n.endsWith(".test.ts")).sort();
+	for (const path of [...src.map(n => `src/${n}`), "scripts/board.ts"]) {
+		h.update(`\0${path}\0`);
+		try {
+			h.update(readFileSync(join(PLUGIN_ROOT, path)));
+		} catch {} // 更新时文件可能刚被移走，下次请求会重新读
+	}
+	return h.digest("hex");
+}
+const LOADED_CODE = codeStamp();
+
 // 页面轮询的版本号：任务表、任务材料，加上接收程序健康、分拣记录、接收清单、收件、配置，任一变了就重画
 export function versionStamp(root: string = HOME): string {
 	const h = new Bun.CryptoHasher("sha1");
@@ -557,6 +644,7 @@ export function versionStamp(root: string = HOME): string {
 		for (const n of readdirSync(join(root, "state/health")).sort()) stamp(join(root, "state/health", n));
 	} catch {}
 	h.update(linesStamp(join(root, "lines")));
+	h.update(codeStamp());
 	return h.digest("hex").slice(0, 16);
 }
 
@@ -578,8 +666,8 @@ export function boardResponse(req: Request): Response | undefined {
 	if (path === "/version") return new Response(versionStamp(), { headers: { "cache-control": "no-store" } });
 	if (path === "/data.json") {
 		const lines = existsSync(EVENTS) ? readFileSync(EVENTS, "utf8").split("\n") : [];
-		const board = buildBoard(lines);
-		return Response.json({ ...board, monitors: buildMonitors(parse(lines), board.tasks) }, { headers: { "cache-control": "no-store" } });
+		const board = buildBoard(lines, today(), settings(false).outputs_since);
+		return Response.json({ ...board, stale: codeStamp() !== LOADED_CODE, monitors: buildMonitors(parse(lines), board.tasks.filter(t => t.live)) }, { headers: { "cache-control": "no-store" } });
 	}
 	if (path === "/triage.json") return Response.json(triagePage(Number(new URL(req.url).searchParams.get("skip"))), { headers: { "cache-control": "no-store" } });
 	if (path === "/file") {

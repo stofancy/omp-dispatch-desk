@@ -17,6 +17,7 @@ export interface RuleSettings {
 	inbox_max_seconds: number; // 马上送的消息：对方一直在发，最多等这么久
 	inbox_dm_minutes: number; // 私信：最早一条等这么久成批送（带「紧急」等字样的马上送）
 	inbox_digest_minutes: number; // 攒着的消息：没有马上送的、用户也没说话，最晚等这么久单独送
+	outputs_since: string; // 看板从哪个本地日期起标记缺正式产出
 }
 
 const DEFAULTS: RuleSettings = {
@@ -32,18 +33,20 @@ const DEFAULTS: RuleSettings = {
 	inbox_max_seconds: 300,
 	inbox_dm_minutes: 5,
 	inbox_digest_minutes: 30,
+	outputs_since: "",
 };
 type NumKey = { [K in keyof RuleSettings]: RuleSettings[K] extends number ? K : never }[keyof RuleSettings];
 
 // config.json 和外部事件源共用，写错一处不能让主会话丢掉规则：读不了或类型不对就用默认值
-export function settings(): RuleSettings {
+export function settings(reportErrors = true): RuleSettings {
 	let raw: Record<string, unknown> = {};
 	try {
 		if (existsSync(CONFIG)) raw = (JSON.parse(readFileSync(CONFIG, "utf8")) as { rules?: Record<string, unknown> }).rules ?? {};
 	} catch (err) {
-		logError("config.json", err);
+		if (reportErrors) logError("config.json", err);
 	}
 	const num = (k: NumKey) => (Number.isFinite(raw[k]) && (raw[k] as number) >= 0 ? (raw[k] as number) : DEFAULTS[k]);
+	const outputsSince = typeof raw.outputs_since === "string" ? raw.outputs_since.trim() : "";
 	return {
 		language: typeof raw.language === "string" ? raw.language : DEFAULTS.language,
 		report_lines: num("report_lines"),
@@ -57,6 +60,7 @@ export function settings(): RuleSettings {
 		inbox_max_seconds: num("inbox_max_seconds"),
 		inbox_dm_minutes: num("inbox_dm_minutes"),
 		inbox_digest_minutes: num("inbox_digest_minutes"),
+		outputs_since: /^\d{4}-\d{2}-\d{2}$/.test(outputsSince) ? outputsSince : DEFAULTS.outputs_since,
 	};
 }
 

@@ -710,7 +710,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			title: z.string().optional().describe("Short title the operator understands."),
 			goal: z.string().optional().describe("What the task is for. No implementation plan."),
 			done_when: z.string().optional().describe("Checkable completion criteria: commands, artifacts, links."),
-			watch_add: z.array(z.string()).optional().describe("Things to start watching, as full links: a Slack message, thread, channel or DM link, a Feishu chat or message link, or a PR link. Ticket keys and other identifiers are accepted but nobody observes them; they only help route messages."),
+			watch_add: z.array(z.string()).optional().describe("Things to start watching, as full links: a Slack message, thread, channel or DM link, a Feishu chat or message link, or a PR link. New whole-channel watches need an approval question: add them only to an open task and not in the same call that closes it. Ticket keys and other identifiers are accepted but nobody observes them; they only help route messages."),
 			watch_remove: z.array(z.string()).optional().describe("Links or identifiers to stop watching."),
 			output_add: z.array(z.object({
 				kind: z.enum(OUTPUT_KINDS).describe("Formal output kind: 文档 (document), PR, 消息 (sent message), or 结论 (conclusion)."),
@@ -752,6 +752,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			// 整频道监听要 Parker 批准：不直接生效，登记成一个提问，批准后才写进盯办项。thread、PR、私信照旧直接生效
 			const held = (p.watch_add ?? []).filter(w => isChannelWatch(w) && !l.tasks.get(task)?.watch.includes(w));
 			if (held.length) {
+				if (p.status && isDone(p.status)) throw new Error(`${task} cannot close while requesting a new whole-channel watch, which needs an approval question. Register the watch separately while the task is open, or omit it when closing.`);
+				const blocker = askBlocker(l, task);
+				if (blocker) throw new Error(blocker);
 				p = { ...p, watch_add: (p.watch_add ?? []).filter(w => !held.includes(w)) };
 				const n = l.lastAsk + 1;
 				record({ sid: s, kind: "ask", line: task, n, text: `要不要让 ${task} 监听整个频道：${held.join("、")}`, watch_pending: held,
@@ -891,7 +894,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			"action=record: the operator corrected you. Record what was wrong in their terms, together with the one rule line you propose for <data_dir>/rules.md that would prevent it. The program registers the proposal as a question to the operator; put it to them once, in this reply, as that numbered question. After that it stays on their screen with the other open questions: do not repeat it. To propose a rule for an open correction recorded without one, pass its n instead of text. Once the operator has answered: if they agreed, write the rule (replace a similar older line instead of adding one), then action=close with n; if they declined, just close it.",
 		parameters: z.object({
 			action: z.enum(["record", "close"]),
-			task: z.string().optional().describe(`Task name; defaults to ${GENERAL}.`),
+			task: z.string().optional().describe(`Task name; defaults to ${GENERAL}. For a closed task, the correction and its rule proposal are recorded under ${GENERAL}.`),
 			text: z.string().optional().describe("record: what was corrected, quoting the operator where possible."),
 			rule: z.string().optional().describe("record: the rule line you propose, one sentence in the operator's language."),
 			n: z.number().optional().describe("record: an open correction that has no rule proposed yet. close: correction number."),
@@ -915,7 +918,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (old?.ask !== undefined && l.asks.has(old.ask)) throw new Error(`correction ${old.n} already has its rule proposal open as question ${old.ask}`);
 			const text = old?.text ?? p.text?.trim();
 			if (!text) throw new Error("text is required");
-			const line = old?.line ?? taskOr(p.task);
+			const task = old?.line ?? taskOr(p.task);
+			const line = askBlocker(l, task) ? GENERAL : task;
 			const n = old?.n ?? l.lastCorrection + 1;
 			const ask = l.lastAsk + 1;
 			record({ sid: s, kind: "correction", line, n, text, rule, ask });

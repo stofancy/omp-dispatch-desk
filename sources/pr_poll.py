@@ -62,13 +62,11 @@ def iso_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-_write_event = write_event
-
-
-def write_event(source, who, where, link, *, note=None, **kw):
-    """同一条动态（链接加类型）只进一次收件箱：游标没存下来（轮询中途被重启、状态文件被重置）重读时不会重复推送。"""
+def gh_event(who, where, link, *, note=None, **kw):
+    """GitHub 的同一条动态（链接加类型）只进一次收件箱：游标没存下来（轮询中途被重启、状态文件被重置）重读时不会重复推送。
+    只用于 GitHub：评论、review、merged 的链接各自唯一；ADO 的链接不唯一（同一个讨论串的多条回复、多位审批人共用一个链接），不能这样去重。"""
     key = hashlib.sha1(f"{link}|{note}".encode()).hexdigest()[:16]
-    return _write_event(source, who, where, link, note=note, key=key, **kw)
+    return write_event("github", who, where, link, note=note, key=key, **kw)
 
 
 def wanted_hit(kind, body):
@@ -113,7 +111,7 @@ def emit(hits, since, me, url, where, line, repo, n, waiting, pushed):
             continue
         approve = kind == "review APPROVED"
         if wanted_hit(kind, body) or (approve and (body or "").strip()):
-            write_event("github", who, where, link, line=line, note=kind, text=body)
+            gh_event(who, where, link, line=line, note=kind, text=body)
         if approve and url not in pushed:
             waiting.setdefault(url, {"who": who, "where": where, "link": link, "line": line, "repo": repo, "n": n})
     return newest
@@ -157,7 +155,7 @@ def github(state, watched, failed):
                 if url in waiting and ready_to_merge(view):
                     w = waiting.pop(url)
                     pushed[url] = True
-                    write_event("github", w["who"], w["where"], w["link"], line=w["line"], note="review APPROVED: ready to merge")
+                    gh_event(w["who"], w["where"], w["link"], line=w["line"], note="review APPROVED: ready to merge")
                 elif view.get("reviewDecision") and view["reviewDecision"] != "APPROVED":
                     pushed.pop(url, None)
         seen[url] = max(newest, pr["updatedAt"])
@@ -183,7 +181,7 @@ def github(state, watched, failed):
                 continue
             merged_at = p.get("merged_at") or ""
             if merged_at and merged_at > seen[url] and (p.get("merged_by") or {}).get("login") != me and merged_at >= iso_ago(2 * 86400):
-                write_event("github", (p.get("merged_by") or {}).get("login", "?"), f"{m.group(1)}#{m.group(2)} {p['title'][:60]}", p["html_url"], line=line_of(p["title"]), note="merged")
+                gh_event((p.get("merged_by") or {}).get("login", "?"), f"{m.group(1)}#{m.group(2)} {p['title'][:60]}", p["html_url"], line=line_of(p["title"]), note="merged")
             seen.pop(url)
             waiting.pop(url, None)
             pushed.pop(url, None)

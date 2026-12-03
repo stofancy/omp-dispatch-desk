@@ -23,7 +23,7 @@ print(json.dumps([ready_to_merge(v("APPROVED", "CLEAN")), ready_to_merge(v("APPR
 const sim = (rounds: string) => py(`
 import pr_poll
 from pr_poll import iso_ago
-pr_poll.write_event = lambda *a, **k: EVENTS.append(k.get("note"))
+pr_poll.gh_event = lambda *a, **k: EVENTS.append(k.get("note"))
 EVENTS = []
 URL = "https://github.com/o/r/pull/7"
 S = {"gh_me": "me", "gh": {URL: "2026-01-01T00:00:00Z"}}
@@ -109,9 +109,9 @@ os.environ["DISPATCH_DESK_HOME"] = tempfile.mkdtemp()
 open(os.environ["DISPATCH_DESK_HOME"] + "/config.json", "w").write("{}")
 sys.path.insert(0, ${JSON.stringify(import.meta.dir)})
 import pr_poll, glob
-a = pr_poll.write_event("github", "bob", "o/r#1 t", "https://x/pull/1#c1", note="comment", text="hi")
-b = pr_poll.write_event("github", "bob", "o/r#1 t", "https://x/pull/1#c1", note="comment", text="hi")
-c = pr_poll.write_event("github", "bob", "o/r#1 t", "https://x/pull/1#c2", note="comment", text="hi")
+a = pr_poll.gh_event("bob", "o/r#1 t", "https://x/pull/1#c1", note="comment", text="hi")
+b = pr_poll.gh_event("bob", "o/r#1 t", "https://x/pull/1#c1", note="comment", text="hi")
+c = pr_poll.gh_event("bob", "o/r#1 t", "https://x/pull/1#c2", note="comment", text="hi")
 print(json.dumps([a, b, c, len(glob.glob(os.environ["DISPATCH_DESK_HOME"] + "/inbox/new/*.json"))]))`]);
 	if (r.exitCode) throw new Error(r.stderr.toString());
 	expect(JSON.parse(r.stdout.toString())).toEqual([true, false, true, 2]);
@@ -130,4 +130,19 @@ def fake2(args):
 pr_poll.run_json = fake2
 rnd(2)`);
 	expect(out.events).toEqual(["comment"]);
+});
+
+test("ADO 事件不去重：同一个讨论串的第二条回复、第二位审批人的投票都照推", () => {
+	const r = Bun.spawnSync(["python3", "-c", `import json, sys, os, tempfile, glob
+os.environ["DISPATCH_DESK_HOME"] = tempfile.mkdtemp()
+open(os.environ["DISPATCH_DESK_HOME"] + "/config.json", "w").write("{}")
+sys.path.insert(0, ${JSON.stringify(import.meta.dir)})
+import pr_poll
+a = pr_poll.write_event("ado", "ann", "w", "https://dev/pr/1?discussionId=5", note="comment", text="first")
+b = pr_poll.write_event("ado", "bob", "w", "https://dev/pr/1?discussionId=5", note="comment", text="second")
+c = pr_poll.write_event("ado", "ann", "w", "https://dev/pr/1", note="vote: approved")
+d = pr_poll.write_event("ado", "bob", "w", "https://dev/pr/1", note="vote: approved")
+print(json.dumps([a, b, c, d, len(glob.glob(os.environ["DISPATCH_DESK_HOME"] + "/inbox/new/*.json"))]))`]);
+	if (r.exitCode) throw new Error(r.stderr.toString());
+	expect(JSON.parse(r.stdout.toString())).toEqual([true, true, true, true, 4]);
 });

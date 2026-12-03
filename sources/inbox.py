@@ -181,7 +181,7 @@ def earlier_in_thread(keys, keep=3):
     return {k: v[-keep:] for k, v in out.items()}
 
 
-ACK_ONLY = re.compile(r"^(?:thanks?|thank you|thx|ty|ok(?:ay)?|got it|noted|sure|nice|great|cool|lol|haha+|\+1|👍|收到|好的?|好滴|嗯+|哦+|行|可以|明白了?|了解|谢谢你?|多谢|辛苦了?|哈+|赞|厉害|牛|是的|对|对的)(?:\s+(?:you|all|team|everyone))?$", re.I)
+ACK_ONLY = re.compile(r"^(?:thanks?|thank you|thx|ty|ok(?:ay)?|got it|noted|sure|nice|great|cool|lol|haha+|\+1|👍|收到|好的?|好滴|嗯+|哦+|明白了?|了解|谢谢你?|多谢|辛苦了?|哈+|赞|厉害|牛)(?:\s+(?:you|all|team|everyone))?$", re.I)
 
 
 def pure_ack(text):

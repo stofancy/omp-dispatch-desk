@@ -79,8 +79,8 @@ test("triage: 直判的不送模型、判相关并带理由；其余按原顺序
 });
 
 test("pure_ack: 只有致谢和应答的直接判无关；带事实或请求的不命中", () => {
-	expect(py(`print(json.dumps([pure_ack(t) for t in ["Thanks!", "嗯", "是的", "ok", "好的，我看下", "Booking.com recovered", "谢谢 Joy.  Hi team (<!channel>), 大家一起给Joy 一些建议哈", "排队中", ""]]))`))
-		.toEqual([true, true, true, true, false, false, false, false, false]);
+	expect(py(`print(json.dumps([pure_ack(t) for t in ["Thanks!", "嗯", "是的", "可以", "对", "行", "ok", "好的，我看下", "Booking.com recovered", "谢谢 Joy.  Hi team (<!channel>), 大家一起给Joy 一些建议哈", "排队中", ""]]))`))
+		.toEqual([true, true, false, false, false, false, true, false, false, false, false, false]);
 });
 
 test("triage: 纯致谢不送模型、记为 irrelevant；有内容的照常问模型", () => {

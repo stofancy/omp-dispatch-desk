@@ -79,6 +79,7 @@ def github(state, watched, failed):
     me = state.get("gh_me") or state.setdefault("gh_me", run_json(["gh", "api", "user"])["login"])
     seen = state.setdefault("gh", {})
     waiting = state.setdefault("gh_approved", {})  # PR 链接 → 已有人 approve、还没凑齐可合并（凑齐时推一次）
+    pushed = state.setdefault("gh_ready_pushed", {})  # PR 链接 → 「可合并」已推过；reviewDecision 不再是 APPROVED 才清掉，之后重新进入等待
     prs = run_json(["gh", "search", "prs", "--author=@me", "--state=open", "--limit", "50", "--json", "url,number,repository,title,updatedAt"])
     mine = {pr["url"].lower() for pr in prs}
     for w in watched:  # 任务登记的 PR：别人开的也看；关掉的不再看
@@ -116,13 +117,21 @@ def github(state, watched, failed):
                     continue
                 if wanted_hit(kind, body):
                     write_event("github", who, where, link, line=line, note=kind, text=body)
-                elif kind == "review APPROVED":
+                elif kind == "review APPROVED" and url not in pushed:
                     waiting.setdefault(url, {"who": who, "where": where, "link": link, "line": line, "repo": repo, "n": n})
-        if url in waiting:  # approve 凑齐可合并时才推，一个 PR 只推一次；之后又有人要求改动再 approve，会重新等
-            view = run_json(["gh", "pr", "view", str(n), "-R", repo, "--json", "reviewDecision,mergeable"])
-            if ready_to_merge(view):
-                w = waiting.pop(url)
-                write_event("github", w["who"], w["where"], w["link"], line=w["line"], note="review APPROVED: ready to merge")
+        if url in waiting or url in pushed:  # approve 凑齐可合并时才推，推过记进 pushed，reviewDecision 不再是 APPROVED 才重新等
+            try:
+                view = run_json(["gh", "pr", "view", str(n), "-R", repo, "--json", "reviewDecision,mergeable"])
+            except Exception as exc:  # 读不了只记下，游标照样前进（评论已经写出），下一轮再看；不影响别的 PR
+                failed.append(f"github {repo}#{n} pr view: {exc}")
+                view = None
+            if view is not None:
+                if url in waiting and ready_to_merge(view):
+                    w = waiting.pop(url)
+                    pushed[url] = True
+                    write_event("github", w["who"], w["where"], w["link"], line=w["line"], note="review APPROVED: ready to merge")
+                elif view.get("reviewDecision") and view["reviewDecision"] != "APPROVED":
+                    pushed.pop(url, None)
         seen[url] = max(newest, pr["updatedAt"])
     open_urls = {pr["url"] for pr in prs}
     for url in list(seen):  # 不再是打开状态的：合并了就推一次，然后不再看
@@ -142,6 +151,7 @@ def github(state, watched, failed):
                 write_event("github", (p.get("merged_by") or {}).get("login", "?"), f"{m.group(1)}#{m.group(2)} {p['title'][:60]}", p["html_url"], line=line_of(p["title"]), note="merged")
             seen.pop(url)
             waiting.pop(url, None)
+            pushed.pop(url, None)
 
 
 def ado(state, org, watched, failed):

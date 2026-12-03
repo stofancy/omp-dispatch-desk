@@ -381,6 +381,20 @@ body.artifact-page{overflow:auto}
 .artifact-header .sub{overflow-wrap:anywhere}
 
 
+/* 开销页 */
+.ckpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:12px}
+.ckpis-3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.ckpi{display:flex;flex-direction:column;gap:2px;border:1px solid var(--hair2);border-radius:8px;padding:10px 14px;background:var(--bg2);min-width:0}
+.ckpi .lb{font:600 12px var(--serif);letter-spacing:.1em;color:var(--text3)}
+.ckpi b{font:700 26px/1.2 var(--serif);color:var(--hi);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ckpi small{font-size:11.5px;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ckpi.red{border-color:var(--red);background:rgba(229,115,95,.09)}.ckpi.red b{color:var(--red)}
+.cost-t th.num,.cost-t td.num{text-align:right;white-space:nowrap}
+.cost-t tr.crow{cursor:pointer}.cost-t tr.crow:hover,.cost-t tr.crow:focus{background:var(--bg2)}
+.cost-t .nm{font:600 13.5px var(--serif);color:var(--hi);display:block}
+.cost-t .ti{font-size:11.5px;color:var(--text3);display:block}
+@media (max-width:1100px){.ckpis,.ckpis-3{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
 /* 接收与分拣、任务外部输入 */
 .feeds{margin-top:16px}
 .feeds .gh h2{margin:0}

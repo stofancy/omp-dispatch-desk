@@ -4,7 +4,7 @@
  *       #/f/<路径> 文件阅读 · #/s/<任务> 一屏摘要 */
 "use strict";
 
-let data, rt, tasks, q = "", sel = null, flt = null, nextFlt = null, shelf = "all";
+let data, costData, costLoading = false, rt, tasks, q = "", sel = null, flt = null, nextFlt = null, shelf = "all";
 const folds = new Map();
 const STALE = "看板服务在跑旧程序，重启常驻服务后生效";
 const $ = (s, r = document) => r.querySelector(s);
@@ -58,7 +58,7 @@ const copyBtn = a => `<div class="act"><button class="btn" data-copy="${esc(repl
 // ---------- 骨架 ----------
 function chrome(r) {
   const st = data.stats, n = st.you.n;
-  setMarkup($("#nav"), `<a href="#/" class="${r.page === "now" ? "cur" : ""}${n ? " lit" : ""}"><b>总览</b><i>等你 ${n}</i></a><a href="#/map" class="${r.page === "map" ? "cur" : ""}"><b>进度图</b></a><a href="#/done" class="${r.page === "done" ? "cur" : ""}"><b>交付</b><i>${st.shut}</i></a>`);
+  setMarkup($("#nav"), `<a href="#/" class="${r.page === "now" ? "cur" : ""}${n ? " lit" : ""}"><b>总览</b><i>等你 ${n}</i></a><a href="#/map" class="${r.page === "map" ? "cur" : ""}"><b>进度图</b></a><a href="#/done" class="${r.page === "done" ? "cur" : ""}"><b>交付</b><i>${st.shut}</i></a><a href="#/cost" class="${r.page === "cost" ? "cur" : ""}"><b>开销</b></a>`);
   const bad = sick(data), warn = data.monitors.health.some(h => h.state === "partial");
   const lamp = $("#lamp");
   const none = !data.monitors.health.length;
@@ -351,7 +351,7 @@ function pageTask(name, tab) {
   const m = mineOf(t), b = t.ball;
   const irow = i => `<div class="irow${isOpen(i) ? "" : " shut"}${sel === keyOf(t.name, i.id) ? " sel" : ""}" data-item="${enc(t.name)}/${enc(i.id)}" tabindex="0">${g(i.kind)}<span class="id">${esc(i.id)}</span><span>${esc(i.title)}${i.next && isOpen(i) ? `<span class="nx">${esc(i.next)}</span>` : ""}</span>
     <span class="s">${L[i.kind]}${i.kind === "waiting" && i.waitingOn ? ` · ${esc(cut(i.waitingOn, 12))}` : ""}${i.chase && isOpen(i) ? ` · ${due(i) ? "催办已到" : i.chase.slice(5) + " 催"}` : ""}${i.rounds[0] ? ` · ${rounds(i.rounds)}` : ""}${i.pr ? " · PR" : ""}</span></div>`;
-  const tabs = [["items", "事项", t.items.length], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["proc", "过程产物", t.proc.length], ["watch", "外部输入", t.watch.length], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
+  const tabs = [["items", "事项", t.items.length], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["proc", "过程产物", t.proc.length], ["watch", "外部输入", t.watch.length], ["cost", "开销", ""], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
   let body;
   if (tab === "items") {
     const openI = SEG.flatMap(k => t.items.filter(i => i.kind === k));
@@ -373,6 +373,8 @@ function pageTask(name, tab) {
     }).join("") : `<p class="quiet" style="margin-top:12px">没有过程产物。</p>`;
   } else if (tab === "watch") {
     body = watchTab(t);
+  } else if (tab === "cost") {
+    body = taskCostTab(t);
   } else if (tab === "info") {
     body = `<div class="box"><h3>目标</h3><div>${esc(t.goal || "（无）")}</div><h3 style="margin-top:10px">完成判据</h3><div>${esc(t.doneWhen || "（无）")}</div></div>
       <div class="box"><h3>已定<small>${t.decisions.length}</small></h3><ul class="tl" style="margin:0">${t.decisions.map(d => `<li><span class="w">${esc(d.date)}</span><span>${esc(d.text)}</span></li>`).join("") || "<li><span></span><span class='dim'>（无）</span></li>"}</ul></div>
@@ -603,14 +605,101 @@ function summary(d) {
 }
 const legend = t => `<div class="legend">${ORDER.filter(k => kn(t, k) || k === "done").map(k => `<span>${g(k)}${L[k]} <small>${kn(t, k)}</small></span>`).join("")}</div>`;
 
+// ---------- 开销 ----------
+const fmtUsd = n => `$${(n ?? 0).toFixed(n >= 100 ? 1 : 2)}`;
+const fmtTok = n => !n ? "0" : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
+const fmtDur = s => !s ? "0s" : s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`;
+const fmtPct = (part, total) => (total > 0 ? `${Math.round((part / total) * 100)}%` : "0%");
+
+async function loadCost(force = false) {
+  if (costLoading || (costData && !force)) return;
+  costLoading = true;
+  try {
+    const res = await fetch("cost.json", { cache: "no-store" });
+    if (res.ok) costData = await res.json();
+  } catch {} finally {
+    costLoading = false;
+    paint(true);
+  }
+}
+
+function modelTable(models, totalUsd) {
+  if (!models?.length) return `<p class="quiet">暂无模型调用记录。</p>`;
+  return `<div class="panel" style="padding:4px 12px;overflow-x:auto"><table class="t cost-t"><thead><tr><th>模型</th><th class="num">调用 / 429</th><th class="num">Output</th><th class="num">CacheWrite</th><th class="num">CacheRead</th><th class="num">Input</th><th class="num">生成耗时</th><th class="num">折算美元</th></tr></thead><tbody>
+    ${models.map(m => `<tr><td class="mono">${esc(m.model)}</td><td class="num mono">${m.calls}${m.failed429 ? ` <span class="due">/ ${m.failed429}</span>` : ""}</td><td class="num mono">${fmtTok(m.tokens.output)}</td><td class="num mono">${fmtTok(m.tokens.cacheWrite)}</td><td class="num mono dim">${fmtTok(m.tokens.cacheRead)}</td><td class="num mono dim">${fmtTok(m.tokens.input)}</td><td class="num mono">${fmtDur(m.genSec)}</td><td class="num mono"><b>${fmtUsd(m.usd)}</b> <small class="dim">${fmtPct(m.usd, totalUsd)}</small></td></tr>`).join("")}
+  </tbody></table></div>`;
+}
+
+function pageCost() {
+  if (!costData) {
+    void loadCost(false);
+    return `<div class="eye">${esc(data.today)} · 开销</div><h1>正在加载开销统计…</h1>`;
+  }
+  if (!costData.available) {
+    return `<div class="eye">${esc(data.today)} · 开销</div><h1>暂无本机 omp 开销数据</h1><p class="quiet">未找到本机 stats.db 或调度会话记录。</p>`;
+  }
+  const c = costData, tot = c.total;
+  const kpi = (lb, val, sub, cls = "") => `<div class="ckpi ${cls}"><span class="lb">${lb}</span><b>${val}</b><small>${sub}</small></div>`;
+  const taskRows = c.tasks.filter(t => t.total.calls > 0).map(t => {
+    const r = t.byRole;
+    const roleStr = `负责 ${fmtUsd(r.owner.usd)}${r.helpers.calls ? ` · 帮手 ${fmtUsd(r.helpers.usd)}` : ""}${r.reviewers.calls ? ` · 审 ${fmtUsd(r.reviewers.usd)}` : ""}`;
+    const topM = t.byModel.slice(0, 2).map(m => m.model.replace(/^claude-/, "")).join(" / ");
+    return `<tr class="crow" data-go="${enc(t.task)}" data-totab="cost" tabindex="0"><td><span class="nm">${esc(t.title)}</span>${t.title !== t.task ? `<span class="ti mono">${esc(t.task)}</span>` : ""}</td><td class="mono dim">${esc(topM || "—")}</td><td class="mono dim">${roleStr}</td><td class="num mono">${fmtTok(t.total.tokens.output)} / ${fmtTok(t.total.tokens.cacheWrite)}</td><td class="num mono">${t.total.calls}${t.total.failed429 ? ` <span class="due">/ ${t.total.failed429}</span>` : ""}</td><td class="num mono">${fmtDur(t.wallSec)} / ${fmtDur(t.total.genSec)}</td><td class="num mono"><b>${fmtUsd(t.total.usd)}</b></td></tr>`;
+  }).join("");
+  const extraRows = [
+    c.main.calls ? `<tr class="dim"><td>调度中枢（主会话）</td><td class="mono">—</td><td class="mono">单列不分摊</td><td class="num mono">${fmtTok(c.main.tokens.output)} / ${fmtTok(c.main.tokens.cacheWrite)}</td><td class="num mono">${c.main.calls}${c.main.failed429 ? ` <span class="due">/ ${c.main.failed429}</span>` : ""}</td><td class="num mono">— / ${fmtDur(c.main.genSec)}</td><td class="num mono"><b>${fmtUsd(c.main.usd)}</b></td></tr>` : "",
+    c.unassigned.calls ? `<tr class="dim"><td>未归属子代理</td><td class="mono">—</td><td class="mono">历史未登记 agent</td><td class="num mono">${fmtTok(c.unassigned.tokens.output)} / ${fmtTok(c.unassigned.tokens.cacheWrite)}</td><td class="num mono">${c.unassigned.calls}${c.unassigned.failed429 ? ` <span class="due">/ ${c.unassigned.failed429}</span>` : ""}</td><td class="num mono">— / ${fmtDur(c.unassigned.genSec)}</td><td class="num mono"><b>${fmtUsd(c.unassigned.usd)}</b></td></tr>` : "",
+  ].join("");
+  return `<div class="eye">${esc(data.today)} · 开销 · ${c.sessions} 个调度会话 · 扫描 ${c.scanMs}ms</div>
+    <h1>总折算 ${fmtUsd(tot.usd)}</h1>
+    <div class="ckpis">
+      ${kpi("折算总费用（按 omp 价目）", fmtUsd(tot.usd), `含附带调用 ${fmtUsd(tot.sideUsd)}（${tot.sideCalls} 次）`)}
+      ${kpi("总调用 / 429 限流", `${tot.calls.toLocaleString()} 次`, tot.failed429 ? `429 限流 ${tot.failed429} 次 · 错误 ${tot.errors} 次` : "无 429 限流", tot.failed429 ? "red" : "")}
+      ${kpi("调度中枢（主会话）", fmtUsd(c.main.usd), `占总计 ${fmtPct(c.main.usd, tot.usd)} · 单列不分摊`)}
+      ${kpi("模型生成总耗时", fmtDur(tot.genSec), `最长单次请求 ${fmtDur(tot.maxReqSec)}`)}
+    </div>
+    <h2>按模型拆分<small>${c.byModel.length}</small></h2>
+    ${modelTable(c.byModel, tot.usd)}
+    <h2>按任务排行<small>${c.tasks.filter(t => t.total.calls > 0).length}</small></h2>
+    <div class="panel" style="padding:4px 12px;overflow-x:auto"><table class="t cost-t"><thead><tr><th>任务</th><th>主要模型</th><th>角色拆分</th><th class="num">Out / CacheWrite</th><th class="num">调用 / 429</th><th class="num">墙钟 / 生成</th><th class="num">折算美元</th></tr></thead><tbody>${taskRows}${extraRows}</tbody></table></div>
+    ${c.unrecognized ? `<p class="note">注：帮手会话文件中有 ${c.unrecognized} 条缺少 usage 的调用记录未计入。</p>` : ""}`;
+}
+
+function taskCostTab(t) {
+  if (!costData) {
+    void loadCost(false);
+    return `<p class="quiet" style="margin-top:14px">正在加载开销统计…</p>`;
+  }
+  if (!costData.available) return `<p class="quiet" style="margin-top:14px">未找到本机 omp 开销数据。</p>`;
+  const tc = costData.tasks.find(x => x.task === t.name);
+  if (!tc || !tc.total.calls) return `<p class="quiet" style="margin-top:14px">这个任务还没有记录到模型调用开销。</p>`;
+  const tot = tc.total, r = tc.byRole;
+  const kpi = (lb, val, sub, cls = "") => `<div class="ckpi ${cls}"><span class="lb">${lb}</span><b>${val}</b><small>${sub}</small></div>`;
+  const roleCard = (lb, b, extra) => `<div class="ckpi"><span class="lb">${lb}</span><b>${fmtUsd(b.usd)}</b><small>${b.calls} 次${b.failed429 ? ` · 429 ${b.failed429}` : ""} · 生成 ${fmtDur(b.genSec)}${extra ? ` · ${extra}` : ""}</small></div>`;
+  return `<div class="ckpis" style="margin-top:14px">
+      ${kpi("任务折算总费用", fmtUsd(tot.usd), `含附带 ${fmtUsd(tot.sideUsd)}（${tot.sideCalls} 次）`)}
+      ${kpi("调用 / 429", `${tot.calls} 次`, tot.failed429 ? `429 限流 ${tot.failed429} 次` : "无 429 限流", tot.failed429 ? "red" : "")}
+      ${kpi("墙钟 / 模型生成", `${fmtDur(tc.wallSec)} / ${fmtDur(tot.genSec)}`, `最长单次请求 ${fmtDur(tot.maxReqSec)}`)}
+      ${kpi("Output / CacheWrite", `${fmtTok(tot.tokens.output)} / ${fmtTok(tot.tokens.cacheWrite)}`, `CacheRead ${fmtTok(tot.tokens.cacheRead)} · Input ${fmtTok(tot.tokens.input)}`)}
+    </div>
+    <h2>按角色拆分</h2>
+    <div class="ckpis ckpis-3">
+      ${roleCard("负责 agent", r.owner, tc.agent)}
+      ${roleCard("帮手", r.helpers, tc.helperFiles ? `${tc.helperFiles} 个帮手` : "无")}
+      ${roleCard("审查者", r.reviewers, tc.reviewerFiles ? `${tc.reviewerFiles} 轮审查` : "无")}
+    </div>
+    <h2>按模型拆分<small>${tc.byModel.length}</small></h2>
+    ${modelTable(tc.byModel, tot.usd)}`;
+}
+
 // ---------- 渲染 ----------
-const taskTabs = ["items", "map", "asks", "proc", "watch", "info", "log"];
+const taskTabs = ["items", "map", "asks", "proc", "watch", "cost", "info", "log"];
 function parseRoute() {
   const p = location.hash.replace(/^#\/?/, "").split("/");
   if (p[0] === "s") return { page: "s", task: dec(p[1] ?? "") };
   if (p[0] === "f") return { page: "f", path: dec(p.slice(1).join("/")) };
   if (p[0] === "t") return { page: "t", task: dec(p[1] ?? ""), tab: p[2] === "artifacts" ? "proc" : taskTabs.includes(p[2]) ? p[2] : "items" };
-  return { page: ["map", "done", "feeds"].includes(p[0]) ? p[0] : "now" };
+  return { page: ["map", "done", "cost", "feeds"].includes(p[0]) ? p[0] : "now" };
 }
 
 // 比较渲染模板，和上次相同时保留节点（包括焦点、折叠和滚动）。
@@ -672,7 +761,7 @@ function paint(keep) {
   const main = $("#main"), sideEl = $("#side"), sy = sideEl.scrollTop;
   const restoreFocus = keep ? captureFocus() : undefined;
   document.body.classList.toggle("shotmode", rt.page === "s");
-  document.body.classList.toggle("wide", rt.page === "map" || rt.page === "done");
+  document.body.classList.toggle("wide", rt.page === "map" || rt.page === "done" || rt.page === "cost");
   $("#stale").hidden = !data.stale;
   if (!data.stats) {
     preview = undefined;
@@ -696,7 +785,7 @@ function paint(keep) {
   } else {
     preview = undefined;
     const body = $(".body", main), restore = captureScroll(keep ? body : null), mx = keep ? $(".map", body ?? main)?.scrollLeft : 0;
-    const page = rt.page === "feeds" ? pageFeeds() : q ? pageSearch() : rt.page === "s" ? summary(data) : rt.page === "t" ? pageTask(rt.task, rt.tab) : rt.page === "map" ? pageMap() : rt.page === "done" ? pageDone() : pageNow();
+    const page = rt.page === "feeds" ? pageFeeds() : q ? pageSearch() : rt.page === "s" ? summary(data) : rt.page === "t" ? pageTask(rt.task, rt.tab) : rt.page === "map" ? pageMap() : rt.page === "done" ? pageDone() : rt.page === "cost" ? pageCost() : pageNow();
     const changed = setMarkup(main, `<div class="body">${page}</div>`);
     if (changed || !keep) restore($(".body", main));
     const map = $(".map", main);
@@ -736,6 +825,7 @@ async function load(keep) {
     if (!T(name)?.items.some(i => i.id === id)) sel = null;
   }
   paint(keep);
+  if (rt.page === "cost" || (rt.page === "t" && rt.tab === "cost")) void loadCost(true);
   return true;
 }
 
@@ -749,7 +839,7 @@ async function copy(text) {
   toast(`已复制：${cut(text, 28)}`);
 }
 function pop(html) { const p = $("#pop"); p.hidden = !html; p.innerHTML = html ? `<div class="in">${html}</div>` : ""; }
-const help = () => `<h3>快捷键与说明</h3><dl><dt><kbd>/</kbd></dt><dd>搜索（任务、正式产出、事项、提问、过程产物）</dd><dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd>总览 / 进度图 / 交付</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在行之间下移 / 上移</dd><dt><kbd>Enter</kbd></dt><dd>打开选中的行</dd><dt><kbd>Esc</kbd></dt><dd>关抽屉 / 清搜索 / 清筛选 / 关浮层</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl><p class="note" style="margin-top:12px">看板只读：点击提问票上的任意选项或复制按钮，到会话粘贴发送即可。记完成四条件：提问已关、事项已关（含搁置）、至少一份正式产出、审查通过。</p>`;
+const help = () => `<h3>快捷键与说明</h3><dl><dt><kbd>/</kbd></dt><dd>搜索（任务、正式产出、事项、提问、过程产物）</dd><dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>总览 / 进度图 / 交付 / 开销</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在行之间下移 / 上移</dd><dt><kbd>Enter</kbd></dt><dd>打开选中的行</dd><dt><kbd>Esc</kbd></dt><dd>关抽屉 / 清搜索 / 清筛选 / 关浮层</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl><p class="note" style="margin-top:12px">看板只读：点击提问票上的任意选项或复制按钮，到会话粘贴发送即可。记完成四条件：提问已关、事项已关（含搁置）、至少一份正式产出、审查通过。</p>`;
 
 function clearSearch() { q = ""; $("#q").value = ""; }
 function go(hash) {
@@ -847,6 +937,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "1") go("#/");
   else if (e.key === "2") go("#/map");
   else if (e.key === "3") go("#/done");
+  else if (e.key === "4") go("#/cost");
   else if (e.key === "j" || e.key === "k") {
     const rows = $$("#main [tabindex='0']"), at = rows.indexOf(document.activeElement);
     const next = at < 0 ? (e.key === "j" ? 0 : rows.length - 1) : at + (e.key === "j" ? 1 : -1);

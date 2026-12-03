@@ -198,3 +198,44 @@ test("stats.db 与 sessions 目录均不存在时优雅降级返回 available=fa
 	expect(res.total.usd).toBe(0);
 	expect(res.tasks).toHaveLength(1);
 });
+
+test("主会话回合均摊、未知归属保留，等待不计入运行投入", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-turn-"));
+	try {
+		const sid = "sample", log = join(root, `${sid}.jsonl`), db = join(root, "stats.db");
+		const ts = (second: number) => new Date(Date.UTC(2026, 11, 1, 0, 0, second)).toISOString();
+		const msg = (second: number, id: string, message: object) => ({ timestamp: ts(second), type: "message", id, message });
+		const start = (second: number, toolCallId: string, toolName: string) => ({ timestamp: ts(second), type: "custom", customType: "tool_execution_start", data: { toolCallId, toolName } });
+		writeFileSync(log, [
+			msg(1, "user", { role: "user" }),
+			msg(2, "shared", { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command: "tasktable_update T1 --task A\ntasktable_update T1 --task B" } }] }),
+			start(2, "tool", "bash"),
+			msg(4, "result", { role: "toolResult", toolCallId: "tool" }),
+			start(4, "wait", "wait"),
+			msg(14, "wait-result", { role: "toolResult", toolCallId: "wait" }),
+			msg(15, "reply", { role: "assistant", stopReason: "stop" }),
+			msg(16, "next", { role: "user" }),
+			msg(17, "general", { role: "assistant", stopReason: "stop" }),
+		].map(x => JSON.stringify(x)).join("\n") + "\n");
+		makeStatsDb(db, [
+			{ session_file: log, entry_id: "shared", model: "model", cost_total: 4, duration: 2000 },
+			{ session_file: log, entry_id: "reply", model: "model", cost_total: 2, duration: 1000 },
+			{ session_file: log, entry_id: "general", model: "model", cost_total: 1 },
+		]);
+		const res = buildCostOverview([
+			{ ts: ts(0), sid, kind: "task", line: "A", agent: "OwnerA" },
+			{ ts: ts(0), sid, kind: "task", line: "B", agent: "OwnerB" },
+			{ ts: ts(20), sid, kind: "ask", line: "A", n: 1 },
+			{ ts: ts(30), sid, kind: "decision", line: "A", n: 1 },
+		], { statsDb: db, sessionsDir: root, now: Date.parse(ts(40)) });
+		const a = res.tasks.find(t => t.task === "A")!;
+		expect(a.byRole.mainShare.usd).toBe(3);
+		expect(res.tasks.find(t => t.task === "B")?.total.usd).toBe(3);
+		expect(res.main.usd).toBe(1);
+		expect(res.total.usd).toBe(7);
+		expect(a.wallSec).toBe(40);
+		expect(a.timing).toEqual({ modelSec: 1.5, toolSec: 1, userSec: 10, othersSec: 0, helperSec: 5, quotaSec: 0, firstTokenSec: 0 });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

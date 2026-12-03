@@ -22,7 +22,8 @@ print(json.dumps([ready_to_merge(v("APPROVED", "CLEAN")), ready_to_merge(v("APPR
 // 假 gh：一个打开的 PR（别人开的、任务登记的），评论/review 由测试给；pr view 的结果和是否报错由测试给
 const sim = (rounds: string) => py(`
 import pr_poll
-pr_poll.write_event = lambda *a, **k: EVENTS.append(k.get("note"))
+from pr_poll import iso_ago
+pr_poll.gh_event = lambda *a, **k: EVENTS.append(k.get("note"))
 EVENTS = []
 URL = "https://github.com/o/r/pull/7"
 S = {"gh_me": "me", "gh": {URL: "2026-01-01T00:00:00Z"}}
@@ -94,10 +95,54 @@ S["gh"][URL2] = "2026-01-01T00:00:00Z"
 def fake2(args):
     a = " ".join(args)
     if args[:2] == ["gh", "api"] and args[2].endswith("/pulls/8"): return {"state": "closed", "html_url": URL2, "title": "t8", "merged_at": "2999-01-02T00:00:00Z", "merged_by": {"login": "bob"}}
-    if "/issues/8/comments" in a: return [{"created_at": "2026-01-02T00:00:00Z", "user": {"login": "bob"}, "html_url": "c8", "body": "合并后记得回填工单"}]
+    if "/issues/8/comments" in a: return [{"created_at": iso_ago(3600), "user": {"login": "bob"}, "html_url": "c8", "body": "合并后记得回填工单"}]
     if "/pulls/8/" in a: return []
     return fake(args)
 pr_poll.run_json = fake2
 rnd(2)`);
 	expect(out.events).toEqual(["comment", "merged"]);
+});
+
+test("同一条动态重复写只进一次收件箱：游标丢了重读不会重复推送", () => {
+	const r = Bun.spawnSync(["python3", "-c", `import json, sys, os, tempfile
+os.environ["DISPATCH_DESK_HOME"] = tempfile.mkdtemp()
+open(os.environ["DISPATCH_DESK_HOME"] + "/config.json", "w").write("{}")
+sys.path.insert(0, ${JSON.stringify(import.meta.dir)})
+import pr_poll, glob
+a = pr_poll.gh_event("bob", "o/r#1 t", "https://x/pull/1#c1", note="comment", text="hi")
+b = pr_poll.gh_event("bob", "o/r#1 t", "https://x/pull/1#c1", note="comment", text="hi")
+c = pr_poll.gh_event("bob", "o/r#1 t", "https://x/pull/1#c2", note="comment", text="hi")
+print(json.dumps([a, b, c, len(glob.glob(os.environ["DISPATCH_DESK_HOME"] + "/inbox/new/*.json"))]))`]);
+	if (r.exitCode) throw new Error(r.stderr.toString());
+	expect(JSON.parse(r.stdout.toString())).toEqual([true, false, true, 2]);
+});
+
+test("很久以前已关闭、游标还停在旧日期的 PR：只补读最近两天的评论，旧评论不重新推", () => {
+	const out = sim(`
+URL2 = "https://github.com/o/r/pull/8"
+S["gh"][URL2] = "2026-01-01T00:00:00Z"
+def fake2(args):
+    a = " ".join(args)
+    if args[:2] == ["gh", "api"] and args[2].endswith("/pulls/8"): return {"state": "closed", "html_url": URL2, "title": "t8", "merged_at": "2026-01-02T00:00:00Z", "merged_by": {"login": "bob"}}
+    if "/issues/8/comments" in a: return [{"created_at": "2026-01-02T00:00:00Z", "user": {"login": "bob"}, "html_url": "old", "body": "旧评论"}, {"created_at": iso_ago(3600), "user": {"login": "bob"}, "html_url": "new", "body": "新评论"}]
+    if "/pulls/8/" in a: return []
+    return fake(args)
+pr_poll.run_json = fake2
+rnd(2)`);
+	expect(out.events).toEqual(["comment"]);
+});
+
+test("ADO 事件不去重：同一个讨论串的第二条回复、第二位审批人的投票都照推", () => {
+	const r = Bun.spawnSync(["python3", "-c", `import json, sys, os, tempfile, glob
+os.environ["DISPATCH_DESK_HOME"] = tempfile.mkdtemp()
+open(os.environ["DISPATCH_DESK_HOME"] + "/config.json", "w").write("{}")
+sys.path.insert(0, ${JSON.stringify(import.meta.dir)})
+import pr_poll
+a = pr_poll.write_event("ado", "ann", "w", "https://dev/pr/1?discussionId=5", note="comment", text="first")
+b = pr_poll.write_event("ado", "bob", "w", "https://dev/pr/1?discussionId=5", note="comment", text="second")
+c = pr_poll.write_event("ado", "ann", "w", "https://dev/pr/1", note="vote: approved")
+d = pr_poll.write_event("ado", "bob", "w", "https://dev/pr/1", note="vote: approved")
+print(json.dumps([a, b, c, d, len(glob.glob(os.environ["DISPATCH_DESK_HOME"] + "/inbox/new/*.json"))]))`]);
+	if (r.exitCode) throw new Error(r.stderr.toString());
+	expect(JSON.parse(r.stdout.toString())).toEqual([true, true, true, true, 4]);
 });

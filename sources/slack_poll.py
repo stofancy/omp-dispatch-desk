@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from inbox import CONFIG, TRIAGE, earlier_in_thread, health, load_state, log_triage, read_secret, save_state, seen, slack_hook, slack_thread_key, triage, triage_reason, watch_plan, write_event
+from inbox import CONFIG, bind_channels, muted, open_tasks, TRIAGE, earlier_in_thread, health, load_state, log_triage, read_secret, save_state, seen, slack_hook, slack_thread_key, triage, triage_reason, watch_plan, write_event
 
 SLACK = CONFIG["slack"]
 ME = SLACK["me"]

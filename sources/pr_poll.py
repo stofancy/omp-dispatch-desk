@@ -12,6 +12,8 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
+import hashlib
+
 from inbox import CONFIG, health, line_of, load_state, save_state, watch_plan, write_event
 
 ADO_RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798"  # Azure DevOps 的 AAD 资源 ID，固定值
@@ -60,6 +62,13 @@ def iso_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def gh_event(who, where, link, *, note=None, **kw):
+    """GitHub 的同一条动态（链接加类型）只进一次收件箱：游标没存下来（轮询中途被重启、状态文件被重置）重读时不会重复推送。
+    只用于 GitHub：评论、review、merged 的链接各自唯一；ADO 的链接不唯一（同一个讨论串的多条回复、多位审批人共用一个链接），不能这样去重。"""
+    key = hashlib.sha1(f"{link}|{note}".encode()).hexdigest()[:16]
+    return write_event("github", who, where, link, note=note, key=key, **kw)
+
+
 def wanted_hit(kind, body):
     """GitHub 上一条新动态要不要推：评论、改动请求照推；approve 不在这里推（凑齐可合并时才推一次，见 ready_to_merge）；
     只带行内评论的 COMMENTED 外壳（正文为空）不推，里面的评论本身已单独推过；DISMISSED 等不推。"""
@@ -102,7 +111,7 @@ def emit(hits, since, me, url, where, line, repo, n, waiting, pushed):
             continue
         approve = kind == "review APPROVED"
         if wanted_hit(kind, body) or (approve and (body or "").strip()):
-            write_event("github", who, where, link, line=line, note=kind, text=body)
+            gh_event(who, where, link, line=line, note=kind, text=body)
         if approve and url not in pushed:
             waiting.setdefault(url, {"who": who, "where": where, "link": link, "line": line, "repo": repo, "n": n})
     return newest
@@ -146,7 +155,7 @@ def github(state, watched, failed):
                 if url in waiting and ready_to_merge(view):
                     w = waiting.pop(url)
                     pushed[url] = True
-                    write_event("github", w["who"], w["where"], w["link"], line=w["line"], note="review APPROVED: ready to merge")
+                    gh_event(w["who"], w["where"], w["link"], line=w["line"], note="review APPROVED: ready to merge")
                 elif view.get("reviewDecision") and view["reviewDecision"] != "APPROVED":
                     pushed.pop(url, None)
         seen[url] = max(newest, pr["updatedAt"])
@@ -165,13 +174,14 @@ def github(state, watched, failed):
         if p.get("state") != "open":
             repo, n = m.group(1), m.group(2)
             try:  # 两轮之间收到的评论（比如「合并后记得回填工单」）关闭前沿同一游标补读一次；读不了就不清状态，下一轮再来
-                emit(collect(repo, n, seen[url]), seen[url], me, url, f"{repo}#{n} {p['title'][:60]}", line_of(p["title"]), repo, n, {}, {})
+                since = max(seen[url], iso_ago(2 * 86400))  # 老版本不清已关闭 PR 的游标，存着的可能是几周前的：只补读最近两天，不把旧评论全翻出来
+                emit(collect(repo, n, since), since, me, url, f"{repo}#{n} {p['title'][:60]}", line_of(p["title"]), repo, n, {}, {})
             except Exception as exc:
                 failed.append(f"github {repo}#{n} final read: {exc}")
                 continue
             merged_at = p.get("merged_at") or ""
             if merged_at and merged_at > seen[url] and (p.get("merged_by") or {}).get("login") != me and merged_at >= iso_ago(2 * 86400):
-                write_event("github", (p.get("merged_by") or {}).get("login", "?"), f"{m.group(1)}#{m.group(2)} {p['title'][:60]}", p["html_url"], line=line_of(p["title"]), note="merged")
+                gh_event((p.get("merged_by") or {}).get("login", "?"), f"{m.group(1)}#{m.group(2)} {p['title'][:60]}", p["html_url"], line=line_of(p["title"]), note="merged")
             seen.pop(url)
             waiting.pop(url, None)
             pushed.pop(url, None)

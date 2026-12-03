@@ -70,4 +70,14 @@ test("账面整理：漏记进展、关闭后残留、完成但缺产出各算�
 	]));
 	expect(s.odd).toHaveLength(4);
 	expect(s.blocked).toEqual([]);
+	expect(s.today).toEqual(["Shut"]);
+});
+
+test("任务建了搁置事项后仍继承任务级硬依赖，不误计入没人推", () => {
+	const l = fixture(
+		["task", "A"], ["item", "A", { id: "T1", state: "等别人", waiting_who: ["Bo"] }],
+		["task", "B", { after_add: ["A"] }], ["item", "B", { id: "T1", state: "搁置" }],
+	);
+	expect(holdOfItem(l, "B", l.items.get("B")!.get("T1")!)).toEqual({ d: [], v: ["Bo"] });
+	expect(holdStats(l)).toMatchObject({ others: [{ name: "Bo", d: 1, v: 1 }], idle: 0 });
 });

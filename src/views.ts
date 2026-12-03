@@ -1,5 +1,6 @@
 // 给人看的 Markdown 视图（tasks/views/），以及每次请求注入的任务表摘要和任务卡。都由程序生成。
 import { join } from "node:path";
+import { pendingByTask } from "./derive";
 import { TASKS } from "./paths";
 import { type Correction, type Ev, GENERAL, type Item, type Review, type Table, type Task, isDone, openItems, openTasks, readTable, tidyItems, today, writeAtomic } from "./table";
 
@@ -19,6 +20,20 @@ export const VIEWS = join(TASKS, "views");
 
 const verdict = (r?: Review) => (r ? (r.verdict === "pass" ? "passed" : "failed") : "none");
 const verdictZh = (r?: Review) => (r ? `${r.verdict === "pass" ? "通过" : "不通过"} ${when(r.at)}` : "");
+function taskDetails(t: Task): string[] {
+	const lines: string[] = [];
+	if (t.after.length) lines.push(`排在哪些任务之后：${t.after.join("、")}`, "");
+	if (t.outputs.length) {
+		lines.push("正式产出：", ...t.outputs.map(o => `- ${o.kind}：${o.title}${o.ref ? ` — ${o.ref}` : ""}`), "");
+	}
+	return lines;
+}
+
+function itemColumns(i: Item): string {
+	const status = i.waiting_who?.length ? `${i.status}；等谁：${i.waiting_who.join("、")}` : i.status;
+	const next = i.after?.length ? `${i.next ? `${i.next}；` : ""}排在：${i.after.join("、")}` : i.next;
+	return `${cell(status)} | ${cell(next)}`;
+}
 
 // 摘要里每次请求都带，下一步只留开头；完整的在视图文件里
 function itemLine(i: Item): string {
@@ -74,7 +89,7 @@ export function renderViews(): void {
 		out.push(`## ${name}${t.title ? ` ${t.title}` : ""}（未完成事项 ${open.length} / 共 ${all.length}${done}）`, "");
 		if (name !== GENERAL) out.push(`负责 agent：${t.agent || "（无）"}；盯的外部输入：${t.watch.length} 个`, "");
 		out.push("| # | 事项 | 状态 | 下一步 | 催办 | PR |", "|---|---|---|---|---|---|");
-		for (const i of open) out.push(`| ${i.id} | ${cell(i.title)} | ${cell(i.status)} | ${cell(i.next)} | ${cell(i.chase)} | ${cell(i.pr)} |`);
+		for (const i of open) out.push(`| ${i.id} | ${cell(i.title)} | ${itemColumns(i)} | ${cell(i.chase)} | ${cell(i.pr)} |`);
 		out.push("");
 		writeAtomic(join(VIEWS, fileOf(name)), renderTask(l, t, all));
 	}
@@ -96,8 +111,9 @@ export function renderTask(l: Table, t: Task, all: Item[]): string {
 		out.push(`- 状态：${t.status || "进行中"}`, `- 负责 agent：${t.agent || "（无）"}`, `- 目标：${t.goal || "（无）"}`, `- 完成判据：${t.doneWhen || "（无）"}`, `- 盯的外部输入：${t.watch.length ? "" : "（无）"}`);
 		out.push(...t.watch.map(w => `  - ${w}`), "");
 	}
+	out.push(...taskDetails(t));
 	out.push("## 事项", "", "| # | 事项 | 状态 | 下一步 | 催办 | PR | 来源 | 产物 | 审查 |", "|---|---|---|---|---|---|---|---|---|");
-	for (const i of all) out.push(`| ${i.id} | ${cell(i.title)} | ${cell(i.status)} | ${cell(i.next)} | ${cell(i.chase)} | ${cell(i.pr)} | ${cell(i.source)} | ${cell(i.artifacts?.join("；"))} | ${verdictZh(i.review)} |`);
+	for (const i of all) out.push(`| ${i.id} | ${cell(i.title)} | ${itemColumns(i)} | ${cell(i.chase)} | ${cell(i.pr)} | ${cell(i.source)} | ${cell(i.artifacts?.join("；"))} | ${verdictZh(i.review)} |`);
 	const reviewed = all.filter(i => i.review);
 	if (t.review || reviewed.length) {
 		out.push("", "## 审查记录（每项只留最近一次）", "");
@@ -133,10 +149,11 @@ export interface Monitoring {
 }
 
 // 每次请求注入主会话的任务表摘要：不写进会话历史，所以压缩丢不掉；会话之外发生的事也在里面。
-// 长度有上限。待决定的事、每个任务和它的负责 agent、远端写入、待定的纠正、在跑的 agent、接收程序的故障一定在；
+// 长度有上限。等你的事、每个任务和它的负责 agent、远端写入、待定的纠正、在跑的 agent、接收程序的故障一定在；
 // 事项和用户的决定在剩下的预算里尽量多放（完整的在视图文件里，登记提问时程序也会列出已有的决定）
 export function snapshot(running: string[], l: Table = readTable(), monitoring: Monitoring = {}): string {
-	const asks = [...l.asks.values()].sort((a, b) => a.n - b.n);
+	const pending = pendingByTask(l);
+	const waiting = pending.reduce((n, g) => n + g.asks.length + g.items.length, 0);
 	const tasks = openTasks(l);
 	const heads = tasks.map(t => taskHead(t, monitoring.unobserved?.(t.watch) ?? 0));
 	const items = openItems(l);
@@ -144,8 +161,11 @@ export function snapshot(running: string[], l: Table = readTable(), monitoring: 
 	const loose = items.filter(i => !names.has(i.line));
 	const head = [
 		`Today ${today()}. Full board: ${join(VIEWS, "总览.md")}; per task (goal, completion criteria, watched inputs, reviews): ${join(VIEWS, "<task>.md")}`,
-		`Waiting on the operator (${asks.length}):`,
-		...asks.map(a => `[${a.n}] (${a.line}) ${a.text}`),
+		`Waiting on the operator (${waiting}):`,
+		...pending.flatMap(g => [
+			...g.asks.map(a => `[${a.n}] (${g.task}) ${a.text}`),
+			...g.items.map(i => `[${i.id}] (${g.task}) ${i.title}${i.next ? ` | next: ${clip(i.next, 120)}` : ""}`),
+		]),
 	];
 	const must: string[] = [];
 	// 远端写入：用户上次发话之后的都列出来（至少最近 5 条：重启后靠它们防止重复做远端动作）
@@ -202,8 +222,9 @@ export function taskCard(t: Task, l?: Table): string {
 		`任务：${t.name}${t.title ? ` ${t.title}` : ""}`,
 		`目标：${t.goal || "（没登记）"}`,
 		`完成判据：${t.doneWhen || "（没登记）"}`,
+		...taskDetails(t),
 		`盯的外部输入：${t.watch.length ? t.watch.join("；") : "（无）"}`,
-		...(fix.length ? [`任务表要你补写（用 tasktable_update 更新事项的 state、waiting_on、next、chase；不需要了就记取消）${tidy.length > TIDY_MAX ? `，另有 ${tidy.length - TIDY_MAX} 项见看板` : ""}：`, ...fix] : []),
+		...(fix.length ? [`任务表要你补写（用 tasktable_update 更新事项的 state、waiting_on、waiting_who、next、chase；不需要了就记取消）${tidy.length > TIDY_MAX ? `，另有 ${tidy.length - TIDY_MAX} 项见看板` : ""}：`, ...fix] : []),
 		"</task-card>",
 	].join("\n");
 }

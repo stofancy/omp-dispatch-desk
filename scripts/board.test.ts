@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { healthState } from "../src/health";
+import { localDay } from "../src/table";
 import { artifactsOf, askDetail, buildBoard, buildMonitors, cleanLink, dataPath, fileMetadata, fileResponse, kindOf, linesStamp, linkText, mentionedFiles, scrubText, tailLines, taskFiles, triagePage, vendorPath, versionStamp, watchEntry } from "./board";
 
 let n = 0;
@@ -17,7 +18,7 @@ test("自由文本状态粗分成几类", () => {
 	expect(kindOf("进行中（每天）")).toBe("active");
 });
 
-test("看板：只列未关闭任务，进度和到期催办按事项算，日常有未关闭事项时也列出", () => {
+test("看板：关闭和未关闭任务在同一列表，进度和催办按事项算，日常有未关闭事项时算任务", () => {
 	const d = buildBoard(
 		[
 			ev("task", "PROJ-1", { title: "修登录", agent: "Proj1", done_when: "测试通过" }),
@@ -32,15 +33,15 @@ test("看板：只列未关闭任务，进度和到期催办按事项算，日�
 		],
 		"2026-11-21",
 	);
-	expect(d.tasks.map(t => t.name).sort()).toEqual(["PROJ-1", "日常"]);
-	expect(d.closed.map(t => t.name)).toEqual(["PROJ-2"]);
+	expect(d.tasks.map(t => t.name).sort()).toEqual(["PROJ-1", "PROJ-2", "日常"]);
+	expect(d.tasks.filter(t => t.live).map(t => t.name).sort()).toEqual(["PROJ-1", "日常"]);
 	const p = d.tasks.find(t => t.name === "PROJ-1");
 	expect(p?.progress).toEqual({ done: 1, closed: 1, total: 3 });
 	expect(p?.chaseDue).toBe(1);
-	expect(p?.asks).toEqual([4]);
+	expect(p?.mine).toEqual({ asks: [4], items: ["T3"], n: 2 });
 	expect(p?.decisions).toEqual([{ date: "2026-11-18", text: "用 A" }]);
-	expect(d.summary).toMatchObject({ tasks: 1, items: 3, you: 1, waiting: 1, chaseDue: 1, asks: 1 });
-	expect(d.attention.map(i => `${i.task}/${i.id}`).sort()).toEqual(["PROJ-1/T2", "PROJ-1/T3"]);
+	expect(d.stats.shut).toBe(1);
+	expect(d.stats.chase).toEqual([{ task: "PROJ-1", id: "T2" }]);
 });
 
 test("结构化 state 优先于自由文本；等谁从 waiting_on 取，旧数据从括号里取；需要整理列出原因", () => {
@@ -48,7 +49,7 @@ test("结构化 state 优先于自由文本；等谁从 waiting_on 取，旧数�
 	const d = buildBoard(
 		[
 			ev("task", "PROJ-3", { title: "x", agent: "Proj3", done_when: "x" }),
-			ev("item", "PROJ-3", { id: "T1", title: "等审", state: "等别人", status: "等别人", waiting_on: "Bo", chase: "2026-11-19", by: "Proj3" }),
+			ev("item", "PROJ-3", { id: "T1", title: "等审", state: "等别人", status: "等别人", waiting_on: "Bo", waiting_who: ["Bo"], chase: "2026-11-19", by: "Proj3" }),
 			ev("item", "PROJ-3", { id: "T2", title: "老写法", status: "等别人（Carlos）" }),
 			ev("item", "PROJ-3", { id: "T2", next: "再看" }),
 		],
@@ -57,10 +58,8 @@ test("结构化 state 优先于自由文本；等谁从 waiting_on 取，旧数�
 	const t = d.tasks.find(x => x.name === "PROJ-3");
 	expect(t?.items.map(i => [i.id, i.waitingOn, i.by ?? ""])).toEqual([["T1", "Bo", "Proj3"], ["T2", "Carlos", ""]]);
 	expect(t?.history.T2.length).toBe(2);
-	const reasons = Object.fromEntries(d.tidy.map(i => [i.id, i.reasons.join("；")]));
-	expect(reasons.T1).toBeUndefined(); // 催办已过在「今天该催」，不再算需要整理
-	expect(reasons.T2).toBe("没写催办日期");
-	expect(d.tidy.find(i => i.id === "T2")?.tidyKind).toBe("waitingGap");
+	expect(d.stats.odd.map(x => x.text)).toEqual(["T2 老写法：等别人缺催办日期或等谁（没写催办日期；没登记等的是谁）"]);
+	expect(t?.tidy.find(i => i.id === "T2")?.tidyKind).toBe("waitingGap");
 });
 
 test("提问说明：有 asks/<编号>.md 就带上", () => {
@@ -143,7 +142,7 @@ test("提问全记录：关了的也保留答复和对应事项，首页列最�
 		],
 		"2026-11-21",
 	);
-	expect(d.asks.map(a => a.n)).toEqual([6]);
+	expect(d.stats.you.tasks).toEqual([{ task: "PROJ-1", asks: [6], items: [] }]);
 	expect(d.answered).toMatchObject([{ n: 5, state: "closed", outcome: "重写", by: "operator", item: "T10", itemTitle: "分析方向" }]);
 	expect(d.tasks.find(t => t.name === "PROJ-1")?.askLog.map(a => [a.n, a.state])).toEqual([[6, "open"], [5, "closed"]]);
 });
@@ -164,61 +163,71 @@ test("vendor 静态文件：只认目录下一层的 js/css/woff2 文件名，�
 	expect(vendorPath("mermaid.min.js")).toBeDefined(); // 仓库里真带了
 });
 
-test("提问全记录：已答的带答复和对应事项，开着的进 asks，最近已答按关闭时间倒序", () => {
-	const d = buildBoard(
-		[
-			ev("task", "P", { title: "t", agent: "A", done_when: "x" }),
-			ev("item", "P", { id: "T1", title: "改代码", status: "进行中" }),
-			ev("ask", "P", { n: 1, text: "选 A 还是 B", item: "T1" }),
-			ev("ask", "P", { n: 2, text: "要不要报" }),
-			ev("ask_close", "P", { n: 1, outcome: "选 A", by: "operator" }),
-		],
-		"2026-11-21",
-	);
-	expect(d.asks.map(a => a.n)).toEqual([2]);
-	expect(d.answered.map(a => [a.n, a.outcome, a.by, a.item, a.itemTitle])).toEqual([[1, "选 A", "operator", "T1", "改代码"]]);
-	expect(d.tasks[0].askLog.map(a => [a.n, a.state])).toEqual([[2, "open"], [1, "closed"]]);
-});
-
-test("归档：取消的任务和关掉最后一项的「日常」都能在 archive 里回看，且不进未关闭的任务", () => {
+test("关闭和退出日常仍可回看；已关闭任务有等你的事时只进等你段", () => {
 	const d = buildBoard([
 		ev("task", "C-1", { title: "x", agent: "C1", done_when: "x" }),
 		ev("item", "C-1", { id: "T1", title: "等你的", state: "等你", artifacts_add: ["https://x.io/a"] }),
 		ev("task", "C-1", { status: "取消" }),
 		ev("item", "日常", { id: "D1", title: "小事", state: "完成" }),
 	], "2026-12-01");
-	expect(d.tasks.map(t => t.name)).not.toContain("C-1");
-	expect(d.tasks.map(t => t.name)).not.toContain("日常");
-	expect(d.summary.you).toBe(0);
-	expect(d.archive.map(t => t.name).sort()).toEqual(["C-1", "日常"]);
-	expect(d.archive.find(t => t.name === "日常")?.daily).toBe(true);
-	expect(d.archive.find(t => t.name === "C-1")?.daily).toBe(false);
-	expect(d.archive.find(t => t.name === "C-1")?.links[0]?.url).toBe("https://x.io/a");
+	expect(d.tasks.filter(t => t.live)).toEqual([]);
+	expect(d.stats.balls).toEqual({ you: ["C-1"], us: [], them: [], none: [] });
+	expect(d.tasks.find(t => t.name === "日常")?.daily).toBe(true);
+	expect(d.tasks.find(t => t.name === "C-1")?.closed).toBe(true);
+	expect(d.tasks.find(t => t.name === "C-1")?.links[0]?.url).toBe("https://x.io/a");
 });
 
-test("总览卡片：每张卡的事项数和所属任务数，和各分类的实际事项一致", () => {
+test("事项时间线只在状态变化时分段，任务审查轮数包含事项审查", () => {
+	const born = ev("item", "A", { id: "T1", next: "先分析" });
+	const review = ev("item", "A", { id: "T1", state: "待审查" });
+	const done = ev("item", "A", { id: "T1", state: "完成" });
+	const t = buildBoard([born, ev("task", "A"), review, ev("item", "A", { id: "T1", status: "待审查（补充说明）" }),
+		ev("review", "A", { item: "T1", verdict: "fail" }), ev("review", "A", { item: "T1", verdict: "pass" }),
+		done, ev("review", "A", { verdict: "pass" }),
+	], "2026-11-18").tasks[0];
+	expect(t.items[0].segs).toEqual([[JSON.parse(born).ts, "active"], [JSON.parse(review).ts, "review"], [JSON.parse(done).ts, "done"]]);
+	expect(t.items[0].rounds).toEqual([2, 1]);
+	expect(t.rounds).toEqual([3, 1]);
+});
+
+test("过程产物按外链去重并分类，正式产出排除且在事项上标出", () => {
+	const formal = "https://example.test/release.md";
+	const refs = ["https://example.test/coldread.md", "https://example.test/image.PNG?v=2", "https://example.test/draft.md", "https://example.test/fix.diff", "https://example.test/notes.md"];
+	const t = buildBoard([
+		ev("task", "A", { output_add: [{ kind: "文档", title: "正式稿", ref: formal }] }),
+		ev("item", "A", { id: "T1", artifacts_add: [formal, ...refs] }),
+		ev("item", "A", { id: "T2", artifacts_add: [refs[0]] }),
+	], "2026-11-18").tasks[0];
+	expect(t.proc.map(p => [p.url, p.kind, p.items])).toEqual(refs.map((url, n) => [url, ["冷读答卷", "图", "草稿", "备份与补丁", "文档与其他"][n], n === 0 ? ["T1", "T2"] : ["T1"]]));
+	expect(t.outputs).toEqual([{ kind: "文档", title: "正式稿", ref: formal, url: formal }]);
+	expect(t.items[0].artifacts.find(a => a.url === formal)?.output).toBe(true);
+});
+
+test("看板和账面整理按本地关闭日判断缺产出，起算日当天算", () => {
+	const at = new Date(2026, 10, 19, 0, 15).toISOString();
+	const lines = [ev("task", "A", { status: "完成", ts: at })];
+	const day = localDay(at);
+	const before = buildBoard(lines, day, day);
+	const after = buildBoard(lines, day, "2026-11-20");
+	expect([before.tasks[0].lacksOutput, before.stats.odd.length, after.tasks[0].lacksOutput, after.stats.odd.length]).toEqual([true, 1, false, 0]);
+	expect(buildBoard(lines, day).tasks[0].lacksOutput).toBe(true);
+});
+
+test("改挂提问后，未答、已答记录和事项都归目标任务；空事项取消关联", () => {
 	const d = buildBoard([
-		ev("task", "A-1", { title: "a", agent: "A1", done_when: "x" }),
-		ev("task", "A-2", { title: "b", agent: "A2", done_when: "x" }),
-		ev("task", "A-3", { title: "c", agent: "A3", done_when: "x" }),
-		ev("item", "A-1", { id: "T1", title: "1", state: "等你" }),
-		ev("item", "A-1", { id: "T2", title: "2", state: "等你" }),
-		ev("item", "A-2", { id: "T1", title: "3", state: "等你" }),
-		ev("item", "A-2", { id: "T2", title: "4", state: "卡住", chase: "2026-11-30" }),
-		ev("item", "A-2", { id: "T3", title: "5", state: "完成" }),
-		ev("item", "A-3", { id: "T1", title: "6", state: "取消" }),
-		ev("task", "A-3", { status: "取消" }),
-		ev("ask", "A-1", { n: 1, text: "q" }),
-		ev("ask", "A-1", { n: 2, text: "q" }),
-	], "2026-12-01");
-	const c = d.summary.cards;
-	expect(c.you).toEqual({ tasks: 2, items: 3 });
-	expect(c.blocked).toEqual({ tasks: 1, items: 1 });
-	expect(c.chase).toEqual({ tasks: 1, items: 1 });
-	expect(c.ask).toEqual({ tasks: 1, items: 2 });
-	expect(c.done).toEqual({ tasks: 2, items: 2 });
-	expect(c.you.items).toBe(d.summary.you);
-	expect(c.ask.items).toBe(d.asks.length);
+		ev("task", "A"),
+		ev("task", "B"),
+		ev("item", "B", { id: "T2", title: "目标事项", state: "等你" }),
+		ev("ask", "A", { n: 1, item: "T1", text: "要不要上线", background: "背景" }),
+		ev("ask_move", "B", { n: 1, item: "T2" }),
+		ev("ask_close", "B", { n: 1, by: "operator", outcome: "做" }),
+		ev("ask", "A", { n: 2, item: "T1", text: "还要不要报" }),
+		ev("ask_move", "B", { n: 2, item: "" }),
+	], "2026-11-18");
+	expect(d.tasks.find(t => t.name === "A")?.askLog).toEqual([]);
+	expect(d.tasks.find(t => t.name === "B")?.mine).toEqual({ asks: [2], items: [], n: 1 });
+	expect(d.tasks.find(t => t.name === "B")?.askLog[0].item).toBeUndefined();
+	expect(d.answered).toMatchObject([{ n: 1, line: "B", item: "T2", itemTitle: "目标事项", background: "背景", outcome: "做" }]);
 });
 
 // ---------- 接收与分拣 ----------

@@ -1,275 +1,443 @@
-/* 任务看板：只渲染 /data.json（scripts/board.ts 每次请求从任务表现算）。
- * 路由：#/ 待办（总览）  #/map 全局进度图  #/tidy 需要整理  #/feeds 接收与分拣  #/log 动态
- *       #/t/<任务> 看板  #/t/<任务>/map 进度图  #/t/<任务>/info 背景与审查  #/t/<任务>/watch 外部输入  #/t/<任务>/log 时间线  #/t/<任务>/artifacts 产物  #/f/<数据目录里的路径> 读文件
- *       #/s/<任务> 一屏摘要（截图用）
- * 点事项在右侧抽屉看详情，不跳页。键盘：? 看全部快捷键。 */
+/* 调度台：只读 /data.json，计数和判定由服务端提供。
+ * 路由：#/ 总览 · #/map 进度图 · #/done 交付 · #/feeds 接收与分拣
+ *       #/t/<任务>[/items|map|asks|proc|watch|info|log]，旧 artifacts 等同 proc
+ *       #/f/<路径> 文件阅读 · #/s/<任务> 一屏摘要 */
 "use strict";
 
-const KINDS = [
-  ["you", "等你"], ["blocked", "卡住"], ["waiting", "等别人"], ["review", "待审查"],
-  ["active", "进行中"], ["parked", "搁置"], ["done", "完成"], ["cancelled", "取消"], ["notours", "不归我们"],
-];
-const LABEL = Object.fromEntries(KINDS);
-const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const enc = encodeURIComponent;
-const dec = decodeURIComponent;
+let data, rt, tasks, q = "", sel = null, flt = null, nextFlt = null, shelf = "all";
+const folds = new Map();
+const STALE = "看板服务在跑旧程序，重启常驻服务后生效";
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
-const when = ts => (ts ? new Date(ts).toLocaleString("sv-SE").slice(5, 16) : "");
-const isOpen = i => i.kind !== "done" && i.kind !== "cancelled" && i.kind !== "notours";
-const cssv = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-const link = s => (/^https?:\/\//.test(s ?? "") ? `<a class="u" href="${esc(s)}" target="_blank" rel="noreferrer">${esc(s.replace(/^https?:\/\/(www\.)?/, ""))}</a>` : esc(s));
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const enc = encodeURIComponent, dec = decodeURIComponent;
+const G = { you: "◆", blocked: "■", review: "◐", active: "●", waiting: "○", parked: "‖", done: "✓", cancelled: "×", notours: "→" };
+const L = { you: "等你", blocked: "卡住", review: "待审查", active: "进行中", waiting: "等别人", parked: "搁置", done: "完成", cancelled: "取消", notours: "不归我们" };
+const ORDER = ["you", "blocked", "review", "active", "waiting", "parked", "done", "cancelled", "notours"];
+const g = (k, t) => `<i class="g g-${k}" title="${esc(t ?? L[k])}">${G[k] ?? "·"}</i>`;
+const isOpen = i => !["done", "cancelled", "notours"].includes(i.kind);
+const asOf = () => new Date(data.generated);
+const hm = ts => (ts ? new Date(ts).toLocaleString("sv-SE").slice(5, 16) : "");
+const day = ts => new Date(ts).toLocaleString("sv-SE").slice(0, 10);
+const ago = ts => { if (!ts) return "—"; const m = Math.max(0, Math.round((asOf() - new Date(ts)) / 6e4)); return m < 60 ? `${m} 分钟前` : m < 2880 ? `${Math.round(m / 60)} 小时前` : `${Math.round(m / 1440)} 天前`; };
+const when = hm;
+const T = name => tasks.get(name);
+const labelOf = t => (t?.title || t?.name || "");
+const codeOf = t => (t?.title && t.title !== t.name ? t.name : "");
+const taskHref = (name, tab = "items") => `#/t/${enc(name)}${tab === "items" ? "" : `/${tab}`}`;
 const keyOf = (task, id) => `${enc(task)}/${enc(id)}`;
-
-let data, idx, rt;                  // 数据、事项索引、当前路由
-let view = "all", q = "", sel = null, showClosed = false;
-const gopen = new Map();            // 折叠分组：键 → 是否展开（刷新后保持）
-
-// ---------- 数据派生 ----------
-function index(d) {
-  const m = new Map();
-  for (const t of [...d.tasks, ...d.archive]) for (const i of t.items) m.set(keyOf(t.name, i.id), { i: { ...i, task: t.name }, t });
-  return m;
+const due = i => isOpen(i) && !!i.chase && i.chase <= data.today;
+const cut = (s, n) => (s && s.length > n ? s.slice(0, n) + "…" : s ?? "");
+const toast = s => { const t = $("#toast"); t.textContent = s; t.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("on"), 1800); };
+const link = s => /^https?:\/\//.test(s ?? "") ? ext(s, s.replace(/^https?:\/\/(www\.)?/, "")) : esc(s);
+function fileLink(f, text = f.name) {
+  if (f.url) return `<a class="lk" href="${esc(f.url)}" target="_blank" rel="noreferrer">${esc(text)} ↗</a>`;
+  if (f.path) return `<a class="lk" href="#/f/${enc(f.path)}">${esc(text)}</a>`;
+  return `<span class="dead" title="文件已不在任务材料里">${esc(text)}</span>`;
 }
-const everyTask = d => [...d.tasks, ...d.archive];
-const itemsOf = ts => ts.flatMap(t => t.items.map(i => ({ ...i, task: t.name })));
-const allItems = d => itemsOf(d.tasks); // 待办和计数只看未关闭的任务：取消的任务里还标着「等你」的事项不算
-const everyItem = d => itemsOf(everyTask(d)); // 搜索和「已完成」回看读全量
-const closedTasks = d => d.archive.filter(t => !t.daily); // 「日常」不是项目，关了最后一项也不算已关闭任务
-const due = i => !!i.chase && i.chase <= data.today && isOpen(i);
-const days = (a, b) => Math.round((new Date(a) - new Date(b)) / 864e5);
-const dueText = i => {
-  const n = days(data.today, i.chase);
-  return n > 0 ? `催办已过 ${n} 天` : n === 0 ? "今天该催" : `${i.chase.slice(5)} 催`;
-};
-const byUrgency = (a, b) => (a.chase ?? "9999").localeCompare(b.chase ?? "9999") || b.updated.localeCompare(a.updated);
-const hay = i => `${i.task} ${i.id} ${i.title} ${i.next ?? ""} ${i.status} ${i.waitingOn} ${i.pr ?? ""} ${(i.artifacts ?? []).map(a => a.name).join(" ")}`.toLowerCase();
-const hit = i => !q || hay(i).includes(q.toLowerCase());
-const heat = t => t.asks.length * 100 + (t.counts.blocked ?? 0) * 50 + (t.counts.you ?? 0) * 10 + t.chaseDue * 5;
+const outLink = o => o.ref ? fileLink(o, o.title) : `<span class="noref">${esc(o.title)}</span>`;
+const noOutput = (t, full = false) => t.lacksOutput
+  ? `<b>${full ? "已记完成，" : ""}还没登记正式产出</b>，等主会话补登记`
+  : /^完成/.test(t.status) ? "早于规则，没登记正式产出" : "未登记正式产出";
+const BALL = { you: "等你", us: "在做", them: "等别人", none: "没人推" };
+const BALLS = Object.keys(BALL);
+const shut = () => data.tasks.filter(t => t.closed && !t.daily).sort((a, b) => (b.closedAt ?? b.updated).localeCompare(a.closedAt ?? a.updated));
+const pick = (ids, list, key) => ids.map(id => list.find(x => x[key] === id));
+const mineOf = (t, m = t.mine) => ({ asks: pick(m.asks, t.askLog, "n"), items: pick(m.items, t.items, "id"), n: t.mine.n });
+const rounds = r => (r && r[0] ? `审 ${r[0]} 轮${r[1] ? `，${r[1]} 次不过` : ""}` : "");
+const SEG = ORDER.slice(0, 6);
+const kn = (t, k) => t.counts[k] ?? 0;
+const shutN = t => t.progress.closed;
+const bar = t => (t.items.length
+  ? `<span class="bar" title="${esc([...SEG.filter(k => kn(t, k)).map(k => `${L[k]} ${kn(t, k)}`), `已关 ${shutN(t)}/${t.items.length}`].join(" · "))}">${[...SEG.map(k => [k, kn(t, k)]), ["shut", shutN(t)]].filter(([, c]) => c).map(([k, c]) => `<i class="s-${k}" style="flex:${c}"></i>`).join("")}</span>`
+  : `<span class="bar" title="还没有事项"></span>`);
+const tstat = t => (t.closed || t.daily || !t.items.length ? "" : `<div class="tstat">${bar(t)}<span>${SEG.filter(k => kn(t, k)).map(k => `${g(k)} ${L[k]} ${kn(t, k)}`).join("　")}　<span class="dim">已关 ${shutN(t)}/${t.items.length}</span></span></div>`);
+const reply = a => `${a.n} ${a.recommend ?? a.options?.[0]?.option ?? ""}`.trim();
+const copyBtn = a => `<div class="act"><button class="btn" data-copy="${esc(reply(a))}">复制「${esc(reply(a))}」</button><span class="dim" style="font-size:12px">到会话里粘贴发出</span></div>`;
 
-// ---------- 小部件 ----------
-const tag = (cls, text, extra = "") => `<span class="tag ${cls}" ${extra}>${esc(text)}</span>`;
-const statusTag = i => tag(`k-${i.kind}`, i.waitingOn && i.kind === "waiting" ? `等 ${i.waitingOn}` : LABEL[i.kind], `title="${esc(i.status)}"`);
-const dueTag = i => (due(i) ? tag("due", dueText(i)) : i.chase && isOpen(i) ? tag("plain", dueText(i)) : "");
-const artCount = t => new Set([...t.files.map(f => f.path), ...t.links.map(l => l.ref), ...t.items.flatMap(i => i.artifacts.map(a => a.path ?? a.ref))]).size;
-const artTag = i => (i.artifacts?.length ? tag("plain mono", `产物 ${i.artifacts.length}`, 'title="这个事项挂了产物，点开看"') : "");
-const prTag = i => (i.pr ? tag("plain mono", `PR${/pull\/(\d+)/.exec(i.pr)?.[1] ? " #" + /pull\/(\d+)/.exec(i.pr)[1] : ""}`) : "");
-
-function row(i, o = {}) {
-  const key = keyOf(i.task, i.id);
-  const cls = o.k ?? i.kind;
-  return `<div class="row k-${cls}${o.pri ? " pri" : ""}${isOpen(i) ? "" : " dim"}${sel === key ? " sel" : ""}" data-open="${key}" tabindex="0">
-    <span class="id">${esc(i.id)}</span>
-    <span><span class="tt">${esc(i.title)}</span>${i.next ? `<span class="nx">${esc(i.next)}</span>` : ""}</span>
-    <span class="tg">${o.task === false ? "" : `<span class="tk" title="${esc(i.task)}">${esc(i.task)}</span>`}${o.status === false ? "" : statusTag(i)}${dueTag(i)}${prTag(i)}${artTag(i)}</span></div>`;
-}
-
-function mini(t) {
-  const total = t.items.length || 1;
-  return `<div class="mini">${KINDS.filter(([k]) => t.counts[k]).map(([k]) => `<i class="k-${k}" style="width:${(t.counts[k] / total) * 100}%;background:var(--c)"></i>`).join("")}</div>`;
-}
-const bigBar = t => {
-  const total = t.items.length || 1;
-  return `<div class="big">${KINDS.filter(([k]) => t.counts[k]).map(([k, n]) => `<i class="k-${k}" style="width:${(t.counts[k] / total) * 100}%;background:var(--c)" title="${n} ${t.counts[k]}"></i>`).join("")}</div>`;
-};
-const legend = (t, withDue) => `<div class="legend">${KINDS.filter(([k]) => !t || t.counts[k] || k === "done").map(([k, n]) => `<span class="k-${k}"><i class="i"></i>${n}${t ? ` <small>${t.counts[k] ?? 0}</small>` : ""}</span>`).join("")}${withDue ? `<span><i class="i" style="background:transparent;box-shadow:inset 0 0 0 2px var(--blocked)"></i>红边 = 催办已到期</span>` : ""}</div>`;
-
-function group(key, kcls, title, hint, list, o = {}) {
-  if (!list.length && !o.keep) return "";
-  const body = list.map(i => row(i, { pri: o.pri, k: o.rowK, status: o.status, task: o.task })).join("") || `<p class="muted" style="padding:6px 14px">（无）</p>`;
-  const head = `<div class="gh"><h2>${esc(title)}</h2><span class="ct">${list.length}</span>${hint ? `<span class="hn">${esc(hint)}</span>` : ""}</div>`;
-  if (o.pri) return `<section class="grp pri k-${kcls}">${head}${body}</section>`;
-  const open = gopen.has(key) ? gopen.get(key) : !!o.open;
-  return `<details class="grp sec k-${kcls}" data-g="${key}"${open ? " open" : ""}><summary>${head}</summary>${body}</details>`;
+// ---------- 骨架 ----------
+function chrome(r) {
+  const st = data.stats, n = st.you.n;
+  setMarkup($("#nav"), `<a href="#/" class="${r.page === "now" ? "cur" : ""}${n ? " lit" : ""}"><b>总览</b><i>等你 ${n}</i></a><a href="#/map" class="${r.page === "map" ? "cur" : ""}"><b>进度图</b></a><a href="#/done" class="${r.page === "done" ? "cur" : ""}"><b>交付</b><i>${st.shut}</i></a>`);
+  const bad = sick(data), warn = data.monitors.health.some(h => h.state === "partial");
+  const lamp = $("#lamp");
+  const none = !data.monitors.health.length;
+  lamp.className = `lamp${none ? " warn" : bad.some(h => h.state === "down") ? " bad" : bad.length ? " late" : warn ? " warn" : ""}`;
+  const lampText = `${none ? "等待接收程序报到" : bad.length ? `${bad.map(h => h.label).join("、")} 异常` : warn ? "接收有报错" : "接收正常"} · ${when(data.generated)}`;
+  lamp.textContent = lampText;
+  lamp.title = lampText;
+  document.title = `${n ? `等你 ${n} · ` : ""}调度台`;
 }
 
-// ---------- 白话说明（markdown 子集，保持原有写法） ----------
-function md(src, task) {
-  const inline = s => esc(s).replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
-    .replace(/\[([^\]]+)\]\(doc:([^)]+)\)/g, (_, t, f) => `<a href="#/f/${enc(`lines/${task}/${f}`)}">${t}</a>`);
-  const out = [];
-  let list = null;
-  const flush = () => { if (list) out.push(`<${list.tag}>${list.li.join("")}</${list.tag}>`); list = null; };
-  for (const line of src.split("\n")) {
-    const ul = /^- (.*)/.exec(line), ol = /^\d+\. (.*)/.exec(line), h = /^#{1,3} (.*)/.exec(line);
-    if (ul || ol) {
-      const tg = ul ? "ul" : "ol";
-      if (list?.tag !== tg) { flush(); list = { tag: tg, li: [] }; }
-      list.li.push(`<li>${inline((ul || ol)[1])}</li>`);
-      continue;
-    }
-    flush();
-    if (h) out.push(`<h4>${inline(h[1])}</h4>`);
-    else if (line.trim()) out.push(`<p>${inline(line)}</p>`);
-  }
-  flush();
-  return out.join("");
+function side(r) {
+  const st = data.stats, n = st.you.n;
+  const row = t => {
+    const b = t.closed ? "done" : { you: "you", us: "active", them: "waiting", none: "parked" }[t.ball];
+    const m = t.mine, tot = t.items.length, nb = kn(t, "blocked"), nc = t.chaseDue;
+    const bd = [m.asks.length && `<em class="bd w">拍板 ${m.asks.length}</em>`, m.items.length && `<em class="bd w">动手 ${m.items.length}</em>`, !t.closed && nb && `<em class="bd r">卡住 ${nb}</em>`, !t.closed && nc && `<em class="bd">催 ${nc}</em>`].filter(Boolean).join("");
+    return `<a class="tr${t.closed ? " closed" : ""}${r.task === t.name ? " cur" : ""}" href="#/t/${enc(t.name)}" title="${esc(codeOf(t) ? `${t.name} · ${t.title}` : t.name)}">${g(b, t.closed ? t.status : BALL[t.ball])}<span class="nm">${esc(labelOf(t))}</span><span class="ct">${t.closed ? hm(t.closedAt ?? t.updated).slice(0, 5) : tot ? `${shutN(t)}/${tot}` : "—"}</span>${t.closed ? "" : bar(t)}${bd ? `<span class="bds">${bd}</span>` : ""}</a>`;
+  };
+  const by = k => st.balls[k].map(T).sort((a, b) => b.updated.localeCompare(a.updated));
+  const sec = k => { const list = by(k); return list.length ? `<div class="sh${k === "you" ? " warm" : ""}"><span>${k === "you" ? `等你 ${n} 件 · ${list.length} 个任务` : `${BALL[k]} · ${list.length} 个任务`}</span></div>${list.map(row).join("")}` : ""; };
+  const so = folds.get("side") ?? false;
+  const mini = (k, label, num, cls) => `<button class="${cls}${num ? " hot" : ""}" data-fltgo="${k}" title="到总览只看这些"><b>${num}</b><small>${label}</small></button>`;
+  return `<a class="sall${r.page === "now" ? " cur" : ""}" href="#/">总览<span>没关的任务 ${st.open}</span></a>`
+    + `<div class="mini">${mini("you", "等你", n, "w")}${mini("blocked", "卡住", st.blocked.length, "r")}${mini("none", "没人推", st.balls.none.length, "")}${mini("today", "今天交付", st.today.length, "c")}</div>`
+    + BALLS.map(sec).join("")
+    + `<div class="sh"><span>已交付 · ${st.shut} 个任务</span><button data-fold="side" aria-expanded="${so}">${so ? "收起" : "展开"}</button></div>${so ? shut().map(row).join("") : ""}`;
 }
-
-// ---------- 任务的相关文件 ----------
-// 文件由 /file?path=<相对数据目录的路径> 给出（服务端只认 lines/<任务>/ 下的任务材料）；#/f/<路径> 是看板里的阅读页
-const fileUrl = (p, dl) => DispatchPreview.file(p, dl ? "download" : "");
-const extOf = p => (/\.([^./]+)$/.exec(p)?.[1] ?? "").toLowerCase();
-const size = n => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
-// 产物：事项挂的（artifacts 字段，旧事项来源里写过的文件也并在里面）+ 任务目录里其他文件。事项抽屉和任务的「产物」页用同一套行
-const kindIcon = p => (extOf(p) || "file").slice(0, 4).toUpperCase();
-function artRow(a, meta = "") {
-  const main = a.url ? `<a class="u" href="${esc(a.url)}" target="_blank" rel="noreferrer">${esc(a.name)}</a>`
-    : a.path ? `<a class="u" href="#/f/${enc(a.path)}">${esc(a.name)}</a>`
-    : `<span class="muted" title="文件不在任务材料里或已被删除">${esc(a.ref)}</span>`;
-  const dl = a.path ? `<a class="dl" href="${fileUrl(a.path, true)}" title="下载">↓</a>` : "";
-  return `<li><span class="ic">${a.url ? "↗" : kindIcon(a.name)}</span>${main}${meta}${dl}</li>`;
-}
-const fileMeta = f => `<span class="muted mono">${size(f.size)} · ${when(f.mtime)}</span>`;
-const fileByPath = (t, p) => t.files.find(f => f.path === p);
-function artList(t, i) {
-  return `<ul class="files">${i.artifacts.map(a => artRow(a, a.path && fileByPath(t, a.path) ? fileMeta(fileByPath(t, a.path)) : "")).join("")}</ul>`;
-}
-function filesTab(t) {
-  const withArt = t.items.filter(i => i.artifacts.length);
-  const mine = new Set(t.items.flatMap(i => i.artifacts.map(a => a.path)).filter(Boolean));
-  const rest = t.files.filter(f => !mine.has(f.path));
-  if (!withArt.length && !rest.length) return `<p class="empty">这个任务还没有产物。负责 agent 用 tasktable_update 的 artifacts_add 把交付物挂在事项上，就会出现在这里。</p>`;
-  return withArt.map(i => `<div class="panel"><h3><button class="lk" data-open="${keyOf(t.name, i.id)}">${esc(i.id)} ${esc(i.title)}</button> ${statusTag(i)} <small class="muted mono">${i.artifacts.length}</small></h3>${artList(t, i)}</div>`).join("")
-    + (rest.length ? `<div class="panel"><h3>任务目录里的其他文件 <small class="muted mono">${rest.length}</small> <span class="muted" style="font-weight:400;font-size:12px">没挂在事项上，新的在前</span></h3><ul class="files">${rest.map(f => artRow({ name: f.name, path: f.path }, fileMeta(f))).join("")}</ul></div>` : "");
-}
-// 事项文字里的数据目录路径变成链接（服务端已认出的才变）
-function pathLinks(s) {
-  const known = new Map();
-  for (const t of everyTask(data)) for (const f of t.files) known.set(f.path, f);
-  return esc(s).replace(/(?:~\/|\/|(?<![\w./-])lines\/)[^\s"'`，,；;。、）)」<>|&]+/g, m => {
-    const ref = m.replace(/[.:]+$/, "");
-    const hit = [...known.keys()].find(p => ref === p || ref.endsWith(`/${p}`));
-    return hit ? `<a class="u" href="#/f/${enc(hit)}">${ref}</a>${m.slice(ref.length)}` : m;
-  }).replace(/https?:\/\/[^\s<]+/g, u => `<a class="u" href="${u}" target="_blank" rel="noreferrer">${u}</a>`);
-}
-function fileHeader(p) {
-  const owner = everyTask(data).find(t => t.files.some(f => f.path === p));
-  const from = owner ? owner.items.filter(i => i.artifacts.some(a => a.path === p)) : [];
-  return `<div class="top"><div class="eyebrow"><a href="#/">总览</a>${owner ? ` / <a href="#/t/${enc(owner.name)}/artifacts">${esc(owner.name)} · 产物</a>` : ""}${from.map(i => ` / <button class="lk" data-open="${keyOf(owner.name, i.id)}">${esc(i.id)} ${esc(cut(i.title, 24))}</button>`).join("")}</div>
-    <div class="phead"><div><h1 class="mono" style="font-size:20px">${esc(p.split("/").pop())}</h1><p class="sub mono">${esc(p)}</p></div>
-    <div class="pact"><a class="btn" href="${DispatchPreview.page(p)}" target="_blank" rel="noopener">新标签打开</a><a class="btn" href="${fileUrl(p, true)}">下载</a></div></div></div>`;
-}
-const askFor = a => (a.item && a.itemTitle ? `<button class="lk" data-open="${keyOf(a.line, a.item)}" title="在抽屉里看这个事项">对应事项：${esc(a.item)} ${esc(cut(a.itemTitle, 40))}</button>` : `<a href="#/t/${enc(a.line)}">${esc(a.line)}</a>`);
-const byWho = a => (a.by === "operator" ? "你答复" : a.by ? `${esc(a.by)} 关闭` : "已关闭");
-function askCard(a) {
-  const closed = a.state === "closed";
-  const ans = closed ? `<div class="ans"><span class="by">${byWho(a)} · ${when(a.closed)}</span>${a.outcome ? esc(a.outcome) : '<span class="muted">（没写答复）</span>'}</div>` : "";
-  const meta = `<span class="am"><span>#${a.n}${closed ? "" : " · 回复时用这个编号"}</span><span>提出于 ${when(a.opened)}</span>${askFor(a)}${a.item && a.itemTitle ? `<a href="#/t/${enc(a.line)}">${esc(a.line)}</a>` : ""}${a.detail ? '<span class="go"></span>' : ""}</span>`;
-  const opts = (a.options ?? []).map(o => `<li${o.option === a.recommend ? ' class="rec"' : ""}><b>${esc(o.option)}</b> → ${esc(o.consequence)}${o.option === a.recommend ? " <span class=\"tag\">推荐</span>" : ""}</li>`).join("");
-  const fields = (a.background ? `<span class="abg">背景：${esc(a.background)}</span>` : "") + (opts ? `<ul class="aop">${opts}</ul>` : "") + (a.recommend ? `<span class="arec">推荐：${esc(a.recommend)}${a.why ? `（${esc(a.why)}）` : ""}</span>` : "");
-  const head = `<span class="aq">${esc(a.text)}</span>${fields}${meta}`;
-  const cls = closed ? "ask closed" : "ask";
-  if (!a.detail) return `<div class="${cls}" data-scroll-ask="${a.n}"><div class="ah">${head}</div>${ans}</div>`;
-  const open = gopen.has(`ask${a.n}`) ? gopen.get(`ask${a.n}`) : !closed;
-  return `<details class="${cls}" data-scroll-ask="${a.n}" data-g="ask${a.n}"${open ? " open" : ""}><summary>${head}</summary>${ans}<div class="ask-body">${md(a.detail, a.line)}</div></details>`;
-}
-// 待定栏：和 omp 输入框上方的卡片同源，按任务合并
-const pendingBlock = groups => {
-  const n = groups.reduce((s, g) => s + g.asks.length, 0);
-  if (!n) return "";
-  return `<section class="grp pri k-ask pending"><div class="gh"><h2>待定</h2><span class="ct">${n}</span><span class="hn">回复「编号 选项」即可；和 omp 输入框上方的卡片同一份</span></div>${groups.map(g => `<div class="pg"><h3><a href="#/t/${enc(g.task)}">${esc(g.task)}</a>${g.title ? ` <span class="muted">${esc(g.title)}</span>` : ""}<span class="ct">${g.asks.length}</span></h3><div class="asks">${g.asks.map(askCard).join("")}</div></div>`).join("")}</section>`;
-};
-const answeredBlock = list => {
-  if (!list.length) return "";
-  const open = gopen.has("answered") ? gopen.get("answered") : true;
-  return `<details class="grp sec" data-g="answered"${open ? " open" : ""}><summary><div class="gh"><h2>最近已答</h2><span class="ct">${list.length}</span><span class="hn">找不到的问题在这里；任务页「提问」标签有全部</span></div></summary><div class="asks">${list.map(askCard).join("")}</div></details>`;
-};
 
 // ---------- 总览 ----------
-const doneCount = d => everyItem(d).filter(i => !isOpen(i)).length;
-const VIEWS = [["all", "全部"], ["ask", "待决定"], ["you", "等你"], ["blocked", "卡住"], ["chase", "今天该催"], ["waiting", "等别人"], ["review", "待审查"], ["active", "进行中"], ["done", "已完成"]];
-function viewCount(v, items) {
-  return v === "done" ? doneCount(data) : v === "all" ? items.length : v === "ask" ? data.asks.length : v === "chase" ? items.filter(due).length : items.filter(i => i.kind === v).length;
+function askTicket(t, a) {
+  const it = a.item && t.items.find(i => i.id === a.item);
+  const read = it ? it.artifacts.filter(x => x.path || x.url).slice(0, 3) : [];
+  const opts = (a.options ?? []).map(o => {
+    const cmd = `${a.n} ${o.option}`.trim();
+    return `<li class="${o.option === a.recommend ? "rec" : ""}"><button class="optb" data-copy="${esc(cmd)}" title="点击复制「${esc(cmd)}」"><b>${esc(o.option)}</b> → ${esc(o.consequence)}${o.option === a.recommend ? "（推荐）" : ""}</button></li>`;
+  }).join("");
+  const text = reply(a);
+  return `<article class="tk" data-scroll-ask="${a.n}"><div class="q"><b>${esc(a.text)}</b><span>#${a.n} · 拍板 · ${ago(a.opened)}</span></div>
+    ${it ? `<div class="ln"><i>关于</i> <button class="lk" data-item="${enc(t.name)}/${enc(it.id)}">${esc(it.id)} ${esc(it.title)}</button></div>` : ""}
+    ${read.length ? `<div class="ln"><i>先看</i> ${read.map(x => fileLink(x)).join("　")}${it.artifacts.length > read.length ? ` <i>等 ${it.artifacts.length} 份</i>` : ""}</div>` : ""}
+    ${a.background ? `<div class="ln"><i>背景</i> ${esc(a.background)}</div>` : ""}${opts ? `<ul class="opts">${opts}</ul>` : ""}
+    ${a.recommend && a.why ? `<div class="ln"><i>推荐理由</i> ${esc(a.why)}</div>` : ""}
+    <div class="act"><button class="btn" data-copy="${esc(text)}">复制「${esc(text)}」</button>${opts ? `<span class="dim" style="font-size:12px">点击任意选项也可复制</span>` : ""}</div></article>`;
+}
+function itemTicket(t, i) {
+  const read = (i.artifacts ?? []).filter(x => x.path || x.url).slice(0, 3);
+  return `<article class="tk" data-scroll-item="${keyOf(t.name, i.id)}"><div class="q"><b>${esc(i.title)}</b><span>${esc(i.id)} · 动手 · ${ago(i.updated)}</span></div>
+    ${i.next ? `<div class="ln"><i>要你做的</i> ${esc(i.next)}</div>` : ""}
+    ${read.length ? `<div class="ln"><i>先看</i> ${read.map(x => fileLink(x)).join("　")}${i.artifacts.length > read.length ? ` <i>等 ${i.artifacts.length} 份</i>` : ""}</div>` : ""}
+    <div class="act"><button class="btn" data-item="${enc(t.name)}/${enc(i.id)}">看事项</button></div></article>`;
 }
 
-function homeTop(d) {
-  const s = d.summary, items = allItems(d).filter(isOpen);
-  // 卡片：主数字是事项数（要你动手的量），上一行小字写它们分属几个任务；「x 个任务的 x 个事项」
-  const tile = (v, c, label, desc, k, unit = "事项") => `<button class="tile k-${k}${c.items ? " hot" : ""}${view === v ? " on" : ""}${v === "ask" ? " ask" : ""}" data-view="${v}"><span class="lb">${label}</span><span class="of">${c.tasks} 个任务的</span><span class="n"><b>${c.items}</b><i>个${unit}</i></span><span class="ds">${desc}</span></button>`;
-  const need = [s.asks && `${s.asks} 个待决定`, s.you && `${s.you} 项等你`, s.blocked && `${s.blocked} 项卡住`, s.chaseDue && `${s.chaseDue} 项该催`].filter(Boolean);
-  const bad = sick(d);
-  const tabs = [["todo", "待办", ""], ["map", "进度图", ""], ["tidy", "需要整理", d.tidy.length], ["feeds", "接收与分拣", bad.length || ""], ["log", "动态与已关闭", ""]];
-  return `<div class="top">
-    <div class="eyebrow">${esc(d.today)} · 总览</div>
-    <h1>${need.length ? `现在要你动手：${need.join("、")}` : "现在没有要你动手的事"}</h1>
-    <p class="sub">${s.tasks} 个任务在跑，${s.items} 项未关闭；等别人 <b>${s.waiting}</b>，待审查 <b>${s.review}</b>，进行中 <b>${items.filter(i => i.kind === "active").length}</b></p>
-    ${bad.length ? `<p class="warn">⚠ 接收程序${bad.map(h => `「${esc(h.label)}」上次成功 ${ago(h.ok_at)}（预期每 ${every(h.every_s)}）`).join("，")}：这段时间的外部消息可能没进来。<a class="u" href="#/feeds">看接收与分拣 →</a></p>` : ""}
-    <div class="focus">
-      ${tile("ask", s.cards.ask, "待我决定", "问题等你拍板", "ask", "提问")}
-      ${tile("you", s.cards.you, "等我", "事项在等你", "you")}
-      ${tile("blocked", s.cards.blocked, "卡住", "没人能往下走", "blocked")}
-      ${tile("chase", s.cards.chase, "今天该催", "催办日已到", "chase")}
-      ${tile("done", s.cards.done, "已完成", `${closedTasks(d).length} 个任务已关闭 · 点开回看`, "done")}
-    </div>
-    <nav class="tabs">${tabs.map(([k, n, c]) => `<a href="#/${k === "todo" ? "" : k}" class="${rt.tab === k ? "cur" : ""}${k === "feeds" && c ? " al" : ""}">${n}${c !== "" ? `<small>${c}</small>` : ""}</a>`).join("")}</nav></div>`;
-}
-
-// 已完成：关闭的任务（点进去是只读存档）和所有已完成、已取消的事项，新的在前，按任务分组
-function homeDone(d) {
-  const closedItems = everyItem(d).filter(i => !isOpen(i)).sort((a, b) => b.updated.localeCompare(a.updated));
-  const tasks = closedTasks(d).map(t => `<a class="dtask" href="#/t/${enc(t.name)}"><span class="nm">${esc(t.name)}</span><span class="ti">${esc(t.title || "")}</span><span class="muted mono">${esc(t.status)} · ${when(t.updated)} · ${t.items.length} 项${artCount(t) ? ` · 产物 ${artCount(t)}` : ""}</span></a>`).join("");
-  const by = new Map();
-  for (const i of closedItems) (by.get(i.task) ?? by.set(i.task, []).get(i.task)).push(i);
-  return `<section class="grp"><div class="gh"><h2>已关闭的任务</h2><span class="ct">${closedTasks(d).length}</span><span class="hn">完成或取消；进去看事项、产物和时间线</span></div>${tasks || '<p class="empty">还没有关闭的任务</p>'}</section>`
-    + `<section class="grp"><div class="gh"><h2>已完成和取消的事项</h2><span class="ct">${closedItems.length}</span><span class="hn">点一行看详情和产物</span></div>${[...by].map(([n, l]) => `<details class="tg-grp" ${gopen.get(`d:${n}`) ?? l.length <= 6 ? "open" : ""} data-g="d:${esc(n)}"><summary><a href="#/t/${enc(n)}">${esc(n)}</a> <small class="muted">${l.length}</small></summary>${l.map(i => row(i, { task: false })).join("")}</details>`).join("") || '<p class="empty">还没有关闭的事项</p>'}</section>`;
-}
-
-function homeTodo(d) {
-  const items = q ? everyItem(d) : allItems(d);
-  const open = allItems(d).filter(isOpen);
-  const chips = `<div class="bar">${VIEWS.map(([v, n]) => `<button class="f${view === v ? " on" : ""}" data-view="${v}">${n}<small>${viewCount(v, open)}</small></button>`).join("")}${q ? `<button class="f clear" data-act="clearq">搜索「${esc(q)}」× </button>` : ""}</div>`;
-  if (q) {
-    const r = items.filter(hit).sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)) || byUrgency(a, b));
-    return chips + (r.length ? `<section class="grp"><div class="gh"><h2>搜索结果</h2><span class="ct">${r.length}</span><span class="hn">含已关闭事项</span></div>${r.map(i => row(i)).join("")}</section>` : `<p class="empty">没有匹配「${esc(q)}」的事项</p>`);
+function stepOf(t, b) {
+  const tag = (s, strong) => `<span class="tagl${strong ? " strong" : ""}">${esc(s)}</span>`;
+  const stale = t.unrecorded ? tag("交回后没记账") : "";
+  if (b === "us") {
+    const i = ["blocked", "review", "active"].map(k => t.items.find(x => x.kind === k)).find(Boolean);
+    if (!i) return "";
+    const extra = i.kind === "review" ? tag(`第 ${i.rounds[0] + 1} 轮审查${i.rounds[1] ? `，前面 ${i.rounds[1]} 次不过` : ""}`, i.rounds[1] >= 2) : i.kind === "blocked" ? tag("卡住", true) : "";
+    return `${g(i.kind)} ${esc(i.id)} ${esc(i.title)}${extra}${stale}<small>${esc(i.next ?? "")}</small>`;
   }
-  if (view === "done") return chips + homeDone(d);
-  if (view === "ask") return chips + (d.asks.length ? pendingBlock(d.pending) : `<p class="empty">没有待决定的问题</p>`) + answeredBlock(d.answered);
-  if (view !== "all") {
-    const list = view === "chase" ? open.filter(due).sort(byUrgency) : open.filter(i => i.kind === view).sort(byUrgency);
-    return chips + (list.length ? `<section class="grp">${list.map(i => row(i)).join("")}</section>` : `<p class="empty">这一类现在没有事项<button class="f" data-view="all">看全部</button></p>`) + answeredBlock(d.answered);
+  if (b === "them") {
+    const w = t.items.filter(i => i.kind === "waiting").sort((a, c) => (a.chase ?? "9").localeCompare(c.chase ?? "9"));
+    const i = w[0], blind = data.monitors.tasks[t.name]?.watch.filter(x => x.observed === false).length ?? 0;
+    if (!i) return "";
+    return `${g("waiting")} ${esc(i.id)} ${esc(i.title)}${w.length > 1 ? tag(`另有 ${w.length - 1} 项也在等`) : ""}${i.chase ? tag(due(i) ? `催办日 ${i.chase.slice(5)} 已到` : `${i.chase.slice(5)} 催`, due(i)) : ""}${stale}
+      <small>等 ${esc(i.waitingOn || "（没写等谁）")}${blind ? `　·　登记的 ${blind} 个外部链接没有程序盯，回复不会自动送达` : ""}</small>`;
   }
-  const used = new Set();
-  const take = p => open.filter(i => !used.has(i) && p(i)).map(i => (used.add(i), i));
-  const blocked = take(i => i.kind === "blocked"), you = take(i => i.kind === "you"), chase = take(due).sort(byUrgency);
-  const review = take(i => i.kind === "review"), waiting = take(i => i.kind === "waiting").sort(byUrgency), parked = take(i => i.kind === "parked"), active = take(() => true);
-  return chips + pendingBlock(d.pending) + answeredBlock(d.answered)
-    + group("blocked", "blocked", "卡住", "不动就一直卡着", blocked, { pri: true })
-    + group("you", "you", "等我", "只有你能往下推", you.sort(byUrgency), { pri: true, status: false })
-    + group("chase", "chase", "今天该催", "催办日已到，等别人的事", chase, { pri: true, rowK: "chase" })
-    + group("review", "review", "待审查", "", review, { open: true })
-    + group("waiting", "waiting", "等别人", "催办日未到", waiting, { status: true })
-    + group("active", "active", "进行中", "", active, { status: false })
-    + group("parked", "parked", "搁置", "有意放着，不在等谁", parked, { status: true })
-    + (!blocked.length && !you.length && !chase.length && !d.asks.length ? `<p class="empty">没有要你动手的事，其余事项都在自己的节奏里。</p>` : "");
+  if (!t.items.length) { const w = predsT(t).filter(p => !p.closed); return `<span class="dim">已立项，还没开工</span>${w.length ? tag(`排在 ${w.map(p => labelOf(p)).join("、")} 之后`) : ""}<small>立项于 ${hm(t.born)}，到现在没有事项</small>`; }
+  const p = t.items.find(i => i.kind === "parked");
+  if (p) return `${g("parked")} ${esc(p.id)} ${esc(p.title)}${due(p) ? tag(`催办日 ${p.chase.slice(5)} 已到`, true) : ""}${(n => (n.startsWith("搁置 · ") ? tag(n.slice(5)) : ""))(rowNote({ type: "i", t, i: p })[0])}${stale}<small>搁置：${esc(p.next ?? p.status)}</small>`;
+  return `<span class="dim">事项都关了，任务还没记完成</span>${stale}<small>等主会话验收后记完成，或继续加事项</small>`;
+}
+const ledgerRow = (t, b) => `<div class="row" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
+  <span class="st">${stepOf(t, b)}${t.outputs.length ? `<span class="outs">正式产出　${t.outputs.map(o => outLink(o)).join("　")}</span>` : ""}</span><span class="pgc">${bar(t)}<small>${t.items.length ? `已关 ${shutN(t)}/${t.items.length}` : "没有事项"}</small></span><span class="age">${ago(t.updated)}</span></div>`;
+const shipRow = t => `<div class="srow" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
+  <span>${t.outputs.length ? t.outputs.map(o => `<div class="out"><span class="k">${esc(o.kind)}</span>${outLink(o)}</div>`).join("") : `<span class="miss">${noOutput(t)}</span>`}</span>
+  <span class="meta">${esc(t.status)} · ${hm(t.closedAt ?? t.updated).slice(6)}<br>${[rounds(t.rounds), t.reopens && `重开过 ${t.reopens} 次`, `过程产物 ${t.proc.length}`].filter(Boolean).join(" · ")}</span></div>`;
+
+const FLT = { you: "等你的事", blocked: "有事项卡住的任务", chase: "催办到期的任务", review: "有事项待审查的任务", us: "在做的任务", them: "等别人的任务", none: "没人推的任务", today: "今天交付的任务" };
+function moreOn(t) {
+  const { blocked, chase } = data.stats;
+  const refs = new Set(blocked.filter(r => r.task === t.name).map(r => r.id));
+  for (const { task, id } of chase) if (task === t.name && t.items.find(i => i.id === id)?.kind !== "you") refs.add(id);
+  return t.items.filter(i => refs.has(i.id));
+}
+function pageNow() {
+  const st = data.stats, { n, asks: na, items: ni, oldest } = st.you;
+  const { balls } = st;
+  const filtered = st[flt];
+  const hit = t => !flt || flt === t.ball || (Array.isArray(filtered) && filtered.some(ref => ref.task === t.name));
+  const groups = st.you.tasks.map(m => ({ t: T(m.task), ids: m })).filter(({ t }) => hit(t));
+  const by = k => balls[k].map(T).filter(hit).sort((a, b) => b.updated.localeCompare(a.updated));
+  const us = by("us"), them = by("them"), none = by("none");
+  const td = !flt || flt === "today" ? st.today.map(T) : [];
+  const names = l => [...new Set(l.map(x => labelOf(T(x.task)) || x.task))].join("、");
+  // 主块：等你。全屏唯一实心暖色焦点，压薄高度让待处理票留在首屏
+  const calm = [balls.us.length && `${balls.us.length} 个在做`, balls.them.length && `${balls.them.length} 个等别人`, balls.none.length && `${balls.none.length} 个没人推`].filter(Boolean).join("，");
+  const hero = `<section class="hero${n ? " lit" : ""}${flt === "you" ? " on" : ""}"${n ? ` data-flt="you" title="点一下只看等你的事"` : ""}>
+    <div class="hn"><small>等你</small><b>${n}</b><i>件</i></div>
+    <div>${n ? `<h1>${na && ni ? `${na} 件拍板，${ni} 件动手` : na ? `${na} 件拍板` : `${ni} 件动手`}</h1>
+      <p>最久等了 ${ago(oldest).replace("前", "")}</p>
+      <div class="hc">${st.you.tasks.map(({ task }) => `<button data-jump="g-${enc(task)}" title="${esc(task)}">${esc(cut(labelOf(T(task)), 16))}<b>${T(task).mine.n}</b></button>`).join("")}</div>`
+    : `<h1>没有等你的事</h1><p>${calm ? `${calm}。` : "没有没关的任务。"}${st.chase.length ? `另有 ${st.chase.length} 项催办到期，归主会话催。` : ""}</p>`}</div></section>`;
+  const tile = (k, label, num, unit, sub, cls) => `<button class="tile${num ? ` hot ${cls}` : ""}${flt === k ? " on" : ""}" data-flt="${k}" title="点一下只看这些"><span class="lb">${label}</span><span class="n"><b>${num}</b><i>${unit}</i></span><span class="ds">${esc(sub)}</span></button>`;
+  const tiles = tile("blocked", "卡住", st.blocked.length, "项", st.blocked.length ? `在 ${names(st.blocked)}` : "无阻塞", "red")
+    + tile("chase", "催办到期", st.chase.length, "项", st.chase.length ? `归主会话催` : "无到期", "")
+    + tile("none", "没人推", balls.none.length, "个", balls.none.length ? "未开工 / 搁置 / 等收尾" : "都在推进", "")
+    + tile("today", "今天交付", st.today.length, "个", `累计 ${st.shut} 个`, "cold");
+  const sn = (k, label, num, unit = "个") => `<button class="sn${num ? "" : " zero"}${flt === k ? " on" : ""}" data-flt="${k}">${label}<b>${num}</b>${unit}</button>`;
+  const strip = `<div class="strip">${holdChips(true, true)}<div class="strip-meta">${sn("review", "待审查", st.review.length, "项")}${st.odd.length ? `<button class="sn" data-jump="odd">账面整理<b>${st.odd.length}</b>处</button>` : ""}<a class="lk" href="#/map">进度图 →</a></div></div>`;
+  const band = (k, title, num, unit, sub, body) => `<section class="band b-${k}"><div class="gut"><b>${title}</b><span class="n">${num}<span class="u">${unit}</span></span><small>${sub}</small></div><div>${body}</div></section>`;
+  const gn = flt && flt !== "you" ? groups.reduce((s, { t }) => s + t.mine.n, 0) : n;
+  const oo = folds.get("odd") ?? false, fo = folds.get("foot") ?? false;
+  const ans = data.answered.filter(a => a.by === "operator");
+  const shown = groups.length + us.length + them.length + none.length + td.length;
+  return `<div class="eye">${esc(data.today)} · 总览 · 数据截至 ${hm(data.generated)}</div>
+    <div class="top">${hero}<div class="tiles">${tiles}</div></div>${flt ? "" : strip}
+    ${flt ? `<div class="fnote"><span>只看：<b>${FLT[flt]}</b>${shown ? "" : "　现在没有"}</span><button class="btn" data-flt="">看全部</button></div>` : ""}
+    ${groups.length ? band("you", "等你", gn, "件", `${groups.length} 个任务`, groups.map(({ t, ids }) => { const m = mineOf(t, ids), more = moreOn(t); return `<div class="grp" id="g-${enc(t.name)}"><div class="gh"><a href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${codeOf(t) ? `<span class="mono">${esc(codeOf(t))}</span>` : ""}${t.closed ? "<span>·　任务已关闭</span>" : ""}</div>${more.length ? `<div style="font-size:13px;color:var(--text2);margin:0 0 6px">这个任务另有：${more.map(i => `<button class="lk" data-item="${enc(t.name)}/${enc(i.id)}">${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</button>（${i.kind === "blocked" ? "卡住" : "催办日已到"}）`).join("　")}</div>` : ""}${m.asks.map(a => askTicket(t, a)).join("")}${m.items.map(i => itemTicket(t, i)).join("")}</div>`; }).join("")) : ""}
+    ${us.length ? band("us", "在做", us.length, "个任务", "负责 agent、审查者或主会话在推", us.map(t => ledgerRow(t, "us")).join("")) : ""}
+    ${them.length ? band("them", "等别人", them.length, "个任务", "催办归主会话；到期没提，你说一声", them.map(t => ledgerRow(t, "them")).join("")) : ""}
+    ${none.length ? band("none", "没人推", none.length, "个任务", "没开工、搁置，或等记完成", none.map(t => ledgerRow(t, "none")).join("")) : ""}
+    ${td.length ? band("today", "今天交付", td.length, "个任务", `<a class="lk" href="#/done">交付页看全部 ${st.shut} 个</a>`, td.map(shipRow).join("")) : ""}
+    ${st.odd.length && !flt ? `<details class="odd" id="odd" data-fold="odd"${oo ? " open" : ""}><summary>账面有 ${st.odd.length} 处要主会话整理（不算你的待办）</summary><ul>${st.odd.map(({ task, text }) => `<li><a class="lk" href="${taskHref(task)}">${esc(labelOf(T(task)) || task)}</a>　${esc(text)}</li>`).join("")}</ul></details>` : ""}
+    ${flt ? "" : `<div class="foot"><section><h2>最近你答的<small>${ans.length}</small></h2>${ans.slice(0, fo ? 30 : 4).map(a => `<div class="fr"${T(a.line) ? ` data-go="${enc(a.line)}" data-totab="asks" tabindex="0"` : ""}><span class="w">${hm(a.closed)}</span><span><b>#${a.n} ${esc(a.text)}</b><em>→ ${esc(a.outcome)}　·　${esc(labelOf(T(a.line)) || a.line)}</em></span></div>`).join("") || `<p class="quiet">还没有。</p>`}</section>
+      <section><h2>最近远端写入<small>${data.actions.length}</small></h2>${data.actions.slice(0, fo ? 30 : 4).map(x => `<div class="fr"${x.line && T(x.line) ? ` data-go="${enc(x.line)}" tabindex="0"` : ""}><span class="w">${hm(x.ts)}</span><span><b>${esc(evText(x))}</b><em>${esc(x.line ? (labelOf(T(x.line)) || x.line) : "主会话")}</em></span></div>`).join("") || `<p class="quiet">还没有。</p>`}</section></div>
+      ${Math.max(ans.length, data.actions.length) > 4 ? `<button class="foldb" data-fold="foot" aria-expanded="${fo}">${fo ? "只看最近 4 条" : "展开全部"}</button>` : ""}`}`;
 }
 
-// 需要整理：按子类分组，每条写明该怎么处理。等你、催办已过不在这里（在「等我」「今天该催」）
-const TIDY_ORDER = [["badState", "旧写法认不出状态，看板只能按字面猜"], ["waitingGap", "没写清等谁、哪天再看，到期也没人催"], ["idle", "3 天以上没更新"]];
-function homeTidy(d) {
-  if (!d.tidy.length) return `<p class="empty">没有需要整理的事项</p>`;
-  return `<p class="sub" style="margin:0 0 12px">要负责 agent 补写的事项，按问题分组；「怎么处理」一栏就是要它做的。点一行看详情。</p>`
-    + TIDY_ORDER.map(([k, hint]) => {
-      const l = d.tidy.filter(i => i.tidyKind === k);
-      if (!l.length) return "";
-      return `<section class="grp"><div class="gh"><h2>${esc(l[0].tidyLabel)}</h2><span class="ct">${l.length}</span><span class="hn">${esc(hint)}</span></div>
-        <div class="panel" style="padding:4px 8px"><table class="t"><tr><th>任务</th><th>#</th><th>事项</th><th>现在写的</th><th>问题</th><th>怎么处理</th><th>最后更新</th></tr>${l.map(i => `<tr data-open="${keyOf(i.task, i.id)}"><td class="mono">${esc(i.task)}</td><td class="mono">${esc(i.id)}</td><td>${esc(i.title)}</td><td>${esc(i.status)}</td><td>${i.reasons.map(r => tag("k-chase", r)).join(" ")}</td><td>${esc(i.fix)}</td><td class="mono muted">${when(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}</td></tr>`).join("")}</table></div></section>`;
-    }).join("");
+// ---------- 进度图：时间线、谁排在谁后面、卡在谁手里 ----------
+let hold = null, nextHold = null, mapShut = false, mapDone = false;
+const nodeItem = (t, ref) => { const slash = ref.lastIndexOf("/"); const [a, b] = slash < 0 ? [t.name, ref] : [ref.slice(0, slash), ref.slice(slash + 1)]; const tt = T(a), i = tt?.items.find(x => x.id === b); return i ? { t: tt, i } : null; };
+const predsI = (t, i) => (i.after ?? []).map(r => nodeItem(t, r)).filter(Boolean);
+const predsT = t => (t.after ?? []).map(T).filter(Boolean);
+const topo = (list, preds) => { const out = [], left = [...list]; while (left.length) { const k = left.findIndex(x => preds(x).every(p => !left.includes(p))); out.push(...left.splice(Math.max(k, 0), 1)); } return out; };
+const askOn = (t, i) => t.askLog.find(a => a.state === "open" && a.item === i.id);
+function holdChips(go, skipYou = false) {
+  const st = data.stats, h = st.holds, at = go ? "data-holdgo" : "data-hold";
+  const chip = (key, cls, html) => `<button class="hd ${cls}${!go && hold === key ? " on" : ""}" ${at}="${esc(key)}" title="${go ? "到进度图，只亮出这些线" : "只亮出这些线；再点一次恢复"}">${html}</button>`;
+  const tail = o => (o?.v ? `<i>压着 ${o.v} 条</i>` : "");
+  const list = [!skipYou && st.you.n ? chip("你", "w", `你<b>${st.you.n}</b>件${tail(h.you)}`) : "", ...h.others.map(o => chip(o.name, o.name === "卡住" ? "r" : "", `${esc(o.name)}<b>${o.d}</b>项${tail(o)}`)), h.idle ? chip("-", "", `没人挡也没人推<b>${h.idle}</b>条`) : ""].filter(Boolean);
+  return `<div class="holds"><span>卡在谁手里</span>${list.join("") || `<span class="dim">暂无外部卡点</span>`}${go && !skipYou ? `<a class="lk" href="#/map" style="margin-left:auto">进度图 →</a>` : ""}</div>`;
+}
+function mapRows(o = {}) {
+  let ts = o.only ? [T(o.only)].filter(Boolean) : data.tasks.filter(t => t.live || (t.closed && !t.daily && (mapDone || t.mine.n)));
+  const rank = t => (t.closed ? 9 : BALLS.indexOf(t.ball));
+  ts.sort((a, b) => rank(a) - rank(b) || (b.closedAt ?? b.updated).localeCompare(a.closedAt ?? a.updated));
+  ts = topo(ts, predsT);
+  const rows = [];
+  for (const t of ts) {
+    rows.push({ type: "t", t, key: t.name });
+    let is = t.items.filter(i => o.shut || mapShut || isOpen(i)).sort((a, b) => a.segs[0][0].localeCompare(b.segs[0][0]));
+    is = topo(is, i => predsI(t, i).map(p => p.i));
+    for (const i of is) rows.push({ type: "i", t, i, key: `${t.name}/${i.id}` });
+    for (const a of pick(t.mine.asks, t.askLog, "n").filter(a => !a.item)) rows.push({ type: "a", t, a, key: `${t.name}/#${a.n}` });
+  }
+  return rows;
+}
+const rowHeld = (r, name) => r.type === "a" ? name === "你" : r.type === "t" ? r.t.hold.includes(name) : r.i.hold.d.includes(name) || r.i.hold.v.includes(name);
+const rowIdle = r => r.type === "t" ? r.t.idle : r.type === "i" && r.i.idle;
+// 每行右边那句话：现在停在哪、卡在谁手里
+function rowNote(r) {
+  const t = r.t;
+  if (r.type === "a") return [`等你拍板 · ${ago(r.a.opened)}`, "warm"];
+  if (r.type === "t") {
+    if (t.closed) return [`${t.status} · ${hm(t.closedAt ?? t.updated)}`, ""];
+    const m = t.mine, b = t.ball;
+    if (!t.items.length && !m.n) { const w = predsT(t).filter(p => !p.closed); const hs = t.hold; return w.length ? [`排在 ${w.map(p => p.name).join("、")} 之后${hs.length ? `，卡在 ${hs.join("、")}` : ""}`, ""] : t.idle ? ["没开工 · 前面没有挡着的", "hi"] : ["没开工", ""]; }
+    const hs = t.hold.filter(x => x !== "你");
+    return b === "you" ? [`等你 ${m.n} 件`, "warm"] : b === "them" && hs.length ? [`等 ${hs.join("、")}`, ""] : [BALL[b], ""];
+  }
+  const i = r.i, h = i.hold, a = askOn(t, i);
+  if (!isOpen(i)) return [`${L[i.kind]} · ${hm(i.segs.at(-1)[0])}`, ""];
+  if (h.d.includes("你")) return [a ? `等你拍板 #${a.n}` : "等你动手", "warm"];
+  if (i.kind === "you") return ["你已答，等负责 agent 改状态", ""];
+  if (i.kind === "waiting") return [`等 ${h.d.join("、")}${i.chase ? ` · ${due(i) ? "催办日已到" : `${i.chase.slice(5)} 催`}` : ""}`, due(i) ? "hi" : ""];
+  if (i.kind === "blocked") return ["卡住", "red"];
+  if (i.kind === "review") return [`待审查 · 第 ${i.rounds[0] + 1} 轮`, ""];
+  if (i.kind === "active") return ["进行中", ""];
+  const ps = predsI(t, i), w = ps.filter(p => isOpen(p.i));
+  if (w.length) return [`搁置 · 排在 ${w.map(p => (p.t === t ? p.i.id : `${p.t.name} ${p.i.id}`)).join("、")} 之后${h.v.length ? `，卡在 ${h.v.join("、")}` : ""}`, ""];
+  return i.idle && ps.length ? ["搁置 · 前面的都完成了，可以接着做", "hi"] : ["搁置", ""];
+}
+function mapSvg(rows, W, taskOnly) {
+  const now = +asOf(), LW = 276, GW = 40, SW = 296, GAPW = 54, DAYW = 46, TOP = 48, X0 = LW + GW;
+  const dn = s => Date.UTC(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10)) / 864e5, d0 = dn(data.today);
+  const nDays = Math.min(8, Math.max(3, ...rows.filter(r => r.type === "i" && isOpen(r.i) && r.i.chase).map(r => dn(r.i.chase) - d0 + 1)));
+  const fit = (s, px, fs = 12.5) => { let w = 0, k = 0; const cs = [...String(s ?? "")]; for (const ch of cs) { w += ch.charCodeAt(0) > 255 ? fs : fs * .58; if (w > px) return cs.slice(0, k).join("") + "…"; k++; } return cs.join(""); };
+  const hhmm = v => new Date(v).toLocaleString("sv-SE").slice(11, 16), mdhm = v => new Date(v).toLocaleString("sv-SE").slice(5, 16);
+  // 时间轴：只画有活动的时段，中间没活动的压成一条斜纹；「现在」右边按天画到最晚的催办日
+  const pts = [now];
+  for (const r of rows) { if (r.type === "t") pts.push(+new Date(r.t.born), +new Date(r.t.closedAt ?? r.t.born)); else if (r.type === "i") r.i.segs.forEach(s => pts.push(+new Date(s[0]))); else pts.push(+new Date(r.a.opened)); }
+  const cl = [];
+  for (const x of pts.filter(x => x <= now).sort((a, b) => a - b)) { const c = cl.at(-1); if (c && x - c.b <= 3 * 36e5) c.b = x; else cl.push({ a: x, b: x }); }
+  cl.forEach((c, k) => { c.a -= 3 * 6e4; if (k < cl.length - 1) c.b += 3 * 6e4; });
+  const PW = W - X0 - nDays * DAYW - SW - GAPW * (cl.length - 1), MINW = 96, dur = cl.reduce((s, c) => s + (c.b - c.a), 0), free = Math.max(0, PW - MINW * cl.length);
+  let x = X0; for (const c of cl) { c.x = x; c.w = MINW + free * (c.b - c.a) / dur; x += c.w + GAPW; }
+  const NX = x - GAPW, SX = NX + nDays * DAYW + 12;
+  const X = ts => { const v = Math.min(+new Date(ts), now), c = cl.find(c => v <= c.b) ?? cl.at(-1); return v <= c.a ? c.x : c.x + (v - c.a) / (c.b - c.a) * c.w; };
+  const dayX = d => NX + (Math.min(nDays - 1, Math.max(0, dn(d) - d0)) + .5) * DAYW;
+  let y = TOP; for (const r of rows) { r.y = y; r.h = r.type === "t" ? 32 : 24; y += r.h; r.dim = !taskOnly && !!hold && !(hold === "-" ? rowIdle(r) : rowHeld(r, hold)); }
+  const width = Math.max(W, SX + SW), H = y + 6, out = [`<defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="6" stroke="rgba(148,178,216,.22)" stroke-width="2"/></pattern></defs>`];
+  cl.forEach((c, k) => {
+    const last = k === cl.length - 1;
+    out.push(`<rect x="${c.x}" y="${TOP - 8}" width="${c.w}" height="${H - TOP + 8}" class="clb"/>`);
+    if (!last || c.w > 200) out.push(`<text x="${c.x + 2}" y="14" class="ax">${mdhm(c.a)}${last ? " 起" : c.w > 130 ? `–${hhmm(c.b)}` : ""}</text>`);
+    const hrs = (c.b - c.a) / 36e5, step = 36e5 * Math.max(1, Math.ceil(50 / (c.w / hrs)));
+    for (let h = Math.ceil(c.a / step) * step; h < c.b; h += step) { const hx = X(h); if (hx - c.x < 20 || c.x + c.w - hx < 26) continue; out.push(`<line x1="${hx}" x2="${hx}" y1="${TOP - 8}" y2="${H}" class="tick"/><text x="${hx}" y="32" class="ax" text-anchor="middle">${hhmm(h)}</text>`); }
+    if (!last) { const g = cl[k + 1].a - c.b; out.push(`<rect x="${c.x + c.w}" y="${TOP - 8}" width="${GAPW}" height="${H - TOP + 8}" class="gapr"/><text x="${c.x + c.w + GAPW / 2}" y="32" class="ax" text-anchor="middle">隔 ${g >= 48 * 36e5 ? `${Math.round(g / 864e5)} 天` : `${Math.round(g / 36e5)} 小时`}</text>`); }
+  });
+  for (let k = 0; k < nDays; k++) { const dx = NX + k * DAYW; if (k) out.push(`<line x1="${dx}" x2="${dx}" y1="${TOP - 8}" y2="${H}" class="tick"/>`); out.push(`<text x="${dx + 5}" y="14" class="ax">${k ? new Date((d0 + k) * 864e5).toISOString().slice(5, 10) : "今天"}</text>`); }
+  out.push(`<line x1="${NX}" x2="${NX}" y1="20" y2="${H}" class="nowl"/><text x="${NX - 6}" y="14" class="ax hi" text-anchor="end">现在 ${hhmm(now)}</text>`);
+  // 谁排在谁后面：画在名字和时间轴之间
+  const at = new Map(rows.map(r => [r.key, r])), deps = [];
+  for (const r of rows) {
+    const ps = r.type === "i" ? predsI(r.t, r.i).map(p => [`${p.t.name}/${p.i.id}`, !isOpen(p.i)]) : r.type === "t" ? predsT(r.t).map(p => [p.name, p.closed]) : [];
+    for (const [k, ok] of ps) { const f = at.get(k); if (f) deps.push({ f, r, ok, a: Math.min(f.y, r.y), b: Math.max(f.y, r.y) }); }
+  }
+  deps.sort((p, q) => (p.b - p.a) - (q.b - q.a));
+  const lanes = [];
+  for (const d of deps) { let k = lanes.findIndex(l => l.every(o => o.b < d.a || o.a > d.b)); if (k < 0) k = lanes.push([]) - 1; lanes[k].push(d); d.x = X0 - 11 - k * 8; }
+  for (const r of rows) {
+    const t = r.t, cy = r.y + r.h / 2, [note, ncls] = rowNote(r);
+    const attr = r.type === "i" ? `data-item="${enc(t.name)}/${enc(r.i.id)}"` : `data-go="${enc(t.name)}"`;
+    let s = `<g class="mrow${r.dim ? " dimrow" : ""}${r.type === "i" && sel === keyOf(t.name, r.i.id) ? " selrow" : ""}" ${attr} tabindex="0"><rect class="hit" x="0" y="${r.y}" width="${width}" height="${r.h}"/>`;
+    if (r.type === "t") {
+      const x1 = X(t.born), x2 = t.closed ? X(t.closedAt ?? t.updated) : NX;
+      s += `<line x1="0" x2="${width}" y1="${r.y + .5}" y2="${r.y + .5}" class="msep"/><text x="8" y="${cy + 5}" class="tn">${esc(fit(labelOf(t), LW - 14, 13.5))}<title>${esc(codeOf(t) ? `${t.name} · ${t.title}` : t.name)}</title></text>`;
+      s += t.items.length ? `<rect x="${x1}" y="${cy - 1.5}" width="${Math.max(3, x2 - x1)}" height="3" class="tbar"/>` : `<rect x="${x1}" y="${cy - 4}" width="${Math.max(3, x2 - x1)}" height="8" rx="2" class="tbar none"/>`;
+    } else if (r.type === "i") {
+      const i = r.i;
+      s += `<text x="22" y="${cy + 4.5}" class="il"><tspan class="k-${i.kind}">${G[i.kind]}</tspan> ${esc(i.id)} ${esc(fit(i.title, LW - 62))}<title>${esc(i.title)}</title></text>`;
+      i.segs.forEach(([ts, k], n) => { const x1 = X(ts), nx = i.segs[n + 1], x2 = nx ? X(nx[0]) : isOpen(i) ? NX : x1; s += isOpen({ kind: k }) || nx ? `<rect x="${x1}" y="${cy - 4}" width="${Math.max(nx ? 1.5 : 3, x2 - x1)}" height="8" class="k-${k}"><title>${L[k]}　${mdhm(ts)}${nx ? ` → ${mdhm(nx[0])}` : " 起"}</title></rect>` : `<text x="${x1 + 3}" y="${cy + 4.5}" class="k-${k}">${G[k]}</text>`; });
+      if (isOpen(i) && i.chase) { const cx = dayX(i.chase); s += `<line x1="${NX + 2}" x2="${cx - 6}" y1="${cy}" y2="${cy}" class="chl"/><polygon points="${cx},${cy - 5.5} ${cx + 5.5},${cy} ${cx},${cy + 5.5} ${cx - 5.5},${cy}" class="chd${due(i) ? " due" : ""}"><title>催办日 ${esc(i.chase)}</title></polygon>`; }
+    } else s += `<text x="22" y="${cy + 4.5}" class="il"><tspan class="k-you">${G.you}</tspan> #${r.a.n} ${esc(fit(r.a.text, LW - 62))}<title>${esc(r.a.text)}</title></text><rect x="${X(r.a.opened)}" y="${cy - 4}" width="${Math.max(3, NX - X(r.a.opened))}" height="8" class="k-you"/>`;
+    out.push(`${s}<text x="${SX}" y="${cy + 4.5}" class="nt ${ncls}">${esc(fit(note, SW - 16))}<title>${esc(note)}</title></text></g>`);
+  }
+  for (const d of deps) {
+    const fy = d.f.y + d.f.h / 2, ty = d.r.y + d.r.h / 2, c = `${d.ok ? " ok" : ""}${d.f.dim && d.r.dim ? " dimrow" : ""}`;
+    out.push(`<path d="M${X0 - 3} ${fy}H${d.x}V${ty}H${X0 - 9}" class="dep${c}"/><circle cx="${X0 - 3}" cy="${fy}" r="2.2" class="deph${c}"/><polygon points="${X0 - 2},${ty} ${X0 - 9},${ty - 3.8} ${X0 - 9},${ty + 3.8}" class="deph${c}"/>`);
+  }
+  return `<svg width="${width}" height="${H}" viewBox="0 0 ${width} ${H}" role="group" aria-label="进度图">${out.join("")}</svg>`;
+}
+function mapBlock(o = {}) {
+  const rows = mapRows(o);
+  const opt = (k, on, label) => `<button class="chip${on ? " on" : ""}" data-mapopt="${k}">${label}</button>`, sw = (k, label) => `<span><i class="s-${k}"></i>${label}</span>`;
+  const opts = o.only ? "" : `${holdChips(false)}<div class="chips" style="margin-top:10px">${opt("shut", mapShut, "画出已关的事项")}${opt("done", mapDone, "画出已交付的任务")}</div>`;
+  if (!rows.length) return `${opts}<p class="quiet" style="margin-top:14px">没有没关的任务。</p>`;
+  return `${opts}<div class="map">${mapSvg(rows, Math.max(940, $("#main").clientWidth - 70), o.only)}</div>
+    <div class="mleg">${sw("you", "等你")}${sw("blocked", "卡住")}${sw("active", "进行中、待审查")}${sw("waiting", "等别人")}${sw("parked", "搁置")}${sw("shut", "已关")}<span>◇ 催办日（实心是已到）</span><span>●→ 排在它之后（虚线是前面的已经完成）</span><span>虚线框：还没开工</span><span>斜纹：中间没有活动，压缩了，不按比例</span></div>`;
+}
+function pageMap() {
+  const st = data.stats, h = st.holds;
+  const parts = [st.you.n && `<em>你 ${st.you.n} 件</em>`, ...h.others.slice(0, 3).map(o => `${esc(o.name)} ${o.d} 项`)].filter(Boolean);
+  return `<div class="eye">${esc(data.today)} · 进度图 · 数据截至 ${hm(data.generated)}</div><h1>${parts.length ? `卡在谁手里：${parts.join("，")}` : "现在没有卡在谁手里的事"}</h1>
+    ${mapBlock()}`;
 }
 
-function homeLog(d) {
-  return `<div class="two"><div class="panel"><h3>最近远端写入 <small class="muted mono">最多 30 条</small></h3><ul class="tl">${d.actions.map(a => `<li><span class="when">${when(a.ts)}</span><span><span class="muted">${esc(a.line ?? "—")}</span> ${esc(a.type ? `${a.type} ${a.target ?? ""}` : a.summary)}</span></li>`).join("") || "<li>（无）</li>"}</ul></div>
-    <div class="panel"><h3>已关闭任务 <small class="muted mono">${d.closed.length}</small></h3><ul class="tl">${d.closed.map(t => `<li><span class="when">${when(t.updated)}</span><span>${esc(t.name)} <span class="muted">${esc(t.title)} · ${esc(t.status)}</span></span></li>`).join("") || "<li>（无）</li>"}</ul></div></div>`;
+// ---------- 交付 ----------
+function pageDone() {
+  const all = shut(), miss = all.filter(t => t.lacksOutput), td = all.filter(t => data.stats.today.includes(t.name));
+  const list = shelf === "miss" ? miss : shelf === "today" ? td : all;
+  const total = data.stats.shut;
+  const groups = new Map();
+  for (const t of list) { const d = day(t.closedAt ?? t.updated); (groups.get(d) ?? groups.set(d, []).get(d)).push(t); }
+  const chip = (k, label, num) => `<button class="chip${shelf === k ? " on" : ""}" data-filter="${k}">${label}<small>${num}</small></button>`;
+  return `<div class="eye">${esc(data.today)} · 交付</div><h1>已交付 ${total} 个任务${td.length ? `，今天 ${td.length} 个` : ""}</h1>
+    <div class="chips">${chip("all", "全部", total)}${chip("today", "今天", td.length)}${chip("miss", "缺正式产出", miss.length)}</div>
+    ${[...groups].map(([d, l]) => `<section class="band"><div class="gut"><b class="mono" style="font-size:14px;letter-spacing:0">${d.slice(5)}</b><small>关闭 ${l.length} 个</small></div><div>${l.map(shipRow).join("")}</div></section>`).join("") || `<p class="quiet" style="margin-top:20px">${shelf === "today" ? "今天还没有任务记完成。" : shelf === "miss" ? "没有缺正式产出的任务。" : "还没有关闭的任务。"}</p>`}`;
+}
+
+// ---------- 任务页 ----------
+function gate(t) {
+  const { asks, items, outputs, review, reopened } = t.gate;
+  const rv = review === "task" ? "整任务审查通过" : review === "items" ? "完成事项均已审过" : "";
+  const c = (ok, yes, no) => `<span class="gi ${ok ? "ok" : "no"}">${ok ? g("done", "满足") : `<i class="g" title="还差">○</i>`}${ok ? yes : no}</span>`;
+  return `<div class="gatebar"><span class="gl">完成条件</span>
+    ${c(!asks.length, "提问已关", `${asks.length} 个提问未关`)}
+    ${c(!items.length, "事项已关", `${items.length} 个事项未关`)}
+    ${c(outputs, `正式产出 ${outputs} 份`, "缺正式产出")}
+    ${c(!!rv, rv, reopened ? "重开后需重审" : "缺通过审查")}</div>`;
+}
+
+const askLine = a => `<div data-scroll-ask="${a.n}" class="ask${a.state === "open" ? " open" : ""}"><b>${esc(a.text)}</b><span class="m">#${a.n}${a.item ? ` · ${esc(a.item)}` : ""} · ${a.state === "open" ? ago(a.opened) : hm(a.closed)}</span>${a.outcome ? `<div class="a">→ ${esc(a.outcome)}</div>` : ""}${a.state === "open" ? copyBtn(a) : ""}</div>`;
+
+function pageTask(name, tab) {
+  const t = T(name);
+  if (!t) return `<h1>没有这个任务</h1><p class="lede"><a class="lk" href="#/">回到总览</a></p>`;
+  const m = mineOf(t), b = t.ball;
+  const irow = i => `<div class="irow${isOpen(i) ? "" : " shut"}${sel === keyOf(t.name, i.id) ? " sel" : ""}" data-item="${enc(t.name)}/${enc(i.id)}" tabindex="0">${g(i.kind)}<span class="id">${esc(i.id)}</span><span>${esc(i.title)}${i.next && isOpen(i) ? `<span class="nx">${esc(i.next)}</span>` : ""}</span>
+    <span class="s">${L[i.kind]}${i.kind === "waiting" && i.waitingOn ? ` · ${esc(cut(i.waitingOn, 12))}` : ""}${i.chase && isOpen(i) ? ` · ${due(i) ? "催办已到" : i.chase.slice(5) + " 催"}` : ""}${i.rounds[0] ? ` · ${rounds(i.rounds)}` : ""}${i.pr ? " · PR" : ""}</span></div>`;
+  const tabs = [["items", "事项", t.items.length], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["proc", "过程产物", t.proc.length], ["watch", "外部输入", t.watch.length], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
+  let body;
+  if (tab === "items") {
+    const openI = SEG.flatMap(k => t.items.filter(i => i.kind === k));
+    const shutI = t.items.filter(i => !isOpen(i)).sort((a, c) => c.updated.localeCompare(a.updated));
+    const so = folds.get("shutI") ?? t.closed;
+    body = (openI.length ? openI.map(irow).join("") : `<p class="quiet" style="margin-top:12px">${t.items.length ? "没有未关闭的事项。" : "这个任务还没有事项。"}</p>`)
+      + (shutI.length ? `<button class="foldb" data-fold="shutI" aria-expanded="${so}">${so ? "▾" : "▸"} 已关闭 ${shutI.length} 项</button>${so ? shutI.map(irow).join("") : ""}` : "");
+  } else if (tab === "asks") {
+    const grp = (title, l, f) => (l.length ? `<h2>${title}<small>${l.length}</small></h2>${l.map(f).join("")}` : "");
+    body = grp("等你定", t.askLog.filter(a => a.state === "open"), askLine) + grp("你答的", t.askLog.filter(a => a.state !== "open" && a.by === "operator"), askLine) + grp("主会话关的（撤回，或代你记下答复）", t.askLog.filter(a => a.state !== "open" && a.by !== "operator"), askLine)
+      || `<p class="quiet" style="margin-top:12px">这个任务没有提过问题。</p>`;
+  } else if (tab === "proc") {
+    const by = new Map();
+    for (const f of t.proc) (by.get(f.kind) ?? by.set(f.kind, []).get(f.kind)).push(f);
+    const order = ["文档与其他", "草稿", "冷读答卷", "图", "备份与补丁"].filter(k => by.has(k));
+    body = t.proc.length ? order.map(k => {
+      const l = by.get(k), o = folds.get(`p:${k}`) ?? (k === "文档与其他" || k === "草稿" || l.length <= 6);
+      return `<div class="pg"><h4><button data-fold="p:${k}" aria-expanded="${o}">${o ? "▾" : "▸"} ${k} · ${l.length}</button></h4>${o ? l.map(f => `<div class="prow"><span>${fileLink(f)}</span><span class="on">${f.items.length ? `挂在 ${f.items.join("、")}` : "没挂事项"}</span></div>`).join("") : ""}</div>`;
+    }).join("") : `<p class="quiet" style="margin-top:12px">没有过程产物。</p>`;
+  } else if (tab === "watch") {
+    body = watchTab(t);
+  } else if (tab === "info") {
+    body = `<div class="box"><h3>目标</h3><div>${esc(t.goal || "（无）")}</div><h3 style="margin-top:10px">完成判据</h3><div>${esc(t.doneWhen || "（无）")}</div></div>
+      <div class="box"><h3>已定<small>${t.decisions.length}</small></h3><ul class="tl" style="margin:0">${t.decisions.map(d => `<li><span class="w">${esc(d.date)}</span><span>${esc(d.text)}</span></li>`).join("") || "<li><span></span><span class='dim'>（无）</span></li>"}</ul></div>
+      <div class="box"><h3>审查<small>${rounds(t.rounds) || "没审过"}</small></h3>${t.review ? `<div>最近一次：${t.review.verdict === "pass" ? "通过" : "不通过"} · ${esc(t.review.by)} · ${hm(t.review.at)}</div><div class="note" style="white-space:pre-wrap">${esc(t.review.evidence || "")}</div>${t.review.findings ? `<div class="note" style="white-space:pre-wrap">发现：${esc(t.review.findings)}</div>` : ""}` : `<div class="dim">整个任务还没有审查记录；事项的审查在各事项里。</div>`}</div>`;
+  } else if (tab === "log") body = `<ul class="tl">${t.timeline.map(e => `<li><span class="w">${hm(e.ts)}</span><span>${esc(evText(e))}</span></li>`).join("") || "<li><span></span><span class='dim'>（无）</span></li>"}</ul>`;
+  else body = mapBlock({ only: t.name, shut: true });
+  const sub = t.closed ? `${esc(t.status)}于 ${hm(t.closedAt ?? t.updated)}${rounds(t.rounds) ? ` · ${rounds(t.rounds)}` : ""}${t.reopens ? ` · 重开过 ${t.reopens} 次` : ""}` : `现在轮到：<b>${b === "you" ? `你（${m.n} 件）` : b === "us" ? "我们" : b === "them" ? "别人" : "没人"}</b> · 负责 <span class="mono">${esc(t.agent || "—")}</span> · 最后动静 ${ago(t.updated)}`;
+  return `<div class="eye"><a href="#/${t.closed ? "done" : ""}">${t.closed ? "交付" : "总览"}</a> / ${esc(t.name)}</div>
+    <div class="phead"><div><h1>${esc(t.title || t.name)}</h1><p class="lede">${sub}</p></div><div class="r"><a class="btn" href="#/s/${enc(t.name)}">一屏摘要</a><button class="btn" data-share="${esc(t.name)}">复制给同事</button></div></div>
+    ${tstat(t)}
+    ${t.daily ? ""
+      : `${t.outputs.length || t.closed ? `<div class="box"><h3>正式产出<small>${t.outputs.length || ""}</small></h3>${t.outputs.length ? t.outputs.map(o => `<div class="big"><span class="k">${esc(o.kind)}</span>${outLink(o)}</div>`).join("") : `<div class="miss">${noOutput(t, true)}。</div>`}</div>` : ""}${t.closed ? "" : gate(t)}`}
+    ${m.n ? `<div style="margin-top:16px">${m.asks.map(a => askTicket(t, a)).join("")}${m.items.map(i => itemTicket(t, i)).join("")}</div>` : ""}
+    <div class="tabs">${tabs.map(([k, n, c]) => `<a href="${taskHref(t.name, k)}" class="${tab === k ? "cur" : ""}"${tab === k ? ' aria-current="page"' : ""}>${n}<small>${c}</small></a>`).join("")}</div>${body}`;
+}
+
+// ---------- 搜索 ----------
+function pageSearch() {
+  const s = q.toLowerCase(), hit = x => String(x ?? "").toLowerCase().includes(s);
+  const R = { 任务: [], 正式产出: [], 事项: [], 提问: [], 过程产物: [] };
+  for (const t of data.tasks) {
+    if (hit(t.name) || hit(t.title)) R.任务.push(`<div class="rr" data-go="${enc(t.name)}" tabindex="0"><span><b>${esc(t.name)}</b>　${esc(t.title)}</span><small>${t.closed ? esc(t.status) : BALL[t.ball]}</small></div>`);
+    for (const o of t.outputs) if (hit(o.title)) R.正式产出.push(`<div class="rr"><span>${esc(o.kind)}　${outLink(o)}</span><small>${esc(t.name)}</small></div>`);
+    for (const i of t.items) if (hit(i.id) || hit(i.title) || hit(i.next)) R.事项.push(`<div class="rr" data-item="${enc(t.name)}/${enc(i.id)}" tabindex="0"><span>${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</span><small>${esc(t.name)}</small></div>`);
+    for (const a of t.askLog) if (hit(a.text) || hit(a.outcome)) R.提问.push(`<div class="rr" data-go="${enc(t.name)}" data-totab="asks" tabindex="0"><span>#${a.n} ${esc(a.text)}</span><small>${a.state === "open" ? "等你定" : a.by === "operator" ? "你答的" : "主会话关的"} · ${esc(t.name)}</small></div>`);
+    for (const f of t.proc) if (hit(f.name)) R.过程产物.push(`<div class="rr"><span>${fileLink(f)}</span><small>${esc(t.name)}</small></div>`);
+  }
+  const total = Object.values(R).reduce((n, l) => n + l.length, 0);
+  return `<div class="eye">搜索</div><h1>「${esc(q)}」${total} 条</h1><p class="lede">任务在最前，然后是正式产出、事项、提问、过程产物；已完成的也搜。<kbd>Esc</kbd> 清空。</p>
+    <div class="res">${Object.entries(R).filter(([, l]) => l.length).map(([k, l]) => { const o = folds.get(`s:${k}`); return `<h2>${k}<small>${l.length}</small></h2>${(o ? l : l.slice(0, 6)).join("")}${l.length > 6 ? `<button class="foldb" data-fold="s:${k}" aria-expanded="${!!o}">${o ? "只看前 6 条" : `展开其余 ${l.length - 6} 条`}</button>` : ""}`; }).join("") || `<p class="quiet" style="margin-top:16px">没有匹配。</p>`}</div>`;
+}
+
+// ---------- 抽屉、浮层 ----------
+const sameFile = (a, b) => (a.path && a.path === b.path) || (a.url && a.url === b.url);
+function drawer() {
+  const el = $("#drawer");
+  const y = sel === drawerSelection ? el.scrollTop : 0;
+  drawerSelection = sel;
+  const [tn, id] = (sel ?? "").split("/").map(dec);
+  const t = sel ? T(tn) : undefined, i = t?.items.find(x => x.id === id);
+  el.hidden = !i;
+  if (!i) { setMarkup(el, ""); return; }
+  const asks = t.askLog.filter(a => a.item === i.id);
+  const hist = t.history[i.id] ?? [];
+  const kv = [["任务", `<a class="lk" href="#/t/${enc(t.name)}">${esc(t.name)}</a>${t.closed ? " · 已完成" : ""}`], i.waitingOn && ["等谁", esc(i.waitingOn)], i.chase && ["催办", `${esc(i.chase)}${due(i) ? " · 已到" : ""}`], i.pr && ["PR", link(i.pr)], ["更新", `${hm(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`], i.review && ["审查", `${i.review.verdict === "pass" ? "通过" : "不通过"} · ${esc(i.review.by)}${i.rounds[0] > 1 ? ` · ${rounds(i.rounds)}` : ""}`]].filter(Boolean);
+  if (i.source) kv.splice(-1, 0, ["来源", pathLinks(i.source)]);
+  const tidy = t.tidy.find(x => x.id === i.id);
+  if (tidy) kv.push(["需要整理", `${esc(tidy.tidyLabel)}：${esc(tidy.reasons.join("；"))}<br>${esc(tidy.fix)}`]);
+  const pre = predsI(t, i), hh = i.hold;
+  if (pre.length) kv.splice(1, 0, ["排在", `${pre.map(p => `${esc(p.t === t ? p.i.id : `${p.t.name} ${p.i.id}`)}（${L[p.i.kind]}）`).join("、")} 之后`]);
+  if (hh.d.length || hh.v.length) kv.splice(1, 0, ["卡在", `${esc([...hh.d, ...hh.v].join("、"))}${hh.v.length ? " 手里（间接：前面的事项在等）" : " 手里"}`]);
+  const html = `<div class="dh">${esc(t.name)} / ${esc(i.id)}　${g(i.kind)} ${esc(i.status)}<button class="ghost" data-act="close" title="关闭 (Esc)">×</button></div><div class="db"><h3>${esc(i.title)}</h3>
+    <dl class="kv">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
+    ${i.next ? `<h4>下一步 / 现状</h4><div>${pathLinks(i.next)}</div>` : ""}
+    <h4>挂在这个事项上的文件 · ${i.artifacts.length}</h4>${i.artifacts.map(a => { const f = t.proc.find(p => sameFile(a, p)); const also = (a.output ? t.items.filter(other => other.artifacts.some(x => sameFile(a, x))).map(x => x.id) : f?.items ?? []).filter(x => x !== i.id); return `<div class="prow"><span>${fileLink(a)}</span><span class="on">${[a.output && "正式产出", also.length && `也挂在 ${esc(also.join("、"))}`].filter(Boolean).join(" · ")}</span></div>`; }).join("") || `<div class="dim">（无）</div>`}
+    ${asks.length ? `<h4>关于这个事项的提问 · ${asks.length}</h4>${asks.map(askLine).join("")}` : ""}
+    ${i.review ? `<h4>审查</h4><div class="note" style="white-space:pre-wrap">${esc(i.review.evidence || "（没写核对内容）")}${i.review.findings ? `
+发现：${esc(i.review.findings)}` : ""}</div>` : ""}
+    <h4>修改历史 · ${hist.length}</h4><ul class="tl" style="margin:0">${hist.map(h => `<li><span class="w">${hm(h.ts)}</span><span>${esc(evText(h))}</span></li>`).join("")}</ul></div>`;
+  if (setMarkup(el, html)) el.scrollTop = y;
 }
 
 // ---------- 接收与分拣 ----------
 // 接收程序的健康：state 由服务端按 health.ts 判（late = 超过 2.5 倍间隔，down = 输入框上方也会报的故障）
 const HSTATE = { ok: ["正常", "done"], partial: ["有报错", "chase"], late: ["迟了", "you"], down: ["故障", "blocked"] };
-const ago = ts => {
-  if (!ts) return "从没有";
-  const m = Math.max(0, Math.round((Date.now() - new Date(ts)) / 6e4));
-  return m < 1 ? "刚刚" : m < 90 ? `${m} 分钟前` : m < 2880 ? `${Math.round(m / 60)} 小时前` : `${Math.round(m / 1440)} 天前`;
-};
 const every = s => (s < 120 ? `${s} 秒` : s < 7200 ? `${Math.round(s / 60)} 分钟` : `${Math.round(s / 3600)} 小时`);
 const sick = d => d.monitors.health.filter(h => h.state === "late" || h.state === "down");
 const ext = (href, text) => (href ? `<a class="u" href="${esc(href)}" target="_blank" rel="noreferrer">${esc(text)}</a>` : esc(text));
@@ -281,7 +449,7 @@ function healthRow(h, late) {
   return `<div class="hrow k-${k} s-${h.state}">
     <span class="hl"><i class="dot"></i><b>${esc(h.label)}</b></span>
     <span class="fuse" title="距上次成功 / ${late} 倍预期间隔；刻度是 1 倍"><i style="width:${pct}%"></i><em style="left:${100 / late}%"></em></span>
-    <span class="ha mono" title="${esc(h.ok_at ?? "")}">${ago(h.ok_at)}</span>
+    <span class="ha mono" title="${esc(h.ok_at ?? "")}">${h.ok_at ? ago(h.ok_at) : "从没有"}</span>
     <span class="he mono">每 ${every(h.every_s)}</span>
     <span class="hs">${h.state === "ok" ? `<span class="muted">${label}</span>` : tag(`k-${k}`, label)}</span>
     ${h.error ? `<div class="herr">最近的错${h.error_since ? `（从 ${when(h.error_since)} 起）` : ""}：${esc(h.error)}</div>` : ""}</div>`;
@@ -298,9 +466,9 @@ const triageHay = r => `${r.who} ${r.where} ${r.summary} ${r.reason} ${r.task ??
 
 function triageRow(r) {
   const c = TCAT_OF[r.category];
-  const known = r.task && everyTask(data).some(t => t.name === r.task);
-  const task = r.task ? (known ? `<a class="tk mono" href="#/t/${enc(r.task)}">→ ${esc(r.task)}</a>` : `<span class="tk mono">→ ${esc(r.task)}</span>`) : "";
-  return `<div class="trg k-${c.k} c-${r.category}">
+  const known = r.task && T(r.task);
+  const task = r.task ? (known ? `<a class="task-ref mono" href="#/t/${enc(r.task)}">→ ${esc(r.task)}</a>` : `<span class="task-ref mono">→ ${esc(r.task)}</span>`) : "";
+  return `<div class="trg k-${c.k} c-${r.category}" data-scroll-triage="${esc(triageKey(r))}">
     <span class="when mono">${when(r.at)}</span>
     <span class="tc">${tag(`k-${c.k}`, c.n)}${task}</span>
     <div class="tb"><div class="t1"><b>${esc(r.who)}</b><span class="muted">${esc(r.where)}</span>${r.href ? ext(r.href, "原消息 ↗") : ""}</div>
@@ -308,14 +476,15 @@ function triageRow(r) {
 }
 
 function gapsBlock(d) {
-  const list = d.tasks.flatMap(t => (d.monitors.tasks[t.name]?.watch ?? []).filter(w => w.why).map(w => ({ ...w, task: t.name })));
-  const all = d.tasks.reduce((n, t) => n + (d.monitors.tasks[t.name]?.watch.length ?? 0), 0);
+  const live = d.tasks.filter(t => t.live);
+  const list = live.flatMap(t => (d.monitors.tasks[t.name]?.watch ?? []).filter(w => w.why).map(w => ({ ...w, task: t.name })));
+  const all = live.reduce((n, t) => n + (d.monitors.tasks[t.name]?.watch.length ?? 0), 0);
   const pend = list.filter(w => w.observed).length;
-  const open = gopen.has("gaps") ? gopen.get("gaps") : pend > 0;
-  const hint = `${d.tasks.length} 个任务登记了 ${all} 项，${all - list.length} 项有程序在盯${pend ? `，<b class="due">${pend} 项还没下发给接收程序</b>` : ""}`;
+  const open = folds.has("gaps") ? folds.get("gaps") : pend > 0;
+  const hint = `${live.length} 个任务登记了 ${all} 项，${all - list.length} 项有程序在盯${pend ? `，<b class="due">${pend} 项还没下发给接收程序</b>` : ""}`;
   if (!list.length) return `<section class="grp sec"><div class="gh"><h2>没人盯的外部输入</h2><span class="ct">0</span><span class="hn">${hint}</span></div></section>`;
   return `<details class="grp sec" data-g="gaps"${open ? " open" : ""}><summary><div class="gh"><h2>没人盯的外部输入</h2><span class="ct">${list.length}</span><span class="hn">${hint}</span></div></summary>
-    <div class="panel" style="padding:4px 8px"><table class="t"><tr><th>任务</th><th>类型</th><th>登记的</th><th>为什么没程序盯</th></tr>${list.map(w => `<tr><td class="mono"><a href="#/t/${enc(w.task)}/watch">${esc(w.task)}</a></td><td class="mono muted">${esc(w.kind)}</td><td>${ext(w.href, w.text)}</td><td class="${w.observed ? "due" : "muted"}">${esc(w.why)}</td></tr>`).join("")}</table></div></details>`;
+    <div class="panel" style="padding:4px 8px"><table class="t"><tr><th>任务</th><th>类型</th><th>登记的</th><th>为什么没程序盯</th></tr>${list.map(w => `<tr><td class="mono"><a href="${taskHref(w.task, "watch")}">${esc(w.task)}</a></td><td class="mono muted">${esc(w.kind)}</td><td>${ext(w.href, w.text)}</td><td class="${w.observed ? "due" : "muted"}">${esc(w.why)}</td></tr>`).join("")}</table></div></details>`;
 }
 
 function homeFeeds(d) {
@@ -326,7 +495,7 @@ function homeFeeds(d) {
   const seen = new Set(), uniq = rows.filter(r => { const k = triageKey(r); return !seen.has(k) && seen.add(k); });
   const hitQ = uniq.filter(r => !q || triageHay(r).includes(q.toLowerCase()));
   const shown = hitQ.filter(r => tcat === "all" || r.category === tcat);
-  const chips = `<div class="bar">${[["all", "全部", hitQ.length], ...TCAT.map(([c, n]) => [c, n, hitQ.filter(r => r.category === c).length])].map(([c, n, k]) => `<button class="f${tcat === c ? " on" : ""}" data-tcat="${c}">${n}<small>${k}</small></button>`).join("")}${q ? `<button class="f clear" data-act="clearq">搜索「${esc(q)}」× </button>` : ""}<span class="muted" style="margin-left:auto;font-size:12px">按 <kbd>/</kbd> 搜人名、频道、摘要</span></div>`;
+  const chips = `<div class="feed-bar">${[["all", "全部", hitQ.length], ...TCAT.map(([c, n]) => [c, n, hitQ.filter(r => r.category === c).length])].map(([c, n, k]) => `<button class="f${tcat === c ? " on" : ""}" data-tcat="${c}">${n}<small>${k}</small></button>`).join("")}${q ? `<button class="f clear" data-act="clearq">搜索「${esc(q)}」× </button>` : ""}<span class="muted" style="margin-left:auto;font-size:12px">按 <kbd>/</kbd> 搜人名、频道、摘要</span></div>`;
   const more = triageMore.more && (m.triage.more || triageMore.rows.length) ? `<button class="btn toggle" data-act="tmore"${triageMore.loading ? " disabled" : ""}>${triageMore.loading ? "载入中…" : `再往前看 100 条（已看 ${uniq.length} 条）`}</button>` : `<p class="muted" style="font-size:12px">到头了：更早的记录已轮转出 state/triage.jsonl</p>`;
   return `<section class="grp"><div class="gh"><h2>接收程序</h2><span class="ct">${m.health.length}</span><span class="hn">本机接收：${has(src.slack, "Slack")} · ${has(src.feishu, "飞书")} · ${has(!!src.ado, src.ado ? `ADO ${esc(src.ado)}` : "ADO")} · GitHub PR 轮询 · 超过 ${m.late} 倍间隔没成功算迟了</span></div>
     <div class="panel hpanel">${health}</div></section>
@@ -366,41 +535,26 @@ function watchTab(t) {
     <div class="panel"><h3>分拣器认为可能归它的 <small class="muted mono">${m.triage.length}</small></h3><div class="trgs">${m.triage.map(triageRow).join("") || '<p class="muted">（最近 600 条分拣记录里没有）</p>'}</div></div></div>`;
 }
 
-const mmBox = (id, title, sub, t) => `<div class="mmwrap"><div class="cap"><h2>${title}</h2><span>${sub}</span></div><div class="mm" data-mm="${esc(id)}"><div class="mm-load">图表载入中…</div></div>${legend(t, true)}</div>`;
-
-function home(d) {
-  const body = rt.tab === "map" ? mmBox("global", "全局进度：任务 → 事项状态", "线越粗事项越多；点任务名进入该任务", null) : rt.tab === "tidy" ? homeTidy(d) : rt.tab === "log" ? homeLog(d) : rt.tab === "feeds" ? homeFeeds(d) : homeTodo(d);
-  return homeTop(d) + `<div class="body">${body}</div>`;
+const tag = (cls, text, extra = "") => `<span class="tag ${cls}" ${extra}>${esc(text)}</span>`;
+const statusTag = i => tag(`k-${i.kind}`, i.waitingOn && i.kind === "waiting" ? `等 ${i.waitingOn}` : L[i.kind], `title="${esc(i.status)}"`);
+const fileUrl = (p, dl) => DispatchPreview.file(p, dl ? "download" : "");
+// 事项文字里的数据目录路径变成链接（服务端已认出的才变）
+function pathLinks(s) {
+  const known = new Map();
+  for (const t of data.tasks) for (const f of t.files) known.set(f.path, f);
+  return esc(s).replace(/(?:~\/|\/|(?<![\w./-])lines\/)[^\s"'`，,；;。、）)」<>|&]+/g, m => {
+    const ref = m.replace(/[.:]+$/, "");
+    const hit = [...known.keys()].find(p => ref === p || ref.endsWith(`/${p}`));
+    return hit ? `<a class="lk" href="#/f/${enc(hit)}">${ref}</a>${m.slice(ref.length)}` : m;
+  }).replace(/https?:\/\/[^\s<]+/g, u => `<a class="u" href="${u}" target="_blank" rel="noreferrer">${u}</a>`);
 }
-
-// ---------- 任务页 ----------
-const reviewHtml = (title, r) => `<div class="panel"><h3>${esc(title)} <span class="verdict ${r.verdict}">${r.verdict === "pass" ? "通过" : "不通过"}</span> <small class="muted mono">${esc(r.by)} ${when(r.at)}</small></h3><details ${r.verdict === "pass" ? "" : "open"}><summary class="muted" style="cursor:pointer">核对过的${r.findings ? " · 有发现" : ""}</summary><pre class="ev">${esc(r.evidence || "（没写）")}</pre>${r.findings ? `<h3 style="margin-top:10px">发现</h3><pre class="ev">${esc(r.findings)}</pre>` : ""}</details></div>`;
-
-function card(i, t) {
-  const key = keyOf(t.name, i.id);
-  const it = { ...i, task: t.name };
-  return `<div class="card k-${i.kind}${sel === key ? " sel" : ""}" data-open="${key}" tabindex="0"><div class="c1"><span class="id">${esc(i.id)}</span><span class="tt">${esc(i.title)}</span></div>${i.next ? `<div class="nx">${esc(i.next)}</div>` : ""}${dueTag(it) || i.pr || (i.waitingOn && i.kind === "waiting") ? `<div class="ft">${dueTag(it)}${i.kind === "waiting" && i.waitingOn ? tag("k-waiting", `等 ${i.waitingOn}`) : ""}${prTag(it)}</div>` : ""}</div>`;
+function fileHeader(p) {
+  const owner = data.tasks.find(t => t.files.some(f => f.path === p));
+  const from = owner ? owner.items.filter(i => i.artifacts.some(a => a.path === p)) : [];
+  return `<div class="file-top"><div class="eyebrow"><a href="#/">总览</a>${owner ? ` / <a href="#/t/${enc(owner.name)}/proc">${esc(owner.name)} · 过程产物</a>` : ""}${from.map(i => ` / <button class="lk" data-item="${keyOf(owner.name, i.id)}">${esc(i.id)} ${esc(cut(i.title, 24))}</button>`).join("")}</div>
+    <div class="phead"><div><h1 class="mono" style="font-size:20px">${esc(p.split("/").pop())}</h1><p class="sub mono">${esc(p)}</p></div>
+    <div class="pact"><a class="btn" href="${DispatchPreview.page(p)}" target="_blank" rel="noopener">新标签打开</a><a class="btn" href="${fileUrl(p, true)}">下载</a></div></div></div>`;
 }
-
-function boardTab(t) {
-  const items = t.items.filter(hit);
-  const cols = [["blocked", true], ["you", true], ["waiting"], ["review"], ["active"]].map(([k, hot]) => {
-    const l = items.filter(i => i.kind === k).sort(byUrgency);
-    return l.length ? `<section class="col k-${k}${hot ? " hotc" : ""}"><h3><i class="i"></i>${LABEL[k]}<small>${l.length}</small></h3>${l.map(i => card(i, t)).join("")}</section>` : "";
-  }).join("");
-  const closed = items.filter(i => !isOpen(i)).sort((a, b) => b.updated.localeCompare(a.updated));
-  const closedCol = closed.length ? (showClosed ? `<section class="col k-done"><h3><i class="i"></i>已关闭<small>${closed.length}</small></h3>${closed.map(i => card(i, t)).join("")}<button class="btn toggle" data-act="closed">收起 ▴</button></section>` : `<section class="col fold"><button class="btn toggle" data-act="closed">已关闭 ${closed.length} 项 ▸</button></section>`) : "";
-  return cols || closedCol ? `<div class="kan">${cols}${closedCol}</div>` : `<p class="empty">${q ? `没有匹配「${esc(q)}」的事项` : "这个任务还没有事项"}</p>`;
-}
-
-function infoTab(t) {
-  const reviews = [t.review && reviewHtml("整个任务", t.review), ...t.items.filter(i => i.review).map(i => reviewHtml(`${i.id} ${i.title}`, i.review))].filter(Boolean).join("");
-  return `<div class="two"><div>
-    <div class="panel"><h3>目标</h3><p>${esc(t.goal || "（无）")}</p><h3>完成判据</h3><p>${esc(t.doneWhen || "（无）")}</p></div>
-    <div class="panel"><h3>已定 <small class="muted mono">${t.decisions.length}</small></h3><ul class="tl">${t.decisions.map(x => `<li><span class="when">${esc(x.date)}</span><span>${esc(x.text)}</span></li>`).join("") || "<li>（无）</li>"}</ul></div></div>
-    <div>${reviews || `<div class="panel"><h3>审查记录</h3><p class="muted">（无）</p></div>`}</div></div>`;
-}
-const logTab = t => `<div class="panel"><ul class="tl">${t.timeline.map(e => `<li><span class="when">${when(e.ts)}</span><span>${esc(evText(e))}</span></li>`).join("") || "<li>（无）</li>"}</ul></div>`;
 
 function evText(e) {
   switch (e.kind) {
@@ -411,6 +565,7 @@ function evText(e) {
     case "decision": return `决定：${e.text}`;
     case "review": return `审查${e.item ? ` ${e.item}` : "整个任务"}：${e.verdict === "pass" ? "通过" : "不通过"}（${e.by}）`;
     case "ask": return `提问 #${e.n}：${e.text}`;
+    case "ask_move": return `提问 #${e.n} 改挂${e.item ? `到事项 ${e.item}` : ""}`;
     case "ask_close": return `提问 #${e.n} 关闭${e.outcome ? `：${e.outcome}` : ""}`;
     case "action": return `远端写入：${e.type ? `${e.type} ${e.target ?? ""}` : e.summary}`;
     case "correction": return `纠正 #${e.n}：${e.text}`;
@@ -418,37 +573,10 @@ function evText(e) {
   }
 }
 
-function asksTab(t) {
-  const l = [...t.askLog].sort((a, b) => Number(a.state === "closed") - Number(b.state === "closed") || b.n - a.n);
-  if (!l.length) return `<p class="empty">这个任务还没有提过问题</p>`;
-  const o = l.filter(a => a.state === "open");
-  return `<div class="asks">${l.map(askCard).join("")}</div>${o.length ? "" : '<p class="muted" style="margin-top:12px">没有待决定的；上面是已答的。</p>'}`;
-}
-
-function detail(d) {
-  const t = everyTask(d).find(x => x.name === rt.task);
-  if (!t) return `<div class="body"><p class="err">没有这个任务「${esc(rt.task)}」。</p><p><a href="#/">回总览</a></p></div>`;
-  const base = `#/t/${enc(t.name)}`;
-  const tabs = [["board", "看板", ""], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["artifacts", "产物", artCount(t)], ["watch", "外部输入", t.watch.length], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
-  const body = rt.tab === "map" ? mmBox(`task:${t.name}`, "事项进度流程", "卡点 → 进行中 → 待审查 → 完成；点事项看详情", t) : rt.tab === "asks" ? asksTab(t) : rt.tab === "artifacts" ? filesTab(t) : rt.tab === "watch" ? watchTab(t) : rt.tab === "info" ? infoTab(t) : rt.tab === "log" ? logTab(t) : boardTab(t);
-  const open = t.items.filter(isOpen);
-  const rv = t.review ? (t.review.verdict === "pass" ? '<b class="verdict pass">通过</b>' : '<b class="verdict fail">不通过</b>') : "无";
-  return `<div class="top">
-    <div class="eyebrow"><a href="#/">总览</a> / ${esc(t.name)}</div>
-    <div class="phead"><div><h1>${esc(t.title || t.name)}</h1>
-      <p class="sub">状态 <b>${esc(t.status)}</b>${t.closed ? " <span class=\"tag plain\">已关闭 · 只读存档</span>" : ""} · 负责 <span class="mono">${esc(t.agent || "（无）")}</span> · 任务审查 ${rv} · 最近更新 ${when(t.updated)}</p></div>
-      <div class="pact"><a class="btn" href="#/s/${enc(t.name)}">一屏摘要</a><button class="btn" data-copy="${esc(t.name)}">复制给同事</button></div></div>
-    ${t.unrecorded ? `<p class="warn">⚠ ${esc(t.unrecorded.agent)} ${when(t.unrecorded.at)} 交回「${esc(t.unrecorded.handback)}」时没更新任务表；下次它更新事项后这条消失</p>` : ""}
-    <div class="prog">${bigBar(t)}<b>${t.progress.closed}/${t.items.length}</b><span class="muted">已关闭 · 未关闭 ${open.length}${t.asks.length ? ` · 待决定 #${t.asks.join(" #")}` : ""}</span></div>
-    <div style="margin-top:8px">${legend(t)}</div>
-    <nav class="tabs">${tabs.map(([k, n, c]) => `<a href="${base}${k === "board" ? "" : "/" + k}" class="${rt.tab === k ? "cur" : ""}">${n}${c !== "" ? `<small>${c}</small>` : ""}</a>`).join("")}</nav></div>
-    <div class="body">${body}</div>`;
-}
-
 // ---------- 一屏摘要（截图用） ----------
 function shareText(t, today) {
   const open = t.items.filter(isOpen);
-  const n = k => open.filter(i => i.kind === k).length;
+  const n = kn.bind(null, t);
   const lines = [`*${t.title || t.name}*（${t.name}）`, `进度：事项 ${t.progress.closed}/${t.items.length} 已关闭；进行中 ${n("active")}，等别人 ${n("waiting")}，待审查 ${n("review")}，卡住 ${n("blocked")}`];
   const waits = open.filter(i => i.kind === "waiting");
   if (waits.length) lines.push("在等：", ...waits.map(i => `• ${i.title}：等 ${i.waitingOn || "（未写）"}${i.chase ? `，${i.chase} 再跟进` : ""}`));
@@ -460,183 +588,29 @@ function shareText(t, today) {
   return lines.join("\n");
 }
 function summary(d) {
-  const t = everyTask(d).find(x => x.name === rt.task);
-  if (!t) return `<div class="shotpage"><p class="err">没有未关闭的任务「${esc(rt.task)}」。</p><p><a href="#/">回总览</a></p></div>`;
+  const t = T(rt.task);
+  if (!t) return `<div class="shotpage"><p class="err">没有这个任务「${esc(rt.task)}」。</p><p><a href="#/">回总览</a></p></div>`;
   const open = t.items.filter(isOpen);
   return `<div class="shotpage"><div class="shot">
     <div class="eyebrow">${esc(t.name)} · 任务摘要</div><h1>${esc(t.title || t.name)}</h1>
-    <div class="prog">${bigBar(t)}<b>${t.progress.closed}/${t.items.length}</b><span class="muted">已关闭 · 未关闭 ${open.length}</span></div>
+    <div class="prog">${bar(t)}<b>${t.progress.closed}/${t.items.length}</b><span class="muted">已关闭 · 未关闭 ${t.progress.total - t.progress.closed}</span></div>
     <div style="margin-top:8px">${legend(t)}</div>
     <table class="t">${open.map(i => `<tr><td>${esc(i.title)}</td><td>${statusTag(i)}</td><td>${esc(i.next)}</td><td class="mono">${i.chase ? (due(i) ? `<span class="due">${esc(i.chase)}</span>` : esc(i.chase)) : ""}</td></tr>`).join("")}</table>
     ${t.decisions.length ? `<h3>最近定下的</h3><ul class="tl">${t.decisions.slice(-3).reverse().map(x => `<li><span class="when">${esc(x.date)}</span><span>${esc(x.text)}</span></li>`).join("")}</ul>` : ""}
     <p class="muted mono" style="text-align:right;margin:12px 0 0">数据 ${esc(d.today)} · 生成 ${when(d.generated)}</p></div>
-    <p><button class="btn" data-copy="${esc(t.name)}">复制给同事</button> <a class="btn" href="#/t/${enc(t.name)}">详情 →</a></p>
+    <p><button class="btn" data-share="${esc(t.name)}">复制给同事</button> <a class="btn" href="#/t/${enc(t.name)}">详情 →</a></p>
     <pre id="share">${esc(shareText(t, d.today))}</pre></div>`;
 }
-
-// ---------- 侧栏 ----------
-function side(d) {
-  const trow = t => {
-    const c = t.counts;
-    const badges = [t.asks.length && tag("solid k-ask", `决定 ${t.asks.length}`), c.blocked && tag("k-blocked", `卡住 ${c.blocked}`), c.you && tag("k-you", `等你 ${c.you}`), t.chaseDue && tag("k-chase", `催 ${t.chaseDue}`)].filter(Boolean).join("");
-    return `<a class="trow${rt.page === "t" && rt.task === t.name ? " cur" : ""}${heat(t) ? "" : " quiet"}" href="#/t/${enc(t.name)}"><div class="l1"><span class="nm">${esc(t.name)}</span><span class="pg">${t.progress.closed}/${t.items.length}</span></div><div class="ti">${esc(t.title || t.agent || "")}</div>${mini(t)}${badges ? `<div class="bd">${badges}</div>` : ""}</a>`;
-  };
-  const hot = d.tasks.filter(t => heat(t)).sort((a, b) => heat(b) - heat(a)), quiet = d.tasks.filter(t => !heat(t));
-  return `<a class="side-all${rt.page === "home" ? " cur" : ""}" href="#/">全部任务<small>${d.summary.tasks} 个 · ${d.summary.items} 项</small></a>
-    ${hot.length ? `<div class="side-h">要你动手 · ${hot.length}</div>${hot.map(trow).join("")}` : ""}
-    ${quiet.length ? `<div class="side-h">其余 · ${quiet.length}</div>${quiet.map(trow).join("")}` : ""}
-    <p class="hint">按 <kbd>?</kbd> 看快捷键</p>`;
-}
-
-// ---------- 抽屉 ----------
-function drawer() {
-  const e = sel && idx.get(sel);
-  const el = $("#drawer");
-  const y = sel === drawerSelection ? el.scrollTop : 0;
-  drawerSelection = sel;
-  el.hidden = !e;
-  if (!e) { setMarkup(el, ""); return; }
-  const { i, t } = e;
-  const tidy = t.tidy.find(x => x.id === i.id);
-  const hist = t.history[i.id] ?? [];
-  const src = (i.source ?? "").split(/\s*[;；]\s*/).filter(Boolean);
-  const kv = [
-    ["任务", `<a class="u" href="#/t/${enc(t.name)}">${esc(t.name)}</a> <span class="muted">· ${esc(t.agent || "无负责 agent")}</span>`],
-    i.waitingOn && ["等谁", esc(i.waitingOn)],
-    i.chase && ["催办", `<span class="${due(i) ? "due" : ""}">${esc(i.chase)}${isOpen(i) ? ` · ${dueText(i)}` : ""}</span>`],
-    i.pr && ["PR", link(i.pr)],
-    src.length && ["来源", src.map(pathLinks).join("<br>")],
-    ["更新", `${when(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`],
-    tidy && ["需要整理", `${tag("k-chase", tidy.tidyLabel)} ${tidy.reasons.map(r => esc(r)).join("；")}<br>${esc(tidy.fix)}`],
-  ].filter(Boolean);
-  const html = `<div class="dr-h"><span class="mono muted">${esc(t.name)} / ${esc(i.id)}</span>${statusTag(i)}<button class="ghost x" data-act="close" title="关闭 (Esc)">×</button></div>
-    <div class="dr-b"><h2>${esc(i.title)}</h2>
-    <dl class="kv">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
-    ${i.next ? `<h4>下一步 / 现状</h4><div class="next">${pathLinks(i.next)}</div>` : ""}
-    ${i.artifacts.length ? `<h4>产物 · ${i.artifacts.length}</h4>${artList(t, i)}` : ""}
-    ${i.review ? `<h4>审查</h4>${reviewHtml(`${i.id}`, i.review)}` : ""}
-    ${(t.askLog.filter(a => a.item === i.id)).length ? `<h4>挂在这个事项上的提问</h4><div class="asks">${t.askLog.filter(a => a.item === i.id).map(askCard).join("")}</div>` : ""}
-    <h4>修改历史 · ${hist.length}</h4>
-    <ul class="tl">${hist.map(h => `<li><span class="when">${when(h.ts)}</span><span>${esc(evText(h))}</span></li>`).join("") || "<li>（无）</li>"}</ul></div>`;
-  if (setMarkup(el, html)) el.scrollTop = y;
-}
-
-// ---------- mermaid ----------
-const hex = h => [1, 3, 5].map(n => parseInt(h.slice(n, n + 2), 16));
-const mix = (fg, bg, a) => "#" + hex(fg).map((v, n) => Math.round(v * a + hex(bg)[n] * (1 - a)).toString(16).padStart(2, "0")).join("");
-const qt = s => String(s ?? "").replace(/[#"<>&]/g, c => ({ "#": "#35;", '"': "#quot;", "<": "#lt;", ">": "#gt;", "&": "#amp;" }[c]));
-const cut = (s, n) => (s.length > n ? s.slice(0, n) + "…" : s);
-
-function mmDefs() {
-  const panel = cssv("--panel"), ink = cssv("--ink"), red = cssv("--blocked");
-  const out = KINDS.map(([k]) => {
-    const c = cssv(`--${k}`), f = mix(c, panel, .17);
-    return `classDef ${k} fill:${f},stroke:${c},color:${ink},stroke-width:1.5px\nclassDef ${k}D fill:${f},stroke:${red},color:${ink},stroke-width:3px`;
-  });
-  out.push(`classDef task fill:${cssv("--panel-2")},stroke:${cssv("--ink-2")},color:${ink},stroke-width:1.5px`);
-  out.push(`classDef tkHot fill:${cssv("--panel-2")},stroke:${ink},color:${ink},stroke-width:3px`);
-  out.push(`classDef none fill:transparent,stroke:${cssv("--line-2")},color:${cssv("--muted")},stroke-dasharray:4 3`);
-  return out.join("\n");
-}
-
-function taskMap(t) {
-  const refs = {}, L = ["flowchart LR", mmDefs()];
-  let n = 0;
-  const node = (i, cls) => {
-    const id = `n${n++}`;
-    refs[id] = { key: keyOf(t.name, i.id) };
-    const sub = i.waitingOn && i.kind === "waiting" ? `<br/>等 ${cut(i.waitingOn, 12)}` : due(i) ? `<br/>${dueText(i)}` : "";
-    L.push(`  ${id}["<b>${qt(i.id)}</b> ${qt(cut(i.title, 17))}${qt(sub).replace(/#lt;br\/#gt;/g, "<br/>")}"]:::${cls}${due(i) && cls !== "done" ? "D" : ""}`);
-  };
-  const open = t.items.filter(isOpen);
-  const grp = (k, title, list) => {
-    if (!list.length) return null;
-    L.push(`subgraph g_${k}["${title} · ${list.length}"]`);
-    L.push("direction TB");
-    list.slice(0, 6).forEach(i => node(i, k));
-    if (list.length > 6) L.push(`  more_${k}["…另有 ${list.length - 6} 项"]:::none`);
-    L.push("end");
-    return `g_${k}`;
-  };
-  const sorted = k => open.filter(i => i.kind === k).sort(byUrgency);
-  L.push(`T["<b>${qt(t.name)}</b><br/>${t.progress.closed}/${t.items.length} 已关闭"]:::task`);
-  const src = ["blocked", "you", "waiting"].map(k => grp(k, LABEL[k], sorted(k))).filter(Boolean);
-  let act = grp("active", "进行中", sorted("active"));
-  if (!act) { L.push(`g_active["进行中 · 0"]:::none`); act = "g_active"; }
-  let rev = grp("review", "待审查", sorted("review"));
-  if (!rev) { L.push(`g_review["待审查 · 0"]:::none`); rev = "g_review"; }
-  const closed = t.items.filter(i => !isOpen(i)).sort((a, b) => b.updated.localeCompare(a.updated));
-  const dn = closed.filter(i => i.kind === "done");
-  const cx = closed.length - dn.length;
-  const doneLines = dn.slice(0, 5).map(i => `${qt(i.id)} ${qt(cut(i.title, 16))}`).join("<br/>") + (dn.length > 5 ? `<br/>…另有 ${dn.length - 5} 项` : "") || "（还没有完成的事项）";
-  L.push(`g_done["<b>完成 · ${dn.length}</b>${cx ? ` <small>另有 ${cx} 项取消</small>` : ""}<br/>${doneLines}"]:::${dn.length ? "done" : "none"}`);
-  const links = [];
-  const edge = s => links.push(s);
-  (src.length ? src : [act]).forEach(g => edge(`T --> ${g}`));
-  if (src.length) src.forEach(g => edge(`${g} -.->|解除后| ${act}`));
-  edge(`${act} ==> ${rev}`);
-  edge(`${rev} ==> g_done`);
-  L.push(...links.map(s => `  ${s}`));
-  return { code: L.join("\n"), refs };
-}
-
-function globalMap(d) {
-  const refs = {}, L = ["flowchart LR", mmDefs()];
-  const order = ["blocked", "you", "waiting", "review", "active", "done"];
-  [...d.tasks].sort((x, y) => heat(y) - heat(x)).forEach((t, a) => {
-    const hot = t.asks.length || t.counts.blocked || t.counts.you || t.chaseDue;
-    refs[`h${a}`] = { task: t.name };
-    L.push(`  h${a}["<b>${qt(cut(t.name, 24))}</b><br/>${t.progress.closed}/${t.items.length} 已关闭${t.asks.length ? ` · 待决定 ${t.asks.length}` : ""}"]:::${hot ? "tkHot" : "task"}`);
-    let prev = `h${a}`;
-    order.filter(k => t.counts[k]).forEach(k => {
-      const id = `n${a}_${k}`;
-      refs[id] = { task: t.name };
-      const dueN = k === "waiting" || k === "you" ? t.items.filter(i => i.kind === k && due(i)).length : 0;
-      L.push(`  ${id}["<b>${LABEL[k]}</b> ${t.counts[k]}${dueN ? `<br/>其中 ${dueN} 项该催` : ""}"]:::${k}${dueN ? "D" : ""}`, `  ${prev} --> ${id}`);
-      prev = id;
-    });
-  });
-  return { code: L.join("\n"), refs };
-}
-
-const mmCache = new Map();
-let mmSeq = 0;
-
-async function paintMaps() {
-  for (const el of $$(".mm[data-mm]")) {
-    const id = el.dataset.mm;
-    const b = id === "global" ? globalMap(data) : taskMap(everyTask(data).find(t => t.name === id.slice(5)) ?? { name: "", items: [], progress: {}, counts: {} });
-    if (el._code === b.code) { el._refs = b.refs; continue; }
-    el._code = b.code;
-    let svg = mmCache.get(b.code);
-    if (!svg) {
-      const rid = `mm${++mmSeq}`;
-      try {
-        const mm = await DispatchPreview.mermaid();
-        ({ svg } = await mm.render(rid, b.code));
-        mmCache.set(b.code, svg);
-      } catch (e) {
-        document.getElementById(`d${rid}`)?.remove();
-        if (el.isConnected && el._code === b.code) {
-          el.innerHTML = `<div class="mm-fail">图表渲染失败：${esc(e.message ?? e)}<details><summary>图表源码</summary><pre>${esc(b.code)}</pre></details></div>`;
-        }
-        continue;
-      }
-    }
-    if (!el.isConnected || el._code !== b.code) continue;
-    el.innerHTML = svg;
-    el.dataset.ready = "1";
-    el._refs = b.refs;
-  }
-}
+const legend = t => `<div class="legend">${ORDER.filter(k => kn(t, k) || k === "done").map(k => `<span>${g(k)}${L[k]} <small>${kn(t, k)}</small></span>`).join("")}</div>`;
 
 // ---------- 渲染 ----------
+const taskTabs = ["items", "map", "asks", "proc", "watch", "info", "log"];
 function parseRoute() {
   const p = location.hash.replace(/^#\/?/, "").split("/");
   if (p[0] === "s") return { page: "s", task: dec(p[1] ?? "") };
   if (p[0] === "f") return { page: "f", path: dec(p.slice(1).join("/")) };
-  if (p[0] === "t") return { page: "t", task: dec(p[1] ?? ""), tab: p[2] || "board" };
-  return { page: "home", tab: ["map", "tidy", "feeds", "log"].includes(p[0]) ? p[0] : "todo" };
+  if (p[0] === "t") return { page: "t", task: dec(p[1] ?? ""), tab: p[2] === "artifacts" ? "proc" : taskTabs.includes(p[2]) ? p[2] : "items" };
+  return { page: ["map", "done", "feeds"].includes(p[0]) ? p[0] : "now" };
 }
 
 // 比较渲染模板，和上次相同时保留节点（包括焦点、折叠和滚动）。
@@ -648,8 +622,14 @@ function setMarkup(el, html) {
   return true;
 }
 // 提问和事项各自有稳定编号。同一事项可能出现在多张提问卡里，不能按卡内的跳转按钮定位。
-const scrollItems = ".row[data-open], .card[data-open], tr[data-open], [data-scroll-ask]";
-const scrollKey = el => el.dataset.scrollAsk !== undefined ? `ask:${el.dataset.scrollAsk}` : `item:${el.dataset.open}`;
+const scrollItems = "[data-go][tabindex], [data-item][tabindex], [data-open], [data-scroll-item], [data-scroll-ask], [data-scroll-triage]";
+const scrollKey = el => {
+  const d = el.dataset;
+  if (d.scrollAsk !== undefined) return `ask:${d.scrollAsk}`;
+  if (d.scrollTriage !== undefined) return `triage:${d.scrollTriage}`;
+  if (d.scrollItem || d.item || d.open) return `item:${d.scrollItem ?? d.item ?? d.open}`;
+  return `task:${d.go}/${d.totab ?? ""}`;
+};
 function captureScroll(body) {
   const y = body?.scrollTop ?? 0;
   if (!y) return next => { next.scrollTop = y; };
@@ -669,14 +649,44 @@ function captureScroll(body) {
       : y;
   };
 }
+
+// 模板有变化才替换节点；若替换，按稳定的链接或操作恢复焦点。
+function captureFocus() {
+  const el = document.activeElement, root = el?.closest("#nav,#side,#main,#drawer");
+  if (!root || el === root) return () => {};
+  const attr = el.getAttributeNames().filter(a => a === "href" || a.startsWith("data-"));
+  const selector = attr.length ? el.localName + attr.map(a => `[${a}="${CSS.escape(el.getAttribute(a))}"]`).join("") : el.localName;
+  const peers = $$(selector, root);
+  const scope = el.closest(scrollItems), key = scope && scrollKey(scope);
+  const at = peers.indexOf(el);
+  return () => {
+    if (el.isConnected) return;
+    const matches = $$(selector, root);
+    const match = key ? matches.find(e => { const s = e.closest(scrollItems); return s && scrollKey(s) === key; }) : matches[at];
+    match?.focus({ preventScroll: true });
+  };
+}
 let preview, drawerSelection;
 function paint(keep) {
-  const main = $("#main");
-  const sideEl = $("#side"), sy = sideEl.scrollTop;
-  rt = parseRoute();
+  if (!data) return;
+  const main = $("#main"), sideEl = $("#side"), sy = sideEl.scrollTop;
+  const restoreFocus = keep ? captureFocus() : undefined;
   document.body.classList.toggle("shotmode", rt.page === "s");
-  if (setMarkup(sideEl, rt.page === "s" ? "" : side(data))) sideEl.scrollTop = sy;
-  if (rt.page === "f") {
+  document.body.classList.toggle("wide", rt.page === "map" || rt.page === "done");
+  $("#stale").hidden = !data.stale;
+  if (!data.stats) {
+    preview = undefined;
+    document.title = "调度台";
+    setMarkup($("#nav"), "");
+    setMarkup(sideEl, "");
+    setMarkup($("#drawer"), "");
+    $("#drawer").hidden = true;
+    setMarkup(main, `<div class="body"><p class="err">${STALE}</p></div>`);
+    return;
+  }
+  chrome(rt);
+  if (setMarkup(sideEl, rt.page === "s" ? "" : side(rt))) sideEl.scrollTop = sy;
+  if (rt.page === "f" && !q) {
     if (preview?.path !== rt.path) {
       markup.delete(main); // 同一套标签也可能是另一份文件，需要新阅读节点
       setMarkup(main, `<div id="file-header"></div><div class="body"><div class="fileview" id="fv">${DispatchPreview.shell}</div></div>`);
@@ -685,13 +695,19 @@ function paint(keep) {
     setMarkup($("#file-header"), fileHeader(rt.path));
   } else {
     preview = undefined;
-    const restore = captureScroll(keep ? $(".body", main) : null);
-    const changed = setMarkup(main, rt.page === "s" ? summary(data) : rt.page === "t" ? detail(data) : home(data));
-    const nb = $(".body", main);
-    if (nb && (changed || !keep)) restore(nb);
-    void paintMaps();
+    const body = $(".body", main), restore = captureScroll(keep ? body : null), mx = keep ? $(".map", body ?? main)?.scrollLeft : 0;
+    const page = rt.page === "feeds" ? pageFeeds() : q ? pageSearch() : rt.page === "s" ? summary(data) : rt.page === "t" ? pageTask(rt.task, rt.tab) : rt.page === "map" ? pageMap() : rt.page === "done" ? pageDone() : pageNow();
+    const changed = setMarkup(main, `<div class="body">${page}</div>`);
+    if (changed || !keep) restore($(".body", main));
+    const map = $(".map", main);
+    if (map && mx) map.scrollLeft = mx;
   }
   drawer();
+  restoreFocus?.();
+}
+
+function pageFeeds() {
+  return `<div class="eye">${esc(data.today)} · 接收与分拣</div><h1>接收与分拣</h1><div class="feeds">${homeFeeds(data)}</div>`;
 }
 
 let loadSequence = 0;
@@ -701,8 +717,9 @@ async function load(keep) {
     const res = await fetch("data.json", { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const latest = await res.json();
-    if (seq !== loadSequence) return;
+    if (seq !== loadSequence) return false;
     data = latest;
+    if (!data.stats) { paint(keep); return true; }
     // 分拣记录按「离文件尾多少条」翻页：首屏变了（来了新记录），旧页的偏移就对不上，清掉让用户重新翻，不留漏行
     const rows0 = data.monitors.triage.rows, head = `${rows0.length}|${rows0[0] ? triageKey(rows0[0]) : ""}`;
     if (triageMore.head && triageMore.head !== head && triageMore.rows.length) { triageMore = { rows: [], more: true, loading: false, head }; triageReset = true; }
@@ -713,17 +730,15 @@ async function load(keep) {
     setMarkup($("#main"), `<div class="body"><p class="err">读不到任务表数据：${esc(e.message)}</p></div>`);
     return false;
   }
-  idx = index(data);
-  if (sel && !idx.has(sel)) sel = null;
-  // 顶栏状态点：接收程序整体健康，点开是「接收与分拣」
-  const bad = sick(data), warn = data.monitors.health.some(h => h.state === "partial");
-  const gen = $("#gen");
-  const none = !data.monitors.health.length; // 刚启动、健康文件还没写出：不能当正常
-  gen.className = `chip${none ? " warn" : bad.some(h => h.state === "down") ? " bad" : bad.length ? " late" : warn ? " warn" : ""}`;
-  gen.textContent = `${none ? "等待接收程序报到" : bad.length ? `${bad.map(h => h.label).join("、")} 异常` : warn ? "接收有报错" : "接收正常"} · ${when(data.generated)}`;
+  tasks = new Map(data.tasks.map(t => [t.name, t]));
+  if (sel) {
+    const [name, id] = sel.split("/").map(dec);
+    if (!T(name)?.items.some(i => i.id === id)) sel = null;
+  }
   paint(keep);
   return true;
 }
+
 
 // ---------- 交互 ----------
 async function copy(text) {
@@ -731,86 +746,115 @@ async function copy(text) {
     const ta = Object.assign(document.createElement("textarea"), { value: text });
     document.body.append(ta); ta.select(); document.execCommand("copy"); ta.remove();
   }
-  $("#gen").textContent = "已复制，可以粘进 Slack";
+  toast(`已复制：${cut(text, 28)}`);
 }
-function setSel(key, open) {
+function pop(html) { const p = $("#pop"); p.hidden = !html; p.innerHTML = html ? `<div class="in">${html}</div>` : ""; }
+const help = () => `<h3>快捷键与说明</h3><dl><dt><kbd>/</kbd></dt><dd>搜索（任务、正式产出、事项、提问、过程产物）</dd><dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd>总览 / 进度图 / 交付</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在行之间下移 / 上移</dd><dt><kbd>Enter</kbd></dt><dd>打开选中的行</dd><dt><kbd>Esc</kbd></dt><dd>关抽屉 / 清搜索 / 清筛选 / 关浮层</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl><p class="note" style="margin-top:12px">看板只读：点击提问票上的任意选项或复制按钮，到会话粘贴发送即可。记完成四条件：提问已关、事项已关（含搁置）、至少一份正式产出、审查通过。</p>`;
+
+function clearSearch() { q = ""; $("#q").value = ""; }
+function go(hash) {
+  clearSearch();
+  if ((location.hash || "#/") === hash) paint(false);
+  else location.hash = hash;
+}
+function setSel(key) {
   sel = key;
-  $$("[data-open]").forEach(e => e.classList.toggle("sel", e.dataset.open === key));
-  if (open || !$("#drawer").hidden) drawer();
-  if (key) $(`[data-open="${CSS.escape(key)}"]`)?.scrollIntoView({ block: "nearest" });
+  for (const el of $$(".irow[data-item],.mrow[data-item]")) el.classList.toggle(el.classList.contains("mrow") ? "selrow" : "sel", el.dataset.item === sel);
+  drawer();
 }
-function move(dir) {
-  const rows = $$("#main .row[data-open], #main .card[data-open], #main tr[data-open]");
-  if (!rows.length) return;
-  const at = rows.findIndex(e => e.dataset.open === sel);
-  setSel(rows[Math.max(0, Math.min(rows.length - 1, at < 0 ? (dir > 0 ? 0 : rows.length - 1) : at + dir))].dataset.open);
-}
-function setView(v) { view = view === v && v !== "all" ? "all" : v; q = ""; $("#q").value = ""; if (rt.page !== "home" || rt.tab !== "todo") location.hash = "#/"; else paint(false); }
-function showHelp(on) {
-  const h = $("#help");
-  h.hidden = !on;
-  if (on) h.innerHTML = `<div class="box"><h2>快捷键</h2><dl>
-    <dt><kbd>/</kbd></dt><dd>搜索事项、任务、下一步</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在事项列表里下移 / 上移</dd>
-    <dt><kbd>Enter</kbd></dt><dd>打开选中事项的详情抽屉</dd><dt><kbd>Esc</kbd></dt><dd>关抽屉 / 清搜索 / 关帮助</dd>
-    <dt><kbd>1</kbd>–<kbd>7</kbd></dt><dd>切换当前页的标签</dd><dt><kbd>h</kbd></dt><dd>回总览</dd>
-    <dt><kbd>c</kbd></dt><dd>任务页：复制给同事的文字</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl></div>`;
+function activate(el) {
+  const d = el.dataset;
+  if (d.item) {
+    if (q && rt.page !== "feeds") { sel = d.item; go(`#/t/${d.item.split("/")[0]}`); }
+    else setSel(d.item);
+  } else if (d.go) go(`#/t/${d.go}${d.totab ? `/${d.totab}` : ""}`);
 }
 
+window.addEventListener("hashchange", () => {
+  const was = rt;
+  rt = parseRoute();
+  if (was?.page !== rt.page || was?.task !== rt.task) {
+    flt = nextFlt;
+    hold = nextHold;
+  }
+  nextFlt = nextHold = null;
+  clearSearch();
+  paint(false);
+  if (data?.stats && rt.page === "t" && rt.tab === "proc") void load(true);
+});
+document.addEventListener("toggle", e => {
+  const k = e.target.dataset?.fold ?? e.target.dataset?.g;
+  if (k && e.target.tagName === "DETAILS" && e.target.isConnected) folds.set(k, e.target.open);
+}, true);
 document.addEventListener("click", e => {
-  const t = e.target;
-  if (t.closest("#help .box")) return;
-  if (!$("#help").hidden) return showHelp(false);
-  const copyName = t.closest("[data-copy]")?.dataset.copy;
-  if (copyName) { const tk = data?.tasks.find(x => x.name === copyName); if (tk) copy(shareText(tk, data.today)); return; }
-  const act = t.closest("[data-act]")?.dataset.act;
-  if (act === "close") return setSel(null, true);
-  if (act === "help") return showHelp(true);
-  if (act === "closed") { showClosed = !showClosed; return paint(true); }
-  if (act === "clearq") { q = ""; $("#q").value = ""; return paint(true); }
-  if (act === "tmore") return loadMoreTriage();
-  const tc = t.closest("[data-tcat]")?.dataset.tcat;
-  if (tc) { tcat = tc; return paint(true); }
-  const v = t.closest("[data-view]")?.dataset.view;
-  if (v) return setView(v);
-  const mmNode = t.closest(".mm .node");
-  if (mmNode) {
-    const ref = $(".mm", mmNode.closest(".mmwrap"))._refs?.[/flowchart-(\w+?)-\d+/.exec(mmNode.id)?.[1]];
-    if (ref?.task) location.hash = `#/t/${enc(ref.task)}`;
-    else if (ref?.key) setSel(ref.key, true);
+  if (e.target.id === "pop") return pop("");
+  if (!$("#pop").hidden) return;
+  const a = e.target.closest("a[href]");
+  if (a) {
+    if (a.getAttribute("href") === (location.hash || "#/") && (q || flt || hold)) {
+      clearSearch();
+      flt = hold = null;
+      paint(false);
+    }
     return;
   }
-  const o = t.closest("[data-open]");
-  if (o && !t.closest("a")) setSel(o.dataset.open, true);
+  const x = e.target.closest("[data-item],[data-copy],[data-share],[data-act],[data-filter],[data-flt],[data-fltgo],[data-jump],[data-hold],[data-holdgo],[data-mapopt],button[data-fold],[data-go],[data-tcat]");
+  if (!x) return;
+  const d = x.dataset;
+  if (d.act === "help") return pop(help());
+  if (!data?.stats) return;
+  if (d.act === "close") return setSel(null);
+  if (d.act === "clearq") { clearSearch(); return paint(true); }
+  if (d.act === "tmore") return loadMoreTriage();
+  if (d.tcat) { tcat = d.tcat; return paint(true); }
+  if (d.jump) {
+    if (flt) { flt = null; paint(true); }
+    const el = document.getElementById(d.jump);
+    if (el) { if (el.tagName === "DETAILS") el.open = true; el.scrollIntoView({ block: "start" }); }
+    return;
+  }
+  if (d.flt !== undefined) { flt = !d.flt || flt === d.flt ? null : d.flt; return paint(true); }
+  if (d.hold !== undefined) { hold = hold === d.hold ? null : d.hold; return paint(true); }
+  if (d.holdgo !== undefined) { nextHold = d.holdgo; return go("#/map"); }
+  if (d.mapopt) { if (d.mapopt === "shut") mapShut = !mapShut; else mapDone = !mapDone; return paint(true); }
+  if (d.fltgo) {
+    if (rt.page === "now") { flt = d.fltgo; return go("#/"); }
+    nextFlt = d.fltgo;
+    return go("#/");
+  }
+  if (d.copy !== undefined) return copy(d.copy);
+  if (d.share !== undefined) return copy(shareText(T(d.share), data.today));
+  if (d.filter) { shelf = d.filter; return paint(true); }
+  if (d.fold) { folds.set(d.fold, !(folds.get(d.fold) ?? x.getAttribute("aria-expanded") === "true")); return paint(true); }
+  activate(x);
 });
-document.addEventListener("toggle", e => { const g = e.target.dataset?.g; if (g) gopen.set(g, e.target.open); }, true);
-// 导航立即绘制；进入产物列表时顺便更新磁盘文件清单
-window.addEventListener("hashchange", () => {
-  if (data) paint(false);
-  if (!data || /^#\/t\/[^/]+\/artifacts/.test(location.hash)) void load(true);
-});
-$("#q").addEventListener("input", e => {
-  q = e.target.value.trim();
-  if (q && (rt.page === "home" ? rt.tab !== "todo" && rt.tab !== "feeds" : true)) { location.hash = "#/"; return; }
-  paint(true);
-});
+$("#q").addEventListener("input", e => { q = e.target.value.trim(); paint(false); });
 document.addEventListener("keydown", e => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
-  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable;
   if (e.key === "Escape") {
-    if (!$("#help").hidden) return showHelp(false);
-    if (typing) { if (e.target.value) { q = ""; e.target.value = ""; paint(true); } e.target.blur(); return; }
-    if (sel) return setSel(null, true);
-    return;
+    if (!$("#pop").hidden) return pop("");
+    if (q) { clearSearch(); $("#q").blur(); return paint(false); }
+    if (typing) { e.target.blur(); return; }
+    if (sel) return setSel(null);
+    flt = hold = null;
+    return paint(true);
   }
   if (typing) return;
+  if (e.key === "?") return pop($("#pop").hidden ? help() : "");
+  if (!$("#pop").hidden) return;
   if (e.key === "/") { e.preventDefault(); $("#q").focus(); }
-  else if (e.key === "?") showHelp($("#help").hidden);
-  else if (e.key === "j") move(1);
-  else if (e.key === "k") move(-1);
-  else if (e.key === "Enter" && sel && e.target.closest?.("[data-open]") !== null || (e.key === "Enter" && sel && document.activeElement === document.body)) setSel(sel, true);
-  else if (e.key === "h") location.hash = "#/";
-  else if (e.key === "c" && rt.page === "t") $("[data-copy]")?.click();
-  else if (/^[1-7]$/.test(e.key)) $$(".tabs a")[Number(e.key) - 1]?.click();
+  else if (e.key === "1") go("#/");
+  else if (e.key === "2") go("#/map");
+  else if (e.key === "3") go("#/done");
+  else if (e.key === "j" || e.key === "k") {
+    const rows = $$("#main [tabindex='0']"), at = rows.indexOf(document.activeElement);
+    const next = at < 0 ? (e.key === "j" ? 0 : rows.length - 1) : at + (e.key === "j" ? 1 : -1);
+    if (rows.length) { e.preventDefault(); rows[Math.max(0, Math.min(rows.length - 1, next))].focus(); }
+  } else if (e.key === "Enter" && document.activeElement?.matches("#main [tabindex='0']")) {
+    e.preventDefault();
+    activate(document.activeElement);
+  }
 });
 
 // 任务数据和正在读的产物分别检查：任务更新不拆阅读页，产物更新由读者点开。

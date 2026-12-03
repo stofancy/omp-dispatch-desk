@@ -102,3 +102,27 @@ test("负责 agent 的任务卡末尾附要它补写的事项（最多 3 条）�
 	expect(card.match(/^- \[T\d\]/gm)?.length).toBe(3);
 	expect(taskCard(l.tasks.get("PROJ-7") as Task)).not.toContain("补写");
 });
+
+test("任务视图和任务卡列正式产出及任务先后，事项表在现有列写排在和等谁", () => {
+	const l = foldEvents([
+		ev(0, "task", "A", { after_add: ["B"], output_add: [{ kind: "PR", title: "合入修复", ref: "https://example.org/pr/1" }] }),
+		ev(1, "item", "A", { id: "T1", state: "等别人", waiting_who: ["Bo"], after_add: ["B/T1"], next: "跟进" }),
+	]);
+	const task = l.tasks.get("A")!;
+	const view = renderTask(l, task, [...l.items.get("A")!.values()]);
+	for (const text of [view, taskCard(task)]) {
+		expect(text).toContain("排在哪些任务之后：B");
+		expect(text).toContain("PR：合入修复 — https://example.org/pr/1");
+	}
+	expect(view).toContain("| 等别人；等谁：Bo | 跟进；排在：B/T1 |");
+});
+
+test("摘要的等你件数合并提问和事项，不重复计入提问指向的事项", () => {
+	const l = foldEvents([
+		ev(0, "task", "A"),
+		ev(1, "item", "A", { id: "T1", title: "批准上线", state: "等你" }),
+		ev(2, "item", "A", { id: "T2", title: "打开记录", state: "等你" }),
+		ev(3, "ask", "A", { n: 1, text: "今天上线吗", item: "T1" }),
+	]);
+	expect(snapshot([], l)).toContain("Waiting on the operator (2):\n[1] (A) 今天上线吗\n[T2] (A) 打开记录\n");
+});

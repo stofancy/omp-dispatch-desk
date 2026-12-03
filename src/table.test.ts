@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { agentTaken, checkItemState, isDone, tidyItems, doneBlocker, foldEvents, isReviewerName, needsReview, openTasks, pendingByTask, takeover, taskOfAgent, taskOfReviewer } from "./table";
+import { pendingByTask } from "./derive";
+import { afterError, afterHint, agentTaken, askBlocker, checkItemState, closeBlocker, doneBlocker, foldEvents, isDone, isReviewerName, needsReview, openTasks, takeover, taskOfAgent, taskOfReviewer, tidyItems } from "./table";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -65,7 +66,7 @@ test("审查者的名字对到它审的任务：带序号、被 omp 加了后缀
 });
 
 test("记成完成之前：没登记负责 agent 或判据的不行；没审查、最近一次不通过的不行；最近一次通过才行", () => {
-	const base = ev("task", "A", { agent: "TaskA", done_when: "x" });
+	const base = ev("task", "A", { agent: "TaskA", done_when: "x", output_add: [{ kind: "结论", title: "处理完毕" }] });
 	const pass = ev("review", "A", { verdict: "pass", by: "TaskAReview", evidence: "e" });
 	const fail = ev("review", "A", { verdict: "fail", by: "TaskAReview2", evidence: "e", findings: "f" });
 	const blocker = (events: string[], name = "A") => doneBlocker(foldEvents(events), name);
@@ -78,7 +79,7 @@ test("记成完成之前：没登记负责 agent 或判据的不行；没审查�
 
 test("重新打开的任务：之前的通过不算数，再完成要重新审", () => {
 	const l = foldEvents([
-		ev("task", "A", { agent: "TaskA", done_when: "x" }),
+		ev("task", "A", { agent: "TaskA", done_when: "x", output_add: [{ kind: "结论", title: "处理完毕" }] }),
 		ev("review", "A", { verdict: "pass", by: "TaskAReview", evidence: "e" }),
 		ev("task", "A", { status: "完成" }),
 		ev("task", "A", { status: "进行中" }),
@@ -99,21 +100,22 @@ test("事项的审查记在事项上，不算整个任务的；重新打开的�
 	expect(foldEvents([...events, ev("item", "A", { id: "T1", status: "进行中" })]).items.get("A")?.get("T1")?.review).toBeUndefined();
 });
 
-test("任务下的事项都关闭了、完成的过了审查：任务可以直接记完成；还有没关闭的事项就要整个任务的审查", () => {
+test("事项都关闭、完成的各自审过：有正式产出就能记完成，不用另审整个任务", () => {
+	const output_add = [{ kind: "结论", title: "处理完毕" }];
 	const events = [
-		ev("task", "A", { agent: "TaskA", done_when: "x" }),
+		ev("task", "A", { agent: "TaskA", done_when: "x", output_add }),
 		ev("item", "A", { id: "T1", status: "待审查" }),
 		ev("item", "A", { id: "T2", status: "进行中" }),
 		ev("review", "A", { item: "T1", verdict: "pass", by: "TaskAReview", evidence: "e" }),
 		ev("item", "A", { id: "T1", status: "完成" }),
 	];
-	expect(doneBlocker(foldEvents(events), "A")).toContain("its items are not all closed with a passing review each");
+	expect(doneBlocker(foldEvents(events), "A")).toContain("open items: T2");
 	const closed = [...events, ev("item", "A", { id: "T2", status: "取消" })];
 	expect(doneBlocker(foldEvents(closed), "A")).toBeUndefined();
 	// 全是取消的、没有一项审过：不算
-	expect(doneBlocker(foldEvents([ev("task", "B", { agent: "TaskB", done_when: "x" }), ev("item", "B", { id: "T1", status: "取消" })]), "B")).toContain("no passing review");
+	expect(doneBlocker(foldEvents([ev("task", "B", { agent: "TaskB", done_when: "x", output_add }), ev("item", "B", { id: "T1", status: "取消" })]), "B")).toContain("no passing review");
 	// 有一项是完成但没审过（这道关卡之前记的）：不算
-	expect(doneBlocker(foldEvents([ev("task", "C", { agent: "TaskC", done_when: "x" }), ev("item", "C", { id: "T0", status: "完成" }), ev("item", "C", { id: "T1", status: "待审查" }), ev("review", "C", { item: "T1", verdict: "pass", by: "TaskCReview", evidence: "e" }), ev("item", "C", { id: "T1", status: "完成" })]), "C")).toContain("no passing review");
+	expect(doneBlocker(foldEvents([ev("task", "C", { agent: "TaskC", done_when: "x", output_add }), ev("item", "C", { id: "T0", status: "完成" }), ev("item", "C", { id: "T1", status: "待审查" }), ev("review", "C", { item: "T1", verdict: "pass", by: "TaskCReview", evidence: "e" }), ev("item", "C", { id: "T1", status: "完成" })]), "C")).toContain("no passing review");
 	// 任务记完成后又打开：事项各自审过不算，要整个任务重新审
 	const reopened = [...closed, ev("task", "A", { status: "完成" }), ev("task", "A", { status: "进行中" })];
 	expect(doneBlocker(foldEvents(reopened), "A")).toContain("a reopened task needs a new review of the task as a whole");
@@ -141,7 +143,7 @@ test("交回没记任务表：记下；之后这个任务有事项更新就清�
 		ev("unrecorded", "PROJ-8", { agent: "Proj8", handback: "做完" }),
 	]);
 	expect(l.unrecorded.get("PROJ-8")).toMatchObject({ agent: "Proj8", handback: "做完" });
-	expect(tidyItems(l, "PROJ-8", "2026-11-30")[0].reasons).toEqual(expect.arrayContaining(["没写催办日期", "没写等谁"]));
+	expect(tidyItems(l, "PROJ-8", "2026-11-30")[0].reasons).toEqual(["没写催办日期", "没写等谁", "没登记等的是谁"]);
 	const l2 = foldEvents([ev("unrecorded", "PROJ-8", { agent: "Proj8", handback: "做完" }), ev("item", "PROJ-8", { id: "T1", next: "x", by: "main" })]);
 	expect(l2.unrecorded.has("PROJ-8")).toBe(true);
 	const l3 = foldEvents([ev("unrecorded", "PROJ-8", { agent: "Proj8", handback: "做完" }), ev("item", "PROJ-8", { id: "T1", next: "x", by: "Proj8.Helper" })]);
@@ -154,10 +156,10 @@ test("记事项的状态校验：只收固定写法，等别人要等谁和催�
 	expect(checkItemState({ status: "不归我们（Andy 和 Booking.com 在跟）" }).state).toBe("不归我们");
 	expect(checkItemState({ state: "不归我们" }).error).toContain("waiting_on");
 	expect(checkItemState({ state: "等别人", waiting_on: "Bo" }).error).toContain("chase");
-	expect(checkItemState({ status: "等别人（Bo）", chase: "2026-12-03" }).state).toBe("等别人");
+	expect(checkItemState({ status: "等别人（Bo）", chase: "2026-12-03", waiting_who: ["Bo"] }).state).toBe("等别人");
 	expect(checkItemState({ state: "等别人", chase: "12-03", waiting_on: "Bo" }).error).toContain("YYYY-MM-DD");
 	expect(checkItemState({ next: "x" } as never)).toEqual({});
-	const old = foldEvents([ev("item", "P", { id: "T1", state: "等别人", waiting_on: "Bo", chase: "2026-12-03" })]).items.get("P")?.get("T1");
+	const old = foldEvents([ev("item", "P", { id: "T1", state: "等别人", waiting_on: "Bo", chase: "2026-12-03", waiting_who: ["Bo"] })]).items.get("P")?.get("T1");
 	expect(checkItemState({ state: "等别人" }, old).state).toBe("等别人");
 	expect(isDone("不归我们（Andy 在跟）")).toBe(true);
 	expect(needsReview("不归我们（Andy 在跟）")).toBe(false);
@@ -169,7 +171,7 @@ test("需要整理只收三类：写法不规范、等别人缺项、进行中�
 		ev("item", "P", { id: "B", status: "等别人" }),
 		ev("item", "P", { id: "C", status: "进行中" }),
 		ev("item", "P", { id: "D", status: "等你" }),
-		ev("item", "P", { id: "E", state: "等别人", waiting_on: "Bo", chase: "2026-11-01" }),
+		ev("item", "P", { id: "E", state: "等别人", waiting_on: "Bo", chase: "2026-11-01", waiting_who: ["Bo"] }),
 		ev("item", "P", { id: "F", status: "搁置（等合并）" }),
 	]);
 	const got = Object.fromEntries(tidyItems(l, "P", "2026-12-01").map(x => [x.item.id, x.kind]));
@@ -177,11 +179,11 @@ test("需要整理只收三类：写法不规范、等别人缺项、进行中�
 	expect(tidyItems(l, "P", "2026-12-01").find(x => x.item.id === "A")?.fix).toContain("完成");
 });
 
-test("state 和 status 说法要一致；旧事项括号里写过等谁，只补催办日期也收；空 chase 清掉催办日期", () => {
+test("state 和 status 说法要一致；旧事项括号里的等谁可保留，空 chase 清掉催办日期", () => {
 	expect(checkItemState({ state: "完成", status: "等别人（x）" }).error).toContain("must start with state");
 	expect(checkItemState({ state: "完成", status: "完成（审查通过）" }).state).toBe("完成");
 	const old = foldEvents([ev("item", "P", { id: "T10", status: "等别人（Cloud）" })]).items.get("P")?.get("T10");
-	expect(checkItemState({ state: "等别人", chase: "2026-12-05" }, old)).toEqual({ state: "等别人", waiting_on: "Cloud", chase: "2026-12-05" });
+	expect(checkItemState({ state: "等别人", chase: "2026-12-05", waiting_who: ["Cloud"] }, old)).toEqual({ state: "等别人", waiting_on: "Cloud", chase: "2026-12-05", waiting_who: ["Cloud"] });
 	expect(checkItemState({ chase: "" })).toEqual({ chase: "" });
 	const withChase = foldEvents([ev("item", "P", { id: "T1", state: "进行中", chase: "2026-12-05" }), ev("item", "P", { id: "T1", chase: "" })]).items.get("P")?.get("T1");
 	expect(withChase?.chase).toBe("");
@@ -190,8 +192,8 @@ test("state 和 status 说法要一致；旧事项括号里写过等谁，只补
 
 test("补催办日期时把括号里的等谁记进 waiting_on；只改 chase 也按原状态校验；空白 chase 当清空", () => {
 	const old = foldEvents([ev("item", "P", { id: "T10", status: "等别人（Cloud）" })]).items.get("P")?.get("T10");
-	const fix = checkItemState({ state: "等别人", chase: "2026-12-05" }, old);
-	expect(fix).toEqual({ state: "等别人", waiting_on: "Cloud", chase: "2026-12-05" });
+	const fix = checkItemState({ state: "等别人", chase: "2026-12-05", waiting_who: ["Cloud"] }, old);
+	expect(fix).toEqual({ state: "等别人", waiting_on: "Cloud", chase: "2026-12-05", waiting_who: ["Cloud"] });
 	const after = foldEvents([ev("item", "P", { id: "T10", status: "等别人（Cloud）" }), ev("item", "P", { id: "T10", ...fix })]);
 	const item = after.items.get("P")?.get("T10");
 	expect(item).toMatchObject({ status: "等别人", waiting_on: "Cloud", chase: "2026-12-05" });
@@ -242,4 +244,107 @@ test("事项产物：artifacts_add 累加去重，artifacts_remove 撤下，其�
 	const ev = (extra: Record<string, unknown>) => JSON.stringify({ ts: "2026-12-01T00:00:00.000Z", sid: "s", kind: "item", line: "P-1", id: "T1", ...extra });
 	const l = foldEvents([ev({ title: "x", artifacts_add: ["lines/P-1/a.md", "lines/P-1/b.md"] }), ev({ artifacts_add: ["lines/P-1/a.md", "https://x.io/p"] }), ev({ next: "n" }), ev({ artifacts_remove: ["lines/P-1/b.md"] })]);
 	expect(l.items.get("P-1")?.get("T1")?.artifacts).toEqual(["lines/P-1/a.md", "https://x.io/p"]);
+});
+
+test("记完成一次列出三条缺口；任务审查通过也不跳过，产出可以随本次登记", () => {
+	const task = ev("task", "A", { agent: "Owner", done_when: "x" });
+	const pass = ev("review", "A", { verdict: "pass" });
+	const open = [ev("item", "A", { id: "T1", state: "搁置" }), ev("ask", "A", { n: 1, text: "?" })];
+	for (const events of [[task, ...open], [task, ...open, pass]]) {
+		expect(doneBlocker(foldEvents(events), "A")).toMatch(/unanswered questions: #1; open items: T1; no formal output/);
+	}
+	expect(doneBlocker(foldEvents([task, pass]), "A", undefined, undefined, { add: [{ kind: "结论", title: "结果" }] })).toBeUndefined();
+});
+
+test("记完成时撤下最后一份产出要拒收，同名重新登记则保留", () => {
+	const l = foldEvents([
+		ev("task", "A", { agent: "Owner", done_when: "x", output_add: [{ kind: "结论", title: "结果" }] }),
+		ev("review", "A", { verdict: "pass" }),
+	]);
+	const remove = ["结果"], add = [{ kind: "文档" as const, title: "结果", ref: "lines/A/result.md" }];
+	expect(doneBlocker(l, "A", undefined, undefined, { remove })).toContain("no formal output");
+	expect(doneBlocker(l, "A", undefined, undefined, { remove, add })).toBeUndefined();
+	expect(foldEvents([ev("task", "A", { output_remove: remove, output_add: add })]).tasks.get("A")?.outputs).toEqual(add);
+});
+
+test("取消只拦没答的提问；关闭任务不能开提问，日常始终可以", () => {
+	const item = ev("item", "A", { id: "T1", state: "进行中" });
+	const ask = ev("ask", "A", { n: 9, text: "?" });
+	expect(closeBlocker(foldEvents([item, ask]), "A")).toMatch(/#9.*tasktable_ask action=close or action=move/);
+	expect(closeBlocker(foldEvents([item, ask, ev("ask_close", "A", { n: 9 })]), "A")).toBeUndefined();
+	const l = foldEvents([ev("task", "A", { status: "取消" }), ev("task", "日常", { status: "取消" })]);
+	expect(askBlocker(l, "A")).toMatch(/closed.*open task, a new task, or 日常/);
+	expect(askBlocker(l, "日常")).toBeUndefined();
+});
+
+test("等别人必须登记名字；整组替换，离开等别人时清空", () => {
+	const waiting = { id: "T1", state: "等别人", waiting_on: "等答复", chase: "2026-12-05" };
+	const p = ev("item", "A", { ...waiting, waiting_who: ["旧人"] });
+	const before = foldEvents([p]).items.get("A")!.get("T1");
+	expect(checkItemState(waiting).error).toContain("needs waiting_who");
+	const legacy = foldEvents([ev("item", "A", waiting)]).items.get("A")!.get("T1");
+	expect(checkItemState({}, legacy).error).toBeUndefined();
+	expect(checkItemState({ chase: "2026-12-06" }, legacy).error).toBeUndefined();
+	expect(checkItemState({ waiting_who: [" "] }, legacy).error).toContain("needs waiting_who");
+	expect(checkItemState({ waiting_who: [" "] }, before).error).toContain("needs waiting_who");
+	expect(checkItemState({ state: "进行中", waiting_who: [] }, before).error).toContain("only for state 等别人");
+	const fix = checkItemState({ waiting_who: [" ", " Bo ", " Li"] }, before);
+	const events = [p, ev("item", "A", { id: "T1", ...fix })];
+	expect(foldEvents(events).items.get("A")!.get("T1")?.waiting_who).toEqual(["Bo", "Li"]);
+	expect(foldEvents([...events, ev("item", "A", { id: "T1", state: "进行中" })]).items.get("A")!.get("T1")?.waiting_who).toBeUndefined();
+});
+
+test("先后校验拒收没登记的目标和自指", () => {
+	const l = foldEvents([ev("task", "A"), ev("item", "Old", { id: "T1" })]);
+	expect(afterError(l, "A", undefined, ["Old"])).toContain("not registered");
+	expect(afterError(l, "A", "T1", ["Old/T2"])).toContain("nonexistent item");
+	expect(afterError(l, "A", undefined, ["A"])).toContain("itself");
+	expect(afterError(l, "A", "T1", ["A/T1"])).toContain("itself");
+});
+
+test("先后校验拒收事项环、任务环和任务与事项合起来的环", () => {
+	const l = foldEvents([
+		ev("task", "A", { after_add: ["B"] }), ev("task", "B"),
+		ev("item", "A", { id: "T1" }), ev("item", "A", { id: "T2", after_add: ["T1"] }),
+		ev("item", "B", { id: "T1" }),
+	]);
+	expect(afterError(l, "A", "T1", ["T2"])).toContain("cycle");
+	expect(afterError(l, "B", undefined, ["A"])).toContain("cycle");
+	expect(afterError(l, "B", "T1", ["A/T1"])).toContain("cycle");
+});
+
+test("先后校验：两任务的事项交错但不绕回不是环", () => {
+	const l = foldEvents([
+		ev("item", "A", { id: "T1", after_add: ["B/T1"] }), ev("item", "A", { id: "T2" }),
+		ev("item", "B", { id: "T1" }), ev("item", "B", { id: "T2" }),
+	]);
+	expect(afterError(l, "B", "T2", ["A/T2"])).toBeUndefined();
+});
+
+test("先后提示只列没登记、确实存在的同任务事项", () => {
+	const l = foldEvents([
+		ev("item", "A", { id: "T1", after_add: ["A/T3"] }), ev("item", "A", { id: "T2" }), ev("item", "A", { id: "T3" }),
+	]);
+	expect(afterHint(l, "A", "T1", "T1 在 T2、T3、T4 之后")).toMatch(/mentions T2\..*after_add/);
+	expect(afterHint(l, "A", "T1", "跟进 T3")).toBeUndefined();
+});
+
+test("正式产出同名覆盖，任务和事项的先后都能撤下", () => {
+	const l = foldEvents([
+		ev("task", "A", { output_add: [{ kind: "文档", title: "方案", ref: "a.md" }, { kind: "消息", title: "通知" }], after_add: ["B", "C"] }),
+		ev("task", "A", { output_add: [{ kind: "结论", title: "方案" }], output_remove: ["通知"], after_add: ["B"], after_remove: ["C"] }),
+		ev("item", "A", { id: "T3", after_add: ["T1", "T2"] }), ev("item", "A", { id: "T3", after_remove: ["T1"] }),
+	]);
+	expect(l.tasks.get("A")).toMatchObject({ outputs: [{ kind: "结论", title: "方案" }], after: ["B"] });
+	expect(l.items.get("A")!.get("T3")?.after).toEqual(["T2"]);
+});
+
+test("任务关闭时间只在每轮首次关闭时记，重开清掉关闭时间", () => {
+	const close = ev("task", "A", { status: "完成" });
+	const closed = [ev("task", "A"), close, ev("task", "A", { title: "新标题" })];
+	expect(foldEvents(closed).tasks.get("A")?.closedAt).toBe(JSON.parse(close).ts);
+	const reopen = [...closed, ev("task", "A", { status: "进行中" })];
+	expect(foldEvents(reopen).tasks.get("A")?.closedAt).toBeUndefined();
+	const cancel = ev("task", "A", { status: "取消" });
+	expect(foldEvents([...reopen, cancel]).tasks.get("A")).toMatchObject({ closedAt: JSON.parse(cancel).ts, reopens: 1 });
 });

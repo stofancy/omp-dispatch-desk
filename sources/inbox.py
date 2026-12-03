@@ -79,6 +79,20 @@ def open_tasks():
     return {t["name"] for t in names} if isinstance(names, list) else None
 
 
+def bind_channels(configured, plan_slack, open_names, name_of):
+    """整频道监听必须绑定一个未完成的任务：config.json 的频道带 line 且任务没关才算；任务登记的整频道（watch_add）算那个任务的。
+    没绑定的（没写 line、任务已完成或取消）不读，返回 (读的频道, 被忽略的频道名)。任务一关，它的整频道监听自动撤掉。"""
+    channels = {ch: {**meta, "line": live_line(meta.get("line"), open_names)} for ch, meta in configured.items()}
+    for w in plan_slack:
+        if w.get("thread"):
+            continue
+        if w["channel"] not in channels:
+            channels[w["channel"]] = {"name": name_of(w["channel"]), "line": w["task"]}
+        elif not channels[w["channel"]].get("line"):
+            channels[w["channel"]] = {**channels[w["channel"]], "line": w["task"]}
+    return {ch: m for ch, m in channels.items() if m.get("line")}, [m.get("name", ch) for ch, m in channels.items() if not m.get("line")]
+
+
 def muted(channel, thread):
     """config.json 的 slack.muted_threads（"频道:thread_ts" 列表）里的讨论串：不再算频道配置里写死的任务的，消息当作没归到任务、照常分拣。
     撤回：从列表里删掉，重启常驻服务。"""

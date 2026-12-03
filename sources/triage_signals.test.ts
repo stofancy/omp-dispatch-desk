@@ -98,3 +98,9 @@ test("muted: 配置里列的讨论串静音，同频道别的讨论串不受影�
 test("live_line: 频道配置里写死的任务关了就不再算归属；没有任务清单时不过滤", () => {
 	expect(py(`print(json.dumps([live_line("T1", {"T1"}), live_line("T2", {"T1"}), live_line("T2", None), live_line(None, {"T1"})]))`)).toEqual(["T1", null, "T2", null]);
 });
+
+test("bind_channels: 整频道必须绑定未完成的任务；任务关了自动撤掉；任务登记的整频道算那个任务的", () => {
+	const out = py(`print(json.dumps(bind_channels({"C1": {"name": "#a", "line": "T1"}, "C2": {"name": "#team"}, "C3": {"name": "#c", "line": "DONE"}}, [{"task": "T2", "channel": "C4"}, {"task": "T2", "channel": "C2"}, {"task": "T2", "channel": "C1", "thread": "1.2"}], {"T1", "T2"}, lambda ch: "#" + ch)))`) as [Record<string, { line: string }>, string[]];
+	expect(Object.fromEntries(Object.entries(out[0]).map(([k, v]) => [k, v.line]))).toEqual({ C1: "T1", C2: "T2", C4: "T2" });
+	expect(out[1]).toEqual(["#c"]);
+});

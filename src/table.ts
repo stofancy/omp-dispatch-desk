@@ -14,7 +14,7 @@ export type State = (typeof STATES)[number];
 export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; review?: Review }
 // 提问的结构化字段：背景（读者不看会话也懂）、选项（每项带后果）、推荐和理由。旧数据没有，只有问题本身
 export interface AskOption { option: string; consequence: string }
-export interface Ask { n: number; line: string; text: string; opened: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }
+export interface Ask { watchPending?: { task: string; entries: string[] }; n: number; line: string; text: string; opened: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }
 export interface Correction extends Ask { rule?: string; ask?: number } // ask：规则提议登记成的那个提问的编号
 export interface Task {
 	name: string;
@@ -212,6 +212,7 @@ function fold(l: Table, ev: Ev): void {
 				...(options?.length ? { options } : {}),
 				...(typeof ev.recommend === "string" ? { recommend: ev.recommend } : {}),
 				...(typeof ev.why === "string" ? { why: ev.why } : {}),
+				...(Array.isArray(ev.watch_pending) && ev.watch_pending.length ? { watchPending: { task: line, entries: strings(ev.watch_pending) } } : {}),
 			});
 			l.lastAsk = Math.max(l.lastAsk, Number(ev.n));
 			break;

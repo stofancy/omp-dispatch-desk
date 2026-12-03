@@ -7,7 +7,7 @@ export const HOME = process.env.DISPATCH_DESK_HOME ?? join(process.env.XDG_DATA_
 const INBOX = join(HOME, "inbox");
 
 export interface Secret { file: string; json_key?: string }
-export interface SlackConfig { domain: string; me: string; user_token: Secret; app_token: Secret; channels: Record<string, { name: string; line?: string }>; muted_threads?: string[] }
+export interface SlackConfig { domain: string; me: string; user_token: Secret; app_token: Secret; channels: Record<string, { name: string; line?: string }>; groups?: string[]; muted_threads?: string[] }
 export interface FeishuAccount { profile: string; bot: boolean; poll: boolean }
 export interface FeishuConfig { accounts: FeishuAccount[] }
 export interface Config { slack?: SlackConfig; feishu?: FeishuConfig; triage?: { about?: string; model?: string; command?: string }; reminders?: { file?: string } }

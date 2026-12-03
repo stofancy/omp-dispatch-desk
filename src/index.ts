@@ -28,7 +28,7 @@ import { type AskOption, type Ev, GENERAL, STATES, type Table, agentTaken, appen
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
-import { matchTask } from "./watch";
+import { isChannelWatch, matchTask } from "./watch";
 
 const TICK_MS = 5_000;
 const STATUS_KEY = "dispatch-desk";
@@ -481,6 +481,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!ask) continue;
 			record({ sid: session ?? "", kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${m[2]}`, n: ask.n });
 			record({ sid: session ?? "", kind: "ask_close", line: ask.line, n: ask.n, outcome: m[2], by: "operator" });
+			// 整频道监听的提问：回「批准」才写进任务的盯办项
+			if (ask.watchPending && /^\s*(批准|同意|可以|是|yes|ok)\s*$/i.test(m[2])) record({ sid: session ?? "", kind: "task", line: ask.watchPending.task, watch_add: ask.watchPending.entries });
 		}
 	};
 	pi.on("input", async (e: { text?: string }, ctx: Ctx) => {
@@ -717,6 +719,16 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (p.status && needsReview(p.status)) {
 				const blocker = doneBlocker(l, task, agent, p.done_when);
 				if (blocker) throw new Error(blocker);
+			}
+			// 整频道监听要 Parker 批准：不直接生效，登记成一个提问，批准后才写进盯办项。thread、PR、私信照旧直接生效
+			const held = (p.watch_add ?? []).filter(w => isChannelWatch(w) && !l.tasks.get(task)?.watch.includes(w));
+			if (held.length) {
+				p = { ...p, watch_add: (p.watch_add ?? []).filter(w => !held.includes(w)) };
+				const n = l.lastAsk + 1;
+				record({ sid: s, kind: "ask", line: task, n, text: `要不要让 ${task} 监听整个频道：${held.join("、")}`, watch_pending: held,
+					background: `${task} 想监听整个频道（频道里所有消息都会送进来，消息量大）。具体 thread、PR、私信不需要批准，已直接生效。`,
+					options: [{ option: "批准", consequence: "整个频道的消息送进来，任务完成或取消时自动撤掉" }, { option: "不批准", consequence: "不监听频道；只盯登记的 thread 和 PR" }],
+					recommend: "不批准", why: "频道消息量大，多数与任务无关；任务相关的 thread 单独登记即可" }, ctx);
 			}
 			const { task: _task, agent: _agent, ...rest } = p;
 			const fields = Object.fromEntries(Object.entries({ ...rest, agent }).filter(([, v]) => (Array.isArray(v) ? v.length : typeof v === "string")));

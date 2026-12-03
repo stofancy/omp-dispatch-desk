@@ -55,10 +55,15 @@ async function parentOf(channel: string, ts: string): Promise<string | undefined
 	}
 }
 
+const warned = new Set<string>(); // 没绑定任务的频道：每个只报一次
 async function handle(ev: SlackMessage): Promise<void> {
 	if (!slack || ev.type !== "message" || !ev.channel || !ev.ts || !ev.user || ev.user === slack.me) return;
 	if (ev.subtype && ev.subtype !== "thread_broadcast") return;
 	const watched = slack.channels[ev.channel];
+	if (watched && !watched.line && !warned.has(ev.channel)) {
+		warned.add(ev.channel);
+		log(`channel ${watched.name} in slack.channels has no task bound: its messages are ignored (only @you, your groups, DMs and task threads come through)`);
+	}
 	const direct = ev.channel_type === "im" || ev.channel_type === "mpim";
 	if (direct && ev.bot_id) {
 		log(`dropped bot DM ${ev.channel} ${ev.ts}`); // 日历、DX 这类 bot 的私信不送，只记一行
@@ -70,8 +75,9 @@ async function handle(ev: SlackMessage): Promise<void> {
 	// 配置里列为静音的讨论串（slack.muted_threads，"频道:thread_ts"）：不再算频道写死的任务的，像没归任务的消息一样留给分拣
 	const muted = !!slack.muted_threads?.includes(`${ev.channel}:${ev.thread_ts ?? ev.ts}`);
 	const channelLine = muted ? undefined : watched?.line && (openTaskNames()?.has(watched.line) ?? true) ? watched.line : undefined;
-	if (!watched && !direct && !mention && !task) return;
-	if (watched && !channelLine && !direct && !mention && !task && config.triage) return;
+	// 整频道监听必须绑定未完成的任务（channelLine）：没绑定或任务已关的频道不收；@ 你所在的组照收（不归任务、不紧急，留给分拣）
+	const groupMention = (slack.groups ?? []).some(g => (ev.text ?? "").includes(`<!subteam^${g}`));
+	if (!channelLine && !direct && !mention && !task && !groupMention) return;
 	const who = await lookup("users.info", "user", ev.user);
 	const reply = ev.thread_ts && ev.thread_ts !== ev.ts;
 	const place = watched?.name ?? (ev.channel_type === "im" ? `DM ${who}` : direct ? "group DM" : await lookup("conversations.info", "channel", ev.channel));

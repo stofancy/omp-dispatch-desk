@@ -4,7 +4,7 @@
  *       #/f/<路径> 文件阅读 · #/s/<任务> 一屏摘要 */
 "use strict";
 
-let data, rt, tasks, q = "", sel = null, flt = null, nextFlt = null, shelf = "all";
+let data, costData, costLoading = false, costError = "", costFetchedAt = 0, rt, tasks, q = "", sel = null, flt = null, nextFlt = null, shelf = "all";
 const folds = new Map();
 const STALE = "看板服务在跑旧程序，重启常驻服务后生效";
 const $ = (s, r = document) => r.querySelector(s);
@@ -24,6 +24,8 @@ const when = hm;
 const T = name => tasks.get(name);
 const labelOf = t => (t?.title || t?.name || "");
 const codeOf = t => (t?.title && t.title !== t.name ? t.name : "");
+const taskCostOf = name => costData?.available ? costData.tasks.find(x => x.task === name) : undefined;
+const itemCostOf = (task, id) => taskCostOf(task)?.items?.[id];
 const taskHref = (name, tab = "items") => `#/t/${enc(name)}${tab === "items" ? "" : `/${tab}`}`;
 const keyOf = (task, id) => `${enc(task)}/${enc(id)}`;
 const due = i => isOpen(i) && !!i.chase && i.chase <= data.today;
@@ -58,7 +60,7 @@ const copyBtn = a => `<div class="act"><button class="btn" data-copy="${esc(repl
 // ---------- 骨架 ----------
 function chrome(r) {
   const st = data.stats, n = st.you.n;
-  setMarkup($("#nav"), `<a href="#/" class="${r.page === "now" ? "cur" : ""}${n ? " lit" : ""}"><b>总览</b><i>等你 ${n}</i></a><a href="#/map" class="${r.page === "map" ? "cur" : ""}"><b>进度图</b></a><a href="#/done" class="${r.page === "done" ? "cur" : ""}"><b>交付</b><i>${st.shut}</i></a>`);
+  setMarkup($("#nav"), `<a href="#/" class="${r.page === "now" ? "cur" : ""}${n ? " lit" : ""}"><b>总览</b><i>等你 ${n}</i></a><a href="#/map" class="${r.page === "map" ? "cur" : ""}"><b>进度图</b></a><a href="#/done" class="${r.page === "done" ? "cur" : ""}"><b>交付</b><i>${st.shut}</i></a><a href="#/cost" class="${r.page === "cost" ? "cur" : ""}"><b>开销</b></a>`);
   const bad = sick(data), warn = data.monitors.health.some(h => h.state === "partial");
   const lamp = $("#lamp");
   const none = !data.monitors.health.length;
@@ -132,11 +134,44 @@ function stepOf(t, b) {
   if (p) return `${g("parked")} ${esc(p.id)} ${esc(p.title)}${due(p) ? tag(`催办日 ${p.chase.slice(5)} 已到`, true) : ""}${(n => (n.startsWith("搁置 · ") ? tag(n.slice(5)) : ""))(rowNote({ type: "i", t, i: p })[0])}${stale}<small>搁置：${esc(p.next ?? p.status)}</small>`;
   return `<span class="dim">事项都关了，任务还没记完成</span>${stale}<small>等主会话验收后记完成，或继续加事项</small>`;
 }
-const ledgerRow = (t, b) => `<div class="row" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
-  <span class="st">${stepOf(t, b)}${t.outputs.length ? `<span class="outs">正式产出　${t.outputs.map(o => outLink(o)).join("　")}</span>` : ""}</span><span class="pgc">${bar(t)}<small>${t.items.length ? `已关 ${shutN(t)}/${t.items.length}` : "没有事项"}</small></span><span class="age">${ago(t.updated)}</span></div>`;
-const shipRow = t => `<div class="srow" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
+const shortModel = m => String(m ?? "").replace(/^claude-/, "");
+const tokSum = tk => (tk?.input ?? 0) + (tk?.output ?? 0) + (tk?.cacheRead ?? 0) + (tk?.cacheWrite ?? 0);
+const cacheHitPct = tk => {
+  const denom = (tk?.input ?? 0) + (tk?.cacheRead ?? 0) + (tk?.cacheWrite ?? 0);
+  return denom > 0 ? `${((tk.cacheRead / denom) * 100).toFixed(1)}%` : "";
+};
+function costChip({ model, tokens, usd, genSec, href }) {
+  const total = tokSum(tokens);
+  const hit = cacheHitPct(tokens);
+  const parts = [
+    model && `<span class="cm">${esc(shortModel(model))}</span>`,
+    total && `${fmtTok(total)} tok`,
+    hit && `缓存命中 ${hit}`,
+    `<b>${fmtUsd(usd)}</b>`,
+    genSec ? fmtDur(genSec) : "",
+  ].filter(Boolean).join(`<span class="sep">·</span>`);
+  const pop = `<div class="cost-pop"><div class="cp-h"><span>Token 用量</span><b>${total.toLocaleString()} tok</b></div>
+    <div class="cp-r"><span>缓存命中</span><span>${hit || "—"}</span></div>
+    <div class="cp-r"><span>未缓存输入</span><span>${(tokens?.input ?? 0).toLocaleString()} tok</span></div>
+    <div class="cp-r"><span>缓存写入</span><span>${(tokens?.cacheWrite ?? 0).toLocaleString()} tok</span></div>
+    <div class="cp-r"><span>缓存读取</span><span>${(tokens?.cacheRead ?? 0).toLocaleString()} tok</span></div>
+    <div class="cp-r"><span>输出</span><span>${(tokens?.output ?? 0).toLocaleString()} tok</span></div></div>`;
+  const tag = href ? `<a class="cost-chip" href="${href}">${parts}</a>` : `<span class="cost-chip">${parts}</span>`;
+  return `<span class="cost-wrap">${tag}${pop}</span>`;
+}
+const ledgerRow = (t, b) => {
+  const tc = taskCostOf(t.name);
+  const m = tc?.byModel?.[0]?.model;
+  return `<div class="row" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
+  <span class="st">${stepOf(t, b)}${t.outputs.length ? `<span class="outs">正式产出　${t.outputs.map(o => outLink(o)).join("　")}</span>` : ""}</span><span class="pgc">${bar(t)}<small>${t.items.length ? `已关 ${shutN(t)}/${t.items.length}` : "没有事项"}</small></span><span class="age">${ago(t.updated)}${tc?.total.calls ? `<span class="cost-tag">${m ? `${esc(shortModel(m))} · ` : ""}${fmtUsd(tc.total.usd)}</span>` : ""}</span></div>`;
+};
+const shipRow = t => {
+  const tc = taskCostOf(t.name);
+  const m = tc?.byModel?.[0]?.model;
+  return `<div class="srow" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
   <span>${t.outputs.length ? t.outputs.map(o => `<div class="out"><span class="k">${esc(o.kind)}</span>${outLink(o)}</div>`).join("") : `<span class="miss">${noOutput(t)}</span>`}</span>
-  <span class="meta">${esc(t.status)} · ${hm(t.closedAt ?? t.updated).slice(6)}<br>${[rounds(t.rounds), t.reopens && `重开过 ${t.reopens} 次`, `过程产物 ${t.proc.length}`].filter(Boolean).join(" · ")}</span></div>`;
+  <span class="meta">${esc(t.status)} · ${hm(t.closedAt ?? t.updated).slice(6)}${tc?.total.calls ? ` · <b class="cost-inline">${m ? `${esc(shortModel(m))} ` : ""}${fmtUsd(tc.total.usd)}</b>` : ""}<br>${[rounds(t.rounds), t.reopens && `重开过 ${t.reopens} 次`, `过程产物 ${t.proc.length}`].filter(Boolean).join(" · ")}</span></div>`;
+};
 
 const FLT = { you: "等你的事", blocked: "有事项卡住的任务", chase: "催办到期的任务", review: "有事项待审查的任务", us: "在做的任务", them: "等别人的任务", none: "没人推的任务", today: "今天交付的任务" };
 function moreOn(t) {
@@ -349,9 +384,13 @@ function pageTask(name, tab) {
   const t = T(name);
   if (!t) return `<h1>没有这个任务</h1><p class="lede"><a class="lk" href="#/">回到总览</a></p>`;
   const m = mineOf(t), b = t.ball;
-  const irow = i => `<div class="irow${isOpen(i) ? "" : " shut"}${sel === keyOf(t.name, i.id) ? " sel" : ""}" data-item="${enc(t.name)}/${enc(i.id)}" tabindex="0">${g(i.kind)}<span class="id">${esc(i.id)}</span><span>${esc(i.title)}${i.next && isOpen(i) ? `<span class="nx">${esc(i.next)}</span>` : ""}</span>
-    <span class="s">${L[i.kind]}${i.kind === "waiting" && i.waitingOn ? ` · ${esc(cut(i.waitingOn, 12))}` : ""}${i.chase && isOpen(i) ? ` · ${due(i) ? "催办已到" : i.chase.slice(5) + " 催"}` : ""}${i.rounds[0] ? ` · ${rounds(i.rounds)}` : ""}${i.pr ? " · PR" : ""}</span></div>`;
-  const tabs = [["items", "事项", t.items.length], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["proc", "过程产物", t.proc.length], ["watch", "外部输入", t.watch.length], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
+  const irow = i => {
+    const ic = itemCostOf(t.name, i.id);
+    const icStr = ic?.calls ? ` · ${ic.topModel ? `${esc(shortModel(ic.topModel))} ` : ""}${fmtUsd(ic.usd)}` : "";
+    return `<div class="irow${isOpen(i) ? "" : " shut"}${sel === keyOf(t.name, i.id) ? " sel" : ""}" data-item="${enc(t.name)}/${enc(i.id)}" tabindex="0">${g(i.kind)}<span class="id">${esc(i.id)}</span><span>${esc(i.title)}${i.next && isOpen(i) ? `<span class="nx">${esc(i.next)}</span>` : ""}</span>
+    <span class="s">${L[i.kind]}${i.kind === "waiting" && i.waitingOn ? ` · ${esc(cut(i.waitingOn, 12))}` : ""}${i.chase && isOpen(i) ? ` · ${due(i) ? "催办已到" : i.chase.slice(5) + " 催"}` : ""}${i.rounds[0] ? ` · ${rounds(i.rounds)}` : ""}${i.pr ? " · PR" : ""}${icStr}</span></div>`;
+  };
+  const tabs = [["items", "事项", t.items.length], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["proc", "过程产物", t.proc.length], ["watch", "外部输入", t.watch.length], ["cost", "开销", ""], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
   let body;
   if (tab === "items") {
     const openI = SEG.flatMap(k => t.items.filter(i => i.kind === k));
@@ -373,15 +412,19 @@ function pageTask(name, tab) {
     }).join("") : `<p class="quiet" style="margin-top:12px">没有过程产物。</p>`;
   } else if (tab === "watch") {
     body = watchTab(t);
+  } else if (tab === "cost") {
+    body = taskCostTab(t);
   } else if (tab === "info") {
     body = `<div class="box"><h3>目标</h3><div>${esc(t.goal || "（无）")}</div><h3 style="margin-top:10px">完成判据</h3><div>${esc(t.doneWhen || "（无）")}</div></div>
       <div class="box"><h3>已定<small>${t.decisions.length}</small></h3><ul class="tl" style="margin:0">${t.decisions.map(d => `<li><span class="w">${esc(d.date)}</span><span>${esc(d.text)}</span></li>`).join("") || "<li><span></span><span class='dim'>（无）</span></li>"}</ul></div>
       <div class="box"><h3>审查<small>${rounds(t.rounds) || "没审过"}</small></h3>${t.review ? `<div>最近一次：${t.review.verdict === "pass" ? "通过" : "不通过"} · ${esc(t.review.by)} · ${hm(t.review.at)}</div><div class="note" style="white-space:pre-wrap">${esc(t.review.evidence || "")}</div>${t.review.findings ? `<div class="note" style="white-space:pre-wrap">发现：${esc(t.review.findings)}</div>` : ""}` : `<div class="dim">整个任务还没有审查记录；事项的审查在各事项里。</div>`}</div>`;
   } else if (tab === "log") body = `<ul class="tl">${t.timeline.map(e => `<li><span class="w">${hm(e.ts)}</span><span>${esc(evText(e))}</span></li>`).join("") || "<li><span></span><span class='dim'>（无）</span></li>"}</ul>`;
   else body = mapBlock({ only: t.name, shut: true });
+  const tc = taskCostOf(t.name);
+  const costRow = tc?.total.calls ? `<div class="task-cost-line">${costChip({ model: tc.byModel?.[0]?.model, tokens: tc.total.tokens, usd: tc.total.usd, genSec: tc.total.genSec, href: taskHref(t.name, "cost") })}</div>` : "";
   const sub = t.closed ? `${esc(t.status)}于 ${hm(t.closedAt ?? t.updated)}${rounds(t.rounds) ? ` · ${rounds(t.rounds)}` : ""}${t.reopens ? ` · 重开过 ${t.reopens} 次` : ""}` : `现在轮到：<b>${b === "you" ? `你（${m.n} 件）` : b === "us" ? "我们" : b === "them" ? "别人" : "没人"}</b> · 负责 <span class="mono">${esc(t.agent || "—")}</span> · 最后动静 ${ago(t.updated)}`;
   return `<div class="eye"><a href="#/${t.closed ? "done" : ""}">${t.closed ? "交付" : "总览"}</a> / ${esc(t.name)}</div>
-    <div class="phead"><div><h1>${esc(t.title || t.name)}</h1><p class="lede">${sub}</p></div><div class="r"><a class="btn" href="#/s/${enc(t.name)}">一屏摘要</a><button class="btn" data-share="${esc(t.name)}">复制给同事</button></div></div>
+    <div class="phead"><div><h1>${esc(t.title || t.name)}</h1><p class="lede">${sub}</p>${costRow}</div><div class="r"><a class="btn" href="#/s/${enc(t.name)}">一屏摘要</a><button class="btn" data-share="${esc(t.name)}">复制给同事</button></div></div>
     ${tstat(t)}
     ${t.daily ? ""
       : `${t.outputs.length || t.closed ? `<div class="box"><h3>正式产出<small>${t.outputs.length || ""}</small></h3>${t.outputs.length ? t.outputs.map(o => `<div class="big"><span class="k">${esc(o.kind)}</span>${outLink(o)}</div>`).join("") : `<div class="miss">${noOutput(t, true)}。</div>`}</div>` : ""}${t.closed ? "" : gate(t)}`}
@@ -417,7 +460,11 @@ function drawer() {
   if (!i) { setMarkup(el, ""); return; }
   const asks = t.askLog.filter(a => a.item === i.id);
   const hist = t.history[i.id] ?? [];
-  const kv = [["任务", `<a class="lk" href="#/t/${enc(t.name)}">${esc(t.name)}</a>${t.closed ? " · 已完成" : ""}`], i.waitingOn && ["等谁", esc(i.waitingOn)], i.chase && ["催办", `${esc(i.chase)}${due(i) ? " · 已到" : ""}`], i.pr && ["PR", link(i.pr)], ["更新", `${hm(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`], i.review && ["审查", `${i.review.verdict === "pass" ? "通过" : "不通过"} · ${esc(i.review.by)}${i.rounds[0] > 1 ? ` · ${rounds(i.rounds)}` : ""}`]].filter(Boolean);
+  const kv = [["任务", `<a class="lk" href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${t.closed ? " · 已完成" : ""}`], i.waitingOn && ["等谁", esc(i.waitingOn)], i.chase && ["催办", `${esc(i.chase)}${due(i) ? " · 已到" : ""}`], i.pr && ["PR", link(i.pr)], ["更新", `${hm(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`], i.review && ["审查", `${i.review.verdict === "pass" ? "通过" : "不通过"} · ${esc(i.review.by)}${i.rounds[0] > 1 ? ` · ${rounds(i.rounds)}` : ""}`]].filter(Boolean);
+  const ic = itemCostOf(t.name, i.id);
+  if (ic?.calls) {
+    kv.push(["开销", `${costChip({ model: ic.topModel, tokens: ic.tokens, usd: ic.usd, genSec: ic.genSec, href: taskHref(t.name, "cost") })}`]);
+  }
   if (i.source) kv.splice(-1, 0, ["来源", pathLinks(i.source)]);
   const tidy = t.tidy.find(x => x.id === i.id);
   if (tidy) kv.push(["需要整理", `${esc(tidy.tidyLabel)}：${esc(tidy.reasons.join("；"))}<br>${esc(tidy.fix)}`]);
@@ -603,14 +650,109 @@ function summary(d) {
 }
 const legend = t => `<div class="legend">${ORDER.filter(k => kn(t, k) || k === "done").map(k => `<span>${g(k)}${L[k]} <small>${kn(t, k)}</small></span>`).join("")}</div>`;
 
+// ---------- 开销 ----------
+const fmtUsd = n => `$${(n ?? 0).toFixed(n >= 100 ? 1 : 2)}`;
+const fmtTok = n => !n ? "0" : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
+const fmtDur = s => !s ? "0s" : s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`;
+const fmtPct = (part, total) => (total > 0 ? `${Math.round((part / total) * 100)}%` : "0%");
+
+async function loadCost(force = false) {
+  if (costLoading || (costData && !force)) return;
+  costLoading = true;
+  if (force) costError = "";
+  try {
+    const res = await fetch("cost.json", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    costData = await res.json();
+    costError = "";
+    costFetchedAt = Date.now();
+  } catch (e) {
+    costError = e?.message || "请求失败";
+    costFetchedAt = Date.now();
+  } finally {
+    costLoading = false;
+    paint(true);
+  }
+}
+
+function modelTable(models, totalUsd) {
+  if (!models?.length) return `<p class="quiet">暂无模型调用记录。</p>`;
+  return `<div class="panel" style="padding:4px 12px;overflow-x:auto"><table class="t cost-t"><thead><tr><th>模型</th><th class="num">调用</th><th class="num">429</th><th class="num">输出</th><th class="num">输入</th><th class="num">缓存写</th><th class="num">缓存读</th><th class="num">生成耗时</th><th class="num">折算美元</th></tr></thead><tbody>
+    ${models.map(m => `<tr><td class="mono">${esc(m.model)}</td><td class="num mono">${m.calls}</td><td class="num mono">${m.failed429 ? `<span class="due">${m.failed429}</span>` : `<span class="dim">0</span>`}</td><td class="num mono">${fmtTok(m.tokens.output)}</td><td class="num mono">${fmtTok(m.tokens.input)}</td><td class="num mono">${fmtTok(m.tokens.cacheWrite)}</td><td class="num mono dim">${fmtTok(m.tokens.cacheRead)}</td><td class="num mono">${fmtDur(m.genSec)}</td><td class="num mono"><b>${fmtUsd(m.usd)}</b> <small class="dim">${fmtPct(m.usd, totalUsd)}</small></td></tr>`).join("")}
+  </tbody></table></div>`;
+}
+
+function pageCost() {
+  if (!costData) {
+    if (costError) return `<div class="eye">${esc(data.today)} · 开销</div><h1>读不到开销数据</h1><p class="err">${esc(costError)}（若刚升级，请重启常驻服务）</p><button class="btn" data-act="retrycost" style="margin-top:8px">重试</button>`;
+    return `<div class="eye">${esc(data.today)} · 开销</div><h1>正在加载开销统计…</h1>`;
+  }
+  if (!costData.available) {
+    return `<div class="eye">${esc(data.today)} · 开销</div><h1>暂无本机 omp 开销数据</h1><p class="quiet">未找到本机 stats.db 或调度会话记录。</p>`;
+  }
+  const c = costData, tot = c.total;
+  const kpi = (lb, val, sub, cls = "") => `<div class="ckpi ${cls}"><span class="lb">${lb}</span><b>${val}</b><small>${sub}</small></div>`;
+  const taskRows = c.tasks.filter(t => t.total.calls > 0).map(t => {
+    const r = t.byRole;
+    const roleStr = `负责 ${fmtUsd(r.owner.usd)}${r.helpers.calls ? ` · 帮手 ${fmtUsd(r.helpers.usd)}` : ""}${r.reviewers.calls ? ` · 审 ${fmtUsd(r.reviewers.usd)}` : ""}`;
+    const topM = t.byModel.slice(0, 2).map(m => m.model.replace(/^claude-/, "")).join(" / ");
+    return `<tr class="crow" data-go="${enc(t.task)}" data-totab="cost" tabindex="0"><td><span class="nm">${esc(t.title)}</span>${t.title !== t.task ? `<span class="ti mono">${esc(t.task)}</span>` : ""}</td><td class="mono dim">${esc(topM || "—")}</td><td class="mono dim">${roleStr}</td><td class="num mono">${fmtTok(t.total.tokens.output)}</td><td class="num mono">${fmtTok(t.total.tokens.input + t.total.tokens.cacheWrite)}</td><td class="num mono">${t.total.calls}${t.total.failed429 ? ` <span class="due">(${t.total.failed429})</span>` : ""}</td><td class="num mono">${fmtDur(t.total.genSec)} <small class="dim">· 墙钟 ${fmtDur(t.wallSec)}</small></td><td class="num mono"><b>${fmtUsd(t.total.usd)}</b></td></tr>`;
+  }).join("");
+  const extraRows = [
+    c.main.calls ? `<tr class="dim"><td>调度中枢（主会话）</td><td class="mono">—</td><td class="mono">单列不分摊</td><td class="num mono">${fmtTok(c.main.tokens.output)}</td><td class="num mono">${fmtTok(c.main.tokens.input + c.main.tokens.cacheWrite)}</td><td class="num mono">${c.main.calls}${c.main.failed429 ? ` <span class="due">(${c.main.failed429})</span>` : ""}</td><td class="num mono">${fmtDur(c.main.genSec)}</td><td class="num mono"><b>${fmtUsd(c.main.usd)}</b></td></tr>` : "",
+    c.unassigned.calls ? `<tr class="dim"><td>未归属子代理</td><td class="mono">—</td><td class="mono">历史未登记 agent</td><td class="num mono">${fmtTok(c.unassigned.tokens.output)}</td><td class="num mono">${fmtTok(c.unassigned.tokens.input + c.unassigned.tokens.cacheWrite)}</td><td class="num mono">${c.unassigned.calls}${c.unassigned.failed429 ? ` <span class="due">(${c.unassigned.failed429})</span>` : ""}</td><td class="num mono">${fmtDur(c.unassigned.genSec)}</td><td class="num mono"><b>${fmtUsd(c.unassigned.usd)}</b></td></tr>` : "",
+  ].join("");
+  return `<div class="eye">${esc(data.today)} · 开销 · ${c.sessions} 个调度会话 · 扫描 ${c.scanMs}ms</div>
+    <h1>总折算 ${fmtUsd(tot.usd)}</h1>
+    <div class="ckpis">
+      ${kpi("折算总费用（按 omp 价目）", fmtUsd(tot.usd), `含附带调用 ${fmtUsd(tot.sideUsd)}（${tot.sideCalls} 次）`)}
+      ${kpi("总调用", `${tot.calls.toLocaleString()} 次`, tot.failed429 ? `429 限流 ${tot.failed429} 次 · 错误 ${tot.errors} 次` : "无 429 限流", tot.failed429 ? "red" : "")}
+      ${kpi("调度中枢（主会话）", fmtUsd(c.main.usd), `占总计 ${fmtPct(c.main.usd, tot.usd)} · 单列不分摊`)}
+      ${kpi("模型生成总耗时", fmtDur(tot.genSec), `最长单次请求 ${fmtDur(tot.maxReqSec)}`)}
+    </div>
+    <h2>按模型拆分<small>${c.byModel.length}</small></h2>
+    ${modelTable(c.byModel, tot.usd)}
+    <h2>按任务排行<small>${c.tasks.filter(t => t.total.calls > 0).length}</small></h2>
+    <div class="panel" style="padding:4px 12px;overflow-x:auto"><table class="t cost-t"><thead><tr><th>任务</th><th>主要模型</th><th>角色拆分</th><th class="num">输出</th><th class="num">输入+缓存写</th><th class="num">调用 (429)</th><th class="num">生成 · 墙钟</th><th class="num">折算美元</th></tr></thead><tbody>${taskRows}${extraRows}</tbody></table></div>
+    ${c.unrecognized ? `<p class="note">注：帮手会话文件中有 ${c.unrecognized} 条缺少 usage 的调用记录未计入。</p>` : ""}`;
+}
+
+function taskCostTab(t) {
+  if (!costData) {
+    if (costError) return `<p class="err" style="margin-top:14px">读不到开销数据：${esc(costError)}　<button class="btn" data-act="retrycost">重试</button></p>`;
+    return `<p class="quiet" style="margin-top:14px">正在加载开销统计…</p>`;
+  }
+  if (!costData.available) return `<p class="quiet" style="margin-top:14px">未找到本机 omp 开销数据。</p>`;
+  const tc = costData.tasks.find(x => x.task === t.name);
+  if (!tc || !tc.total.calls) return `<p class="quiet" style="margin-top:14px">这个任务还没有记录到模型调用开销。</p>`;
+  const tot = tc.total, r = tc.byRole, tk = tot.tokens;
+  const totalTok = tk.input + tk.output + tk.cacheRead + tk.cacheWrite;
+  const kpi = (lb, val, sub, cls = "") => `<div class="ckpi ${cls}"><span class="lb">${lb}</span><b>${val}</b><small>${sub}</small></div>`;
+  const roleCard = (lb, b, extra) => `<div class="ckpi"><span class="lb">${lb}</span><b>${fmtUsd(b.usd)}</b><small>${b.calls} 次${b.failed429 ? ` · 429 ${b.failed429}` : ""} · 生成 ${fmtDur(b.genSec)}${extra ? ` · ${extra}` : ""}</small></div>`;
+  return `<div class="ckpis" style="margin-top:14px">
+      ${kpi("任务折算总费用", fmtUsd(tot.usd), `含附带 ${fmtUsd(tot.sideUsd)}（${tot.sideCalls} 次）`)}
+      ${kpi("调用次数", `${tot.calls} 次`, tot.failed429 ? `429 限流 ${tot.failed429} 次` : "无 429 限流", tot.failed429 ? "red" : "")}
+      ${kpi("模型生成耗时", fmtDur(tot.genSec), `墙钟 ${fmtDur(tc.wallSec)} · 最长单次 ${fmtDur(tot.maxReqSec)}`)}
+      ${kpi("Token 合计", fmtTok(totalTok), `输出 ${fmtTok(tk.output)} · 输入 ${fmtTok(tk.input)} · 写 ${fmtTok(tk.cacheWrite)} · 读 ${fmtTok(tk.cacheRead)}`)}
+    </div>
+    <h2>按角色拆分</h2>
+    <div class="ckpis ckpis-3">
+      ${roleCard("负责 agent", r.owner, tc.agent)}
+      ${roleCard("帮手", r.helpers, tc.helperFiles ? `${tc.helperFiles} 个帮手` : "无")}
+      ${roleCard("审查者", r.reviewers, tc.reviewerFiles ? `${tc.reviewerFiles} 轮审查` : "无")}
+    </div>
+    <h2>按模型拆分<small>${tc.byModel.length}</small></h2>
+    ${modelTable(tc.byModel, tot.usd)}`;
+}
+
 // ---------- 渲染 ----------
-const taskTabs = ["items", "map", "asks", "proc", "watch", "info", "log"];
+const taskTabs = ["items", "map", "asks", "proc", "watch", "cost", "info", "log"];
 function parseRoute() {
   const p = location.hash.replace(/^#\/?/, "").split("/");
   if (p[0] === "s") return { page: "s", task: dec(p[1] ?? "") };
   if (p[0] === "f") return { page: "f", path: dec(p.slice(1).join("/")) };
   if (p[0] === "t") return { page: "t", task: dec(p[1] ?? ""), tab: p[2] === "artifacts" ? "proc" : taskTabs.includes(p[2]) ? p[2] : "items" };
-  return { page: ["map", "done", "feeds"].includes(p[0]) ? p[0] : "now" };
+  return { page: ["map", "done", "cost", "feeds"].includes(p[0]) ? p[0] : "now" };
 }
 
 // 比较渲染模板，和上次相同时保留节点（包括焦点、折叠和滚动）。
@@ -672,7 +814,7 @@ function paint(keep) {
   const main = $("#main"), sideEl = $("#side"), sy = sideEl.scrollTop;
   const restoreFocus = keep ? captureFocus() : undefined;
   document.body.classList.toggle("shotmode", rt.page === "s");
-  document.body.classList.toggle("wide", rt.page === "map" || rt.page === "done");
+  document.body.classList.toggle("wide", rt.page === "map" || rt.page === "done" || rt.page === "cost");
   $("#stale").hidden = !data.stale;
   if (!data.stats) {
     preview = undefined;
@@ -696,7 +838,7 @@ function paint(keep) {
   } else {
     preview = undefined;
     const body = $(".body", main), restore = captureScroll(keep ? body : null), mx = keep ? $(".map", body ?? main)?.scrollLeft : 0;
-    const page = rt.page === "feeds" ? pageFeeds() : q ? pageSearch() : rt.page === "s" ? summary(data) : rt.page === "t" ? pageTask(rt.task, rt.tab) : rt.page === "map" ? pageMap() : rt.page === "done" ? pageDone() : pageNow();
+    const page = rt.page === "feeds" ? pageFeeds() : q ? pageSearch() : rt.page === "s" ? summary(data) : rt.page === "t" ? pageTask(rt.task, rt.tab) : rt.page === "map" ? pageMap() : rt.page === "done" ? pageDone() : rt.page === "cost" ? pageCost() : pageNow();
     const changed = setMarkup(main, `<div class="body">${page}</div>`);
     if (changed || !keep) restore($(".body", main));
     const map = $(".map", main);
@@ -736,6 +878,7 @@ async function load(keep) {
     if (!T(name)?.items.some(i => i.id === id)) sel = null;
   }
   paint(keep);
+  void loadCost(keep && (rt.page === "cost" || (rt.page === "t" && rt.tab === "cost")));
   return true;
 }
 
@@ -749,7 +892,7 @@ async function copy(text) {
   toast(`已复制：${cut(text, 28)}`);
 }
 function pop(html) { const p = $("#pop"); p.hidden = !html; p.innerHTML = html ? `<div class="in">${html}</div>` : ""; }
-const help = () => `<h3>快捷键与说明</h3><dl><dt><kbd>/</kbd></dt><dd>搜索（任务、正式产出、事项、提问、过程产物）</dd><dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd>总览 / 进度图 / 交付</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在行之间下移 / 上移</dd><dt><kbd>Enter</kbd></dt><dd>打开选中的行</dd><dt><kbd>Esc</kbd></dt><dd>关抽屉 / 清搜索 / 清筛选 / 关浮层</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl><p class="note" style="margin-top:12px">看板只读：点击提问票上的任意选项或复制按钮，到会话粘贴发送即可。记完成四条件：提问已关、事项已关（含搁置）、至少一份正式产出、审查通过。</p>`;
+const help = () => `<h3>快捷键与说明</h3><dl><dt><kbd>/</kbd></dt><dd>搜索（任务、正式产出、事项、提问、过程产物）</dd><dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>总览 / 进度图 / 交付 / 开销</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在行之间下移 / 上移</dd><dt><kbd>Enter</kbd></dt><dd>打开选中的行</dd><dt><kbd>Esc</kbd></dt><dd>关抽屉 / 清搜索 / 清筛选 / 关浮层</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl><p class="note" style="margin-top:12px">看板只读：点击提问票上的任意选项或复制按钮，到会话粘贴发送即可。记完成四条件：提问已关、事项已关（含搁置）、至少一份正式产出、审查通过。</p>`;
 
 function clearSearch() { q = ""; $("#q").value = ""; }
 function go(hash) {
@@ -806,6 +949,7 @@ document.addEventListener("click", e => {
   if (d.act === "close") return setSel(null);
   if (d.act === "clearq") { clearSearch(); return paint(true); }
   if (d.act === "tmore") return loadMoreTriage();
+  if (d.act === "retrycost") return loadCost(true);
   if (d.tcat) { tcat = d.tcat; return paint(true); }
   if (d.jump) {
     if (flt) { flt = null; paint(true); }
@@ -847,6 +991,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "1") go("#/");
   else if (e.key === "2") go("#/map");
   else if (e.key === "3") go("#/done");
+  else if (e.key === "4") go("#/cost");
   else if (e.key === "j" || e.key === "k") {
     const rows = $$("#main [tabindex='0']"), at = rows.indexOf(document.activeElement);
     const next = at < 0 ? (e.key === "j" ? 0 : rows.length - 1) : at + (e.key === "j" ? 1 : -1);
@@ -870,8 +1015,11 @@ setInterval(async () => {
   void preview?.reader.check();
   try {
     const v = await currentVersion();
-    if ((!data || v !== await version) && !await load(true)) return;
+    const changed = !data || v !== await version;
+    if (changed && !await load(true)) return;
     version = v;
+    // 无新任务事件时也定期刷新开销（30 秒节奏），不影响产物阅读页
+    if (data?.stats && rt.page !== "f" && Date.now() - costFetchedAt >= 30_000) void loadCost(true);
   } catch {} finally { polling = false; }
 }, 5000);
 rt = parseRoute();

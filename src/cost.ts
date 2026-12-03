@@ -1,0 +1,576 @@
+// 开销统计：主会话与一层子代理直接只读查 omp 的 stats.db，孙代理/帮手子目录（*/*.jsonl）按 mtime+size 轻量增量解析。
+// 提供任务级、角色级（负责 agent / 帮手 / 审查者）、模型级精确统计，以及事项级开销（单事项与独立审查精确，多事项按时间段归属并标估）。
+import { Database } from "bun:sqlite";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import { type Ev, GENERAL, foldEvents, isDone } from "./table";
+
+export interface TokenStats {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+}
+
+export interface CostBucket {
+	calls: number;
+	sideCalls: number;
+	failed429: number;
+	errors: number;
+	tokens: TokenStats;
+	usd: number;
+	sideUsd: number;
+	genSec: number;
+	maxReqSec: number;
+}
+
+export interface ModelCost extends CostBucket {
+	model: string;
+	provider: string;
+}
+
+export interface ItemCost {
+	usd: number;
+	calls: number;
+	failed429: number;
+	genSec: number;
+	reviewUsd: number;
+	estimated: boolean;
+	topModel: string;
+	tokens: TokenStats;
+}
+
+export interface TaskCost {
+	task: string;
+	title: string;
+	agent: string;
+	closed: boolean;
+	wallSec: number;
+	total: CostBucket;
+	byRole: {
+		owner: CostBucket;
+		helpers: CostBucket;
+		reviewers: CostBucket;
+	};
+	byModel: ModelCost[];
+	items: Record<string, ItemCost>;
+	helperFiles: number;
+	reviewerFiles: number;
+}
+
+export interface CostOverview {
+	available: boolean;
+	generated: string;
+	scanMs: number;
+	unrecognized: number;
+	sessions: number;
+	total: CostBucket;
+	main: CostBucket;
+	unassigned: CostBucket;
+	byModel: ModelCost[];
+	tasks: TaskCost[];
+}
+
+export interface CostOptions {
+	statsDb?: string;
+	sessionsDir?: string;
+	now?: number;
+}
+
+interface CallRow {
+	sessionFile: string;
+	ts: number; // ms
+	model: string;
+	provider: string;
+	isSide: boolean;
+	is429: boolean;
+	isError: boolean;
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	usd: number;
+	durMs: number;
+}
+
+interface HelperCacheEntry {
+	mtimeMs: number;
+	size: number;
+	rows: CallRow[];
+	unrecognized: number;
+}
+
+const helperCache = new Map<string, HelperCacheEntry>();
+
+export function emptyBucket(): CostBucket {
+	return { calls: 0, sideCalls: 0, failed429: 0, errors: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, usd: 0, sideUsd: 0, genSec: 0, maxReqSec: 0 };
+}
+
+function addCall(b: CostBucket, r: CallRow): void {
+	b.calls += 1;
+	if (r.isSide) {
+		b.sideCalls += 1;
+		b.sideUsd += r.usd;
+	}
+	if (r.is429) b.failed429 += 1;
+	if (r.isError) b.errors += 1;
+	b.tokens.input += r.input;
+	b.tokens.output += r.output;
+	b.tokens.cacheRead += r.cacheRead;
+	b.tokens.cacheWrite += r.cacheWrite;
+	b.usd += r.usd;
+	const sec = r.durMs / 1000;
+	b.genSec += sec;
+	if (sec > b.maxReqSec) b.maxReqSec = sec;
+}
+
+function roundBucket(b: CostBucket): CostBucket {
+	b.usd = Math.round(b.usd * 10000) / 10000;
+	b.sideUsd = Math.round(b.sideUsd * 10000) / 10000;
+	b.genSec = Math.round(b.genSec * 10) / 10;
+	b.maxReqSec = Math.round(b.maxReqSec * 10) / 10;
+	return b;
+}
+
+function addModel(map: Map<string, ModelCost>, r: CallRow): void {
+	const key = `${r.provider}\0${r.model}`;
+	let m = map.get(key);
+	if (!m) map.set(key, (m = { ...emptyBucket(), model: r.model, provider: r.provider }));
+	addCall(m, r);
+}
+
+const sortModels = (map: Map<string, ModelCost>): ModelCost[] =>
+	[...map.values()].map(m => ({ ...roundBucket(m), model: m.model, provider: m.provider })).sort((a, b) => b.usd - a.usd || b.calls - a.calls);
+
+const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+const is429Err = (stopReason: unknown, errMsg: unknown): boolean =>
+	stopReason === "error" && typeof errMsg === "string" && /\b429\b|rate_limit/i.test(errMsg);
+
+function defaultStatsDb(): string {
+	return process.env.OMP_STATS_DB ?? join(homedir(), ".omp", "stats.db");
+}
+
+function defaultSessionsDir(): string {
+	return process.env.OMP_SESSIONS_DIR ?? join(homedir(), ".omp", "agent", "sessions");
+}
+
+function queryStatsDb(dbPath: string, sids: string[]): CallRow[] {
+	if (!sids.length || !existsSync(dbPath)) return [];
+	let db: Database | undefined;
+	try {
+		db = new Database(dbPath, { readonly: true });
+		const conds = sids.map(() => "session_file LIKE ?").join(" OR ");
+		const params = sids.map(s => `%${s}%`);
+		const sql = `
+			SELECT
+				session_file AS sessionFile,
+				timestamp AS ts,
+				model,
+				provider,
+				purpose,
+				stop_reason AS stopReason,
+				error_message AS errorMessage,
+				COALESCE(input_tokens, 0) AS input,
+				COALESCE(output_tokens, 0) AS output,
+				COALESCE(cache_read_tokens, 0) AS cacheRead,
+				COALESCE(cache_write_tokens, 0) AS cacheWrite,
+				COALESCE(cost_total, 0) AS usd,
+				COALESCE(duration, 0) AS durMs
+			FROM messages
+			WHERE ${conds}
+		`;
+		const rows = db.query(sql).all(...params) as Array<Record<string, unknown>>;
+		return rows.map(r => {
+			const tsRaw = Number(r.ts ?? 0);
+			// stats.db timestamp 可能是秒或毫秒
+			const ts = tsRaw > 0 && tsRaw < 1e12 ? tsRaw * 1000 : tsRaw;
+			const stopReason = r.stopReason;
+			return {
+				sessionFile: String(r.sessionFile ?? ""),
+				ts,
+				model: String(r.model ?? "unknown"),
+				provider: String(r.provider ?? ""),
+				isSide: r.purpose !== null && r.purpose !== undefined && String(r.purpose) !== "",
+				is429: is429Err(stopReason, r.errorMessage),
+				isError: stopReason === "error",
+				input: Number(r.input ?? 0),
+				output: Number(r.output ?? 0),
+				cacheRead: Number(r.cacheRead ?? 0),
+				cacheWrite: Number(r.cacheWrite ?? 0),
+				usd: Number(r.usd ?? 0),
+				durMs: Number(r.durMs ?? 0),
+			};
+		});
+	} catch {
+		return [];
+	} finally {
+		db?.close();
+	}
+}
+
+function parseHelperFile(filePath: string): { rows: CallRow[]; unrecognized: number } {
+	const st = statSync(filePath, { throwIfNoEntry: false });
+	if (!st || !st.isFile()) return { rows: [], unrecognized: 0 };
+	const cached = helperCache.get(filePath);
+	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+		return { rows: cached.rows, unrecognized: cached.unrecognized };
+	}
+	const rows: CallRow[] = [];
+	let unrecognized = 0;
+	const raw = readFileSync(filePath, "utf8");
+	for (const line of raw.split("\n")) {
+		if (!line.trim()) continue;
+		let e: Record<string, unknown>;
+		try {
+			e = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		const typ = e.type;
+		let src: Record<string, unknown> | undefined;
+		let isSide = false;
+		if (typ === "message") {
+			const msg = e.message as Record<string, unknown> | undefined;
+			if (msg?.role === "assistant") src = msg;
+		} else if (typ === "model_usage") {
+			src = e;
+			isSide = true;
+		}
+		if (!src) continue;
+		const usage = src.usage as Record<string, unknown> | undefined;
+		const stopReason = src.stopReason;
+		if (!usage && stopReason !== "error") {
+			unrecognized++;
+			continue;
+		}
+		const ts = typeof e.timestamp === "string" ? Date.parse(e.timestamp) || 0 : 0;
+		rows.push({
+			sessionFile: filePath,
+			ts,
+			model: String(src.model ?? "unknown"),
+			provider: String(src.provider ?? ""),
+			isSide,
+			is429: is429Err(stopReason, src.errorMessage),
+			isError: stopReason === "error",
+			input: Number(usage?.input ?? 0),
+			output: Number(usage?.output ?? 0),
+			cacheRead: Number(usage?.cacheRead ?? 0),
+			cacheWrite: Number(usage?.cacheWrite ?? 0),
+			usd: Number((usage?.cost as Record<string, unknown> | undefined)?.total ?? 0),
+			durMs: Number(src.duration ?? 0),
+		});
+	}
+	helperCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, rows, unrecognized });
+	return { rows, unrecognized };
+}
+
+function scanHelperFiles(sessionsDir: string, sids: string[]): { rows: CallRow[]; unrecognized: number } {
+	if (!sids.length || !existsSync(sessionsDir)) return { rows: [], unrecognized: 0 };
+	const rows: CallRow[] = [];
+	let unrecognized = 0;
+	let projects: string[];
+	try {
+		projects = readdirSync(sessionsDir);
+	} catch {
+		return { rows, unrecognized };
+	}
+	for (const proj of projects) {
+		const projDir = join(sessionsDir, proj);
+		for (const sid of sids) {
+			const sidDir = join(projDir, sid);
+			if (!existsSync(sidDir)) continue;
+			let entries: string[];
+			try {
+				entries = readdirSync(sidDir);
+			} catch {
+				continue;
+			}
+			for (const entry of entries) {
+				if (entry.startsWith(".") || entry.endsWith(".jsonl") || entry.endsWith(".md") || entry === "blobs" || entry === "local" || entry === "url-search") continue;
+				const subDir = join(sidDir, entry);
+				let files: string[];
+				try {
+					files = readdirSync(subDir);
+				} catch {
+					continue;
+				}
+				for (const f of files) {
+					if (!f.endsWith(".jsonl") || f.startsWith(".")) continue;
+					const parsed = parseHelperFile(join(subDir, f));
+					rows.push(...parsed.rows);
+					unrecognized += parsed.unrecognized;
+				}
+			}
+		}
+	}
+	return { rows, unrecognized };
+}
+
+type RoleMatch =
+	| { kind: "main" }
+	| { kind: "task"; task: string; role: "owner" | "helper" | "reviewer"; fileBase: string }
+	| { kind: "unassigned" };
+
+function classifyFile(
+	filePath: string,
+	sids: string[],
+	sessionAgentToTask: Map<string, string>,
+	fallbackAgentToTask: Map<string, string>,
+): RoleMatch {
+	const norm = filePath.replace(/\\/g, "/");
+	const resolve = (sid: string, rawName: string): string | undefined => {
+		const k = squash(rawName);
+		return sessionAgentToTask.get(`${sid}\0${k}`) ?? fallbackAgentToTask.get(k);
+	};
+	for (const sid of sids) {
+		if (norm.endsWith(`/${sid}.jsonl`) || norm === `${sid}.jsonl`) return { kind: "main" };
+		const marker = `/${sid}/`;
+		const idx = norm.indexOf(marker);
+		if (idx < 0) continue;
+		const rel = norm.slice(idx + marker.length);
+		const parts = rel.split("/");
+		if (parts.length === 1 && parts[0].endsWith(".jsonl")) {
+			const name = parts[0].slice(0, -6);
+			const rev = /^(.+?)Review\d*$/i.exec(name);
+			if (rev) {
+				const task = resolve(sid, rev[1]);
+				if (task) return { kind: "task", task, role: "reviewer", fileBase: name };
+			}
+			const task = resolve(sid, name);
+			if (task) return { kind: "task", task, role: "owner", fileBase: name };
+			return { kind: "unassigned" };
+		}
+		if (parts.length >= 2 && parts.at(-1)!.endsWith(".jsonl")) {
+			const parent = parts[0];
+			const rev = /^(.+?)Review\d*$/i.exec(parent);
+			if (rev) {
+				const task = resolve(sid, rev[1]);
+				if (task) return { kind: "task", task, role: "reviewer", fileBase: parent };
+			}
+			const task = resolve(sid, parent);
+			if (task) return { kind: "task", task, role: "helper", fileBase: parent };
+			return { kind: "unassigned" };
+		}
+	}
+	return { kind: "unassigned" };
+}
+
+// 按时间戳将一次调用归属到某任务的对应事项：找到其后最近一次被更新的事项；无后续更新则归最后更新的事项
+function assignItemByTime(ts: number, timeline: Array<{ ts: number; id: string }>): string | undefined {
+	if (!timeline.length) return undefined;
+	if (!ts) return timeline.at(-1)!.id;
+	for (const pt of timeline) {
+		if (pt.ts >= ts) return pt.id;
+	}
+	return timeline.at(-1)!.id;
+}
+
+export function clearHelperCache(): void {
+	helperCache.clear();
+}
+
+export function buildCostOverview(events: Ev[], options: CostOptions = {}): CostOverview {
+	const t0 = performance.now();
+	const now = options.now ?? Date.now();
+	const dbPath = options.statsDb ?? defaultStatsDb();
+	const sessionsDir = options.sessionsDir ?? defaultSessionsDir();
+	const hasSource = existsSync(dbPath) || existsSync(sessionsDir);
+
+	const sids = [...new Set(events.map(e => String(e.sid ?? "").trim()).filter(Boolean))];
+	const table = foldEvents(events.map(e => JSON.stringify(e)));
+
+	const bornOf = new Map<string, string>();
+	// 按「会话 + agent」精确记录归属；若同名 agent 在不同会话归属不同任务，不互相覆盖，全局兜底仅保留无歧义的唯一映射
+	const sessionAgentToTask = new Map<string, string>();
+	const agentTaskSet = new Map<string, Set<string>>();
+	const recordAgent = (sid: string, agentName: string, taskName: string) => {
+		const k = squash(agentName);
+		if (!k) return;
+		if (sid) sessionAgentToTask.set(`${sid}\0${k}`, taskName);
+		let set = agentTaskSet.get(k);
+		if (!set) agentTaskSet.set(k, (set = new Set()));
+		set.add(taskName);
+	};
+	const itemTimeline = new Map<string, Array<{ ts: number; id: string }>>();
+	const reviewerToItem = new Map<string, string>(); // `${task}\0${squash(reviewer)}` -> itemId
+	for (const ev of events) {
+		const line = String(ev.line ?? "");
+		if (!line || line === GENERAL) continue;
+		const sid = String(ev.sid ?? "").trim();
+		if (ev.ts && !bornOf.has(line)) bornOf.set(line, ev.ts);
+		if (ev.kind === "task" && typeof ev.agent === "string" && ev.agent.trim()) {
+			recordAgent(sid, ev.agent.trim(), line);
+		}
+		if (ev.kind === "item" && typeof ev.id === "string" && ev.id) {
+			const ts = Date.parse(ev.ts) || 0;
+			let tl = itemTimeline.get(line);
+			if (!tl) itemTimeline.set(line, (tl = []));
+			tl.push({ ts, id: ev.id });
+		}
+		if (ev.kind === "review" && typeof ev.by === "string" && ev.by && typeof ev.item === "string" && ev.item) {
+			reviewerToItem.set(`${line}\0${squash(ev.by)}`, ev.item);
+		}
+	}
+	for (const tl of itemTimeline.values()) tl.sort((a, b) => a.ts - b.ts);
+	for (const t of table.tasks.values()) {
+		if (t.name === GENERAL) continue;
+		if (t.agent) recordAgent("", t.agent, t.name);
+		if (!agentTaskSet.has(squash(t.name))) recordAgent("", t.name, t.name);
+	}
+	const fallbackAgentToTask = new Map<string, string>();
+	for (const [k, set] of agentTaskSet) {
+		if (set.size === 1) fallbackAgentToTask.set(k, [...set][0]);
+	}
+
+	const dbRows = queryStatsDb(dbPath, sids);
+	const helpers = scanHelperFiles(sessionsDir, sids);
+	const dbFiles = new Set(dbRows.map(r => r.sessionFile));
+	const allRows = [...dbRows, ...helpers.rows.filter(r => !dbFiles.has(r.sessionFile))];
+
+	const total = emptyBucket();
+	const main = emptyBucket();
+	const unassigned = emptyBucket();
+	const globalModels = new Map<string, ModelCost>();
+
+	const taskAcc = new Map<string, {
+		total: CostBucket;
+		owner: CostBucket;
+		helpers: CostBucket;
+		reviewers: CostBucket;
+		models: Map<string, ModelCost>;
+		items: Map<string, ItemCost & { modelUsd: Map<string, number> }>;
+		helperFiles: Set<string>;
+		reviewerFiles: Set<string>;
+	}>();
+	const accOf = (name: string) => {
+		let a = taskAcc.get(name);
+		if (!a) {
+			a = { total: emptyBucket(), owner: emptyBucket(), helpers: emptyBucket(), reviewers: emptyBucket(), models: new Map(), items: new Map(), helperFiles: new Set(), reviewerFiles: new Set() };
+			taskAcc.set(name, a);
+		}
+		return a;
+	};
+	const itemAccOf = (acc: ReturnType<typeof accOf>, id: string) => {
+		let ic = acc.items.get(id);
+		if (!ic) {
+			ic = { usd: 0, calls: 0, failed429: 0, genSec: 0, reviewUsd: 0, estimated: false, topModel: "", tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, modelUsd: new Map() };
+			acc.items.set(id, ic);
+		}
+		return ic;
+	};
+	const addItemCall = (ic: ReturnType<typeof itemAccOf>, r: CallRow, isReviewer: boolean) => {
+		ic.usd += r.usd;
+		ic.calls += 1;
+		if (r.is429) ic.failed429 += 1;
+		ic.genSec += r.durMs / 1000;
+		ic.tokens.input += r.input;
+		ic.tokens.output += r.output;
+		ic.tokens.cacheRead += r.cacheRead;
+		ic.tokens.cacheWrite += r.cacheWrite;
+		if (isReviewer) ic.reviewUsd += r.usd;
+		ic.modelUsd.set(r.model, (ic.modelUsd.get(r.model) ?? 0) + r.usd + 1e-9);
+	};
+
+	for (const r of allRows) {
+		addCall(total, r);
+		addModel(globalModels, r);
+		const m = classifyFile(r.sessionFile, sids, sessionAgentToTask, fallbackAgentToTask);
+		if (m.kind === "main") {
+			addCall(main, r);
+		} else if (m.kind === "task") {
+			const acc = accOf(m.task);
+			addCall(acc.total, r);
+			addModel(acc.models, r);
+			if (m.role === "owner") addCall(acc.owner, r);
+			else if (m.role === "helper") {
+				addCall(acc.helpers, r);
+				acc.helperFiles.add(basename(r.sessionFile));
+			} else {
+				addCall(acc.reviewers, r);
+				acc.reviewerFiles.add(basename(r.sessionFile));
+			}
+
+			// 事项级归属：单事项任务或审查者绑定到具体事项时精确；多事项任务的负责/帮手按时间戳归属并标估
+			const taskItems = table.items.get(m.task);
+			const itemCount = taskItems?.size ?? 0;
+			if (itemCount === 1) {
+				const onlyId = [...taskItems!.keys()][0];
+				addItemCall(itemAccOf(acc, onlyId), r, m.role === "reviewer");
+			} else if (itemCount > 1) {
+				let targetId: string | undefined;
+				let exact = false;
+				if (m.role === "reviewer") {
+					targetId = reviewerToItem.get(`${m.task}\0${squash(m.fileBase)}`);
+					exact = !!targetId;
+				}
+				if (!targetId && m.role !== "reviewer") {
+					targetId = assignItemByTime(r.ts, itemTimeline.get(m.task) ?? []);
+				}
+				if (targetId) {
+					const ic = itemAccOf(acc, targetId);
+					addItemCall(ic, r, m.role === "reviewer");
+					if (!exact) ic.estimated = true;
+				}
+			}
+		} else {
+			addCall(unassigned, r);
+		}
+	}
+
+	const tasks: TaskCost[] = [];
+	for (const t of table.tasks.values()) {
+		if (t.name === GENERAL) continue;
+		const acc = taskAcc.get(t.name);
+		const bornTs = Date.parse(bornOf.get(t.name) ?? "");
+		const endTs = t.closedAt ? Date.parse(t.closedAt) : now;
+		const wallSec = Number.isFinite(bornTs) ? Math.max(0, Math.round((endTs - bornTs) / 1000)) : 0;
+		const itemsObj: Record<string, ItemCost> = {};
+		if (acc) {
+			for (const [id, ic] of acc.items) {
+				const topModel = [...ic.modelUsd.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "";
+				itemsObj[id] = {
+					usd: Math.round(ic.usd * 10000) / 10000,
+					calls: ic.calls,
+					failed429: ic.failed429,
+					genSec: Math.round(ic.genSec * 10) / 10,
+					reviewUsd: Math.round(ic.reviewUsd * 10000) / 10000,
+					estimated: ic.estimated,
+					topModel,
+					tokens: ic.tokens,
+				};
+			}
+		}
+		tasks.push({
+			task: t.name,
+			title: t.title || t.name,
+			agent: t.agent || "",
+			closed: isDone(t.status),
+			wallSec,
+			total: roundBucket(acc ? acc.total : emptyBucket()),
+			byRole: {
+				owner: roundBucket(acc ? acc.owner : emptyBucket()),
+				helpers: roundBucket(acc ? acc.helpers : emptyBucket()),
+				reviewers: roundBucket(acc ? acc.reviewers : emptyBucket()),
+			},
+			byModel: acc ? sortModels(acc.models) : [],
+			items: itemsObj,
+			helperFiles: acc ? acc.helperFiles.size : 0,
+			reviewerFiles: acc ? acc.reviewerFiles.size : 0,
+		});
+	}
+	tasks.sort((a, b) => b.total.usd - a.total.usd || b.total.calls - a.total.calls || a.task.localeCompare(b.task));
+
+	return {
+		available: hasSource && allRows.length > 0,
+		generated: new Date(now).toISOString(),
+		scanMs: Math.round((performance.now() - t0) * 10) / 10,
+		unrecognized: helpers.unrecognized,
+		sessions: sids.length,
+		total: roundBucket(total),
+		main: roundBucket(main),
+		unassigned: roundBucket(unassigned),
+		byModel: sortModels(globalModels),
+		tasks,
+	};
+}

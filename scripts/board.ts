@@ -10,6 +10,7 @@ import { settings } from "../src/rules";
 import { sources } from "../src/setup";
 import { type Sources, type Target, type WatchPlan, matchTask, observed, targetOf } from "../src/watch";
 import { type ItemHold, type Kind, ballOf, holdOfItem, holdOfTask, isClosedKind, itemIdle, kindOf, lacksOutput, liveTasks, stats, taskIdle } from "../src/derive";
+import { buildCostOverview } from "../src/cost";
 
 export { type Kind, isClosedKind, kindOf } from "../src/derive";
 
@@ -668,6 +669,10 @@ export function boardResponse(req: Request): Response | undefined {
 		const lines = existsSync(EVENTS) ? readFileSync(EVENTS, "utf8").split("\n") : [];
 		const board = buildBoard(lines, today(), settings(false).outputs_since);
 		return Response.json({ ...board, stale: codeStamp() !== LOADED_CODE, monitors: buildMonitors(parse(lines), board.tasks.filter(t => t.live)) }, { headers: { "cache-control": "no-store" } });
+	}
+	if (path === "/cost.json") {
+		const lines = existsSync(EVENTS) ? readFileSync(EVENTS, "utf8").split("\n") : [];
+		return Response.json(buildCostOverview(parse(lines) as Ev[]), { headers: { "cache-control": "no-store" } });
 	}
 	if (path === "/triage.json") return Response.json(triagePage(Number(new URL(req.url).searchParams.get("skip"))), { headers: { "cache-control": "no-store" } });
 	if (path === "/file") {

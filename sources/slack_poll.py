@@ -99,7 +99,8 @@ def main():
     found = []
     failed = []
     plan = watch_plan().get("slack", [])
-    channels = dict(SLACK["channels"])
+    open_names = open_tasks()
+    channels = {ch: {**meta, "line": live_line(meta.get("line"), open_names)} for ch, meta in SLACK["channels"].items()}  # 配置里的归属指向已关的任务就当没有
     for w in plan:  # 任务登记的整个频道或私信：和配置里的频道一样读。配置里没归到任务的频道被任务登记了，就算那个任务的，不再分拣
         if w.get("thread"):
             continue
@@ -127,6 +128,8 @@ def main():
                 ts = float(m["ts"])
                 newest = max(newest, ts)
                 here = linked(meta, ch, m.get("thread_ts") or m["ts"])  # 广播到频道的 thread 回复归它所在的 thread
+                if muted(ch, m.get("thread_ts") or m["ts"]):
+                    here = {**here, "line": None}
                 if ts > cur and m.get("user") != ME and m.get("subtype") in (None, "thread_broadcast"):
                     got.append((ch, here, m, None, None))
                 if float(m.get("latest_reply", 0)) > cur:

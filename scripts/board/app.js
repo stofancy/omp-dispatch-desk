@@ -652,7 +652,7 @@ const legend = t => `<div class="legend">${ORDER.filter(k => kn(t, k) || k === "
 
 // ---------- 开销 ----------
 const fmtUsd = n => `$${(n ?? 0).toFixed(n >= 100 ? 1 : 2)}`;
-const fmtTok = n => !n ? "0" : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
+const fmtTok = n => !n ? "0" : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : fmtCalls(n);
 const fmtDur = s => !s ? "0s" : s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`;
 const fmtPct = (part, total) => (total > 0 ? `${Math.round((part / total) * 100)}%` : "0%");
 
@@ -729,9 +729,9 @@ function taskCostTab(t) {
   const tot = tc.total, r = tc.byRole, tk = tot.tokens, tm = tc.timing;
   const totalTok = tk.input + tk.output + tk.cacheRead + tk.cacheWrite;
   const kpi = (lb, val, sub, cls = "") => `<div class="ckpi ${cls}"><span class="lb">${lb}</span><b>${val}</b><small>${sub}</small></div>`;
-  const roleCard = (lb, b, extra) => `<div class="ckpi"><span class="lb">${lb}</span><b>${fmtUsd(b.usd)}</b><small>${b.calls} 次${b.failed429 ? ` · 429 ${b.failed429}` : ""} · 生成 ${fmtDur(b.genSec)}${extra ? ` · ${extra}` : ""}</small></div>`;
+  const roleCard = (lb, b, extra) => `<div class="ckpi"><span class="lb">${lb}</span><b>${fmtUsd(b.usd)}</b><small>${fmtCalls(b.calls)} 次${b.failed429 ? ` · 429 ${fmtCalls(b.failed429)}` : ""} · 生成 ${fmtDur(b.genSec)}${extra ? ` · ${extra}` : ""}</small></div>`;
   return `<div class="ckpis" style="margin-top:14px">
-      ${kpi("任务折算总费用", fmtUsd(tot.usd), `含附带 ${fmtUsd(tot.sideUsd)}（${tot.sideCalls} 次）`)}
+      ${kpi("任务折算总费用", fmtUsd(tot.usd), `含附带 ${fmtUsd(tot.sideUsd)}（${fmtCalls(tot.sideCalls)} 次）`)}
       ${kpi("调用次数", `${fmtCalls(tot.calls)} 次`, tot.failed429 ? `429 限流 ${fmtCalls(tot.failed429)} 次` : "无 429 限流", tot.failed429 ? "red" : "")}
       ${kpi("墙钟", fmtDur(tc.wallSec), "立项至关闭；未关闭算至当前")}
       ${kpi("运行投入（估）", fmtDur(tm.modelSec + tm.toolSec), `模型请求 ${fmtDur(tm.modelSec)} · 工具 ${fmtDur(tm.toolSec)}`)}

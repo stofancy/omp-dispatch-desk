@@ -3,7 +3,11 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
 const script = readFileSync(new URL("./app.js", import.meta.url), "utf8");
-const captureScroll = runInNewContext(script + "\n;captureScroll", {
+const { captureScroll, renderTaskCost } = runInNewContext(script + `
+  ;({ captureScroll, renderTaskCost: tc => {
+    costData = { available: true, tasks: [tc] };
+    return taskCostTab({ name: tc.task });
+  } })`, {
 	document: { addEventListener() {}, querySelector: () => ({ addEventListener() {} }) },
 	window: { addEventListener() {} },
 	location: { hash: "#/" },
@@ -51,4 +55,19 @@ test("唯一事项移位时跟随；消失、折叠或有重复时保留像素�
 		restore(updated);
 		expect(updated.scrollTop).toBe(280);
 	}
+});
+
+test("任务开销按页面精度显示分摊后的次数、金额、时长和 Token", () => {
+	const tokens = { input: 38.400000000000006, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const bucket = { usd: 1.9200000000000002, sideUsd: 0.1, calls: 5.399999999999999, sideCalls: 0.3999999999999999, failed429: 0, genSec: 38.400000000000006, tokens };
+	const html = renderTaskCost({
+		task: "A", total: bucket, byRole: { owner: bucket, helpers: bucket, reviewers: bucket, mainShare: bucket },
+		wallSec: 120, byModel: [], timing: { modelSec: bucket.genSec, toolSec: 0, userSec: 0 },
+	});
+	expect(html).toContain("含附带 $0.10（0.4 次）");
+	expect(html).toContain("5.4 次 · 生成 38s");
+	expect(html).toContain("输入 38.4");
+	expect(html).toContain("$1.92");
+	expect(html).not.toContain("5.399999999999999");
+	expect(html).not.toContain("38.400000000000006");
 });

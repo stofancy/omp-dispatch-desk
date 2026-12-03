@@ -24,7 +24,7 @@ import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow, readReviewing } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type AskOption, type Ev, GENERAL, STATES, type Table, agentTaken, append, checkItemState, doneBlocker, isReviewerName, logError, needsReview, openTasks, readTable, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
+import { type Ask, type AskOption, type Ev, GENERAL, STATES, type Table, agentTaken, append, checkItemState, doneBlocker, isReviewerName, logError, needsReview, openTasks, readTable, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
@@ -454,6 +454,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	pi.registerCommand("调度配置", setupCommand);
 	pi.registerCommand("dispatch-setting", setupCommand);
 
+	// 整频道监听的提问：不管是用户编号短答，还是模型用 tasktable_ask 的 close/decide 记下批准，答「批准」才写进任务的盯办项
+	const applyWatchApproval = (ask: Ask | undefined, outcome: string, sid: string, ctx?: Ctx) => {
+		if (ask?.watchPending && /^\s*(批准|同意|可以|是|yes|ok)\s*$/i.test(outcome)) record({ sid, kind: "task", line: ask.watchPending.task, watch_add: ask.watchPending.entries }, ctx);
+	};
 	const recordInput = async (text: string, ctx: Ctx) => {
 		if (!naming.getSessionName?.()) await naming.setSessionName?.(TITLE); // 会话还没名字：赶在 omp 按第一句话自动起名之前定下来
 		inboxSinceInput = 0; // 外部事件计数 = 用户上次发话以来到的
@@ -481,8 +485,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!ask) continue;
 			record({ sid: session ?? "", kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${m[2]}`, n: ask.n });
 			record({ sid: session ?? "", kind: "ask_close", line: ask.line, n: ask.n, outcome: m[2], by: "operator" });
-			// 整频道监听的提问：回「批准」才写进任务的盯办项
-			if (ask.watchPending && /^\s*(批准|同意|可以|是|yes|ok)\s*$/i.test(m[2])) record({ sid: session ?? "", kind: "task", line: ask.watchPending.task, watch_add: ask.watchPending.entries });
+			applyWatchApproval(ask, m[2], session ?? "");
 		}
 	};
 	pi.on("input", async (e: { text?: string }, ctx: Ctx) => {
@@ -793,7 +796,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const line = p.task?.trim() || (p.n === undefined ? undefined : readTable().asks.get(p.n)?.line) || GENERAL;
 			if (p.action === "close") {
 				if (p.n === undefined || !readTable().asks.has(p.n)) throw new Error(`no open question ${p.n}`);
+				const closing = readTable().asks.get(p.n);
 				record({ sid: s, kind: "ask_close", line, n: p.n, outcome: p.outcome ?? "", by: "model" }, ctx);
+				applyWatchApproval(closing, p.outcome ?? "", s, ctx);
 				return { content: [{ type: "text", text: `closed ${p.n}` }] };
 			}
 			if (!p.text) throw new Error("text is required");
@@ -809,7 +814,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				return { content: [{ type: "text", text: `question number ${n}${decided ? `\n${decided}\nIf one of these already answers it, close ${n} now (action=close) instead of asking.` : ""}` }] };
 			}
 			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }) }, ctx);
-			if (p.n !== undefined && readTable().asks.has(p.n)) record({ sid: s, kind: "ask_close", line, n: p.n, outcome: p.text, by: "operator" });
+			const answered = p.n === undefined ? undefined : readTable().asks.get(p.n);
+			if (p.n !== undefined && answered) {
+				record({ sid: s, kind: "ask_close", line, n: p.n, outcome: p.text, by: "operator" });
+				applyWatchApproval(answered, p.text, s, ctx);
+			}
 			return { content: [{ type: "text", text: "decision recorded" }] };
 		},
 	};

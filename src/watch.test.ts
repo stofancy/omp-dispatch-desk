@@ -100,3 +100,14 @@ test("交给接收程序的清单：频道和私信整个读，thread 带上那�
 	expect(plan.github).toEqual([{ task: "A", repo: "O/R", number: 37 }]);
 	expect(plan.ado).toEqual([{ task: "B", project: "My Proj", repo: "repo", id: 12 }]);
 });
+
+test("isChannelWatch: 整频道要批准；thread、消息、私信、PR、工单号不要", () => {
+	const { isChannelWatch } = require("./watch");
+	expect([
+		isChannelWatch("https://x.slack.com/archives/C0A82JJNUE5"),
+		isChannelWatch("https://x.slack.com/archives/C0A82JJNUE5/p1796266960570799"),
+		isChannelWatch("https://x.slack.com/archives/D07RH6WL2HJ"),
+		isChannelWatch("https://github.com/o/r/pull/1"),
+		isChannelWatch("CNP-1"),
+	]).toEqual([true, false, false, false, false]);
+});

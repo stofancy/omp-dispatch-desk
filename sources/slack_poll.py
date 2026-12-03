@@ -100,14 +100,9 @@ def main():
     failed = []
     plan = watch_plan().get("slack", [])
     open_names = open_tasks()
-    channels = {ch: {**meta, "line": live_line(meta.get("line"), open_names)} for ch, meta in SLACK["channels"].items()}  # 配置里的归属指向已关的任务就当没有
-    for w in plan:  # 任务登记的整个频道或私信：和配置里的频道一样读。配置里没归到任务的频道被任务登记了，就算那个任务的，不再分拣
-        if w.get("thread"):
-            continue
-        if w["channel"] not in channels:
-            channels[w["channel"]] = {"name": place_name(w["channel"], users), "line": w["task"]}
-        elif not channels[w["channel"]].get("line"):
-            channels[w["channel"]] = {**channels[w["channel"]], "line": w["task"]}
+    channels, ignored = bind_channels(SLACK["channels"], plan, open_names, lambda ch: place_name(ch, users))
+    if ignored:
+        print(f"{time.strftime('%F %T')} ignoring channels with no open task: {', '.join(ignored)}")
     # 整个频道在读时，任务登记过的单条 thread 里的消息直接归那个任务、不分拣：不靠下面单读 thread 那一遍（刚登记的 thread 第一次只记位置，单读也可能失败）
     threads = {(w["channel"], w["thread"]): w["task"] for w in plan if w.get("thread")}
 

@@ -24,11 +24,11 @@ import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow, readReviewing } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type AskOption, type Ev, GENERAL, STATES, type Table, agentTaken, append, checkItemState, doneBlocker, isReviewerName, logError, needsReview, openTasks, readTable, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
+import { type Ask, type AskOption, type Ev, GENERAL, STATES, type Table, agentTaken, append, checkItemState, doneBlocker, isReviewerName, logError, needsReview, openTasks, readTable, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
-import { matchTask } from "./watch";
+import { isChannelWatch, matchTask } from "./watch";
 
 const TICK_MS = 5_000;
 const STATUS_KEY = "dispatch-desk";
@@ -454,6 +454,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	pi.registerCommand("调度配置", setupCommand);
 	pi.registerCommand("dispatch-setting", setupCommand);
 
+	// 整频道监听的提问：不管是用户编号短答，还是模型用 tasktable_ask 的 close/decide 记下批准，答「批准」才写进任务的盯办项
+	// 只有用户本人的编号短答（「N 批准」）才启用；模型的 tasktable_ask close/decide 只能关掉提问，不会启用监听
+	const applyWatchApproval = (ask: Ask | undefined, outcome: string, sid: string) => {
+		if (ask?.watchPending && /^\s*(批准|同意|可以|是|yes|ok)\s*$/i.test(outcome)) record({ sid, kind: "task", line: ask.watchPending.task, watch_add: ask.watchPending.entries });
+	};
 	const recordInput = async (text: string, ctx: Ctx) => {
 		if (!naming.getSessionName?.()) await naming.setSessionName?.(TITLE); // 会话还没名字：赶在 omp 按第一句话自动起名之前定下来
 		inboxSinceInput = 0; // 外部事件计数 = 用户上次发话以来到的
@@ -481,6 +486,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!ask) continue;
 			record({ sid: session ?? "", kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${m[2]}`, n: ask.n });
 			record({ sid: session ?? "", kind: "ask_close", line: ask.line, n: ask.n, outcome: m[2], by: "operator" });
+			applyWatchApproval(ask, m[2], session ?? "");
 		}
 	};
 	pi.on("input", async (e: { text?: string }, ctx: Ctx) => {
@@ -718,9 +724,22 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				const blocker = doneBlocker(l, task, agent, p.done_when);
 				if (blocker) throw new Error(blocker);
 			}
+			// 整频道监听要 Parker 批准：不直接生效，登记成一个提问，批准后才写进盯办项。thread、PR、私信照旧直接生效
+			const held = (p.watch_add ?? []).filter(w => isChannelWatch(w) && !l.tasks.get(task)?.watch.includes(w));
+			if (held.length) {
+				p = { ...p, watch_add: (p.watch_add ?? []).filter(w => !held.includes(w)) };
+				const n = l.lastAsk + 1;
+				record({ sid: s, kind: "ask", line: task, n, text: `要不要让 ${task} 监听整个频道：${held.join("、")}`, watch_pending: held,
+					background: `${task} 想监听整个频道（频道里所有消息都会送进来，消息量大）。具体 thread、PR、私信不需要批准，已直接生效。`,
+					options: [{ option: "批准", consequence: "整个频道的消息送进来，任务完成或取消时自动撤掉" }, { option: "不批准", consequence: "不监听频道；只盯登记的 thread 和 PR" }],
+					recommend: "不批准", why: "频道消息量大，多数与任务无关；任务相关的 thread 单独登记即可" }, ctx);
+			}
 			const { task: _task, agent: _agent, ...rest } = p;
 			const fields = Object.fromEntries(Object.entries({ ...rest, agent }).filter(([, v]) => (Array.isArray(v) ? v.length : typeof v === "string")));
-			if (!Object.keys(fields).length) throw new Error("nothing to change");
+			if (!Object.keys(fields).length) {
+				if (held.length) return { content: [{ type: "text", text: `channel watch needs the operator's approval: registered question ${readTable().lastAsk}; nothing else changed` }] };
+				throw new Error("nothing to change");
+			}
 			record({ sid: s, kind: "task", line: task, ...fields }, ctx);
 			const blind = p.watch_add?.length ? screen.coverage(p.watch_add) : "";
 			return { content: [{ type: "text", text: `${isNew ? `created ${task}. Now spawn its owner with the task tool, name="${agent}".` : `updated ${task}`}${blind}` }] };

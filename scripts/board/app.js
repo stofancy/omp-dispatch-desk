@@ -167,7 +167,7 @@ function pageNow() {
   const tiles = tile("blocked", "卡住", st.blocked.length, "项", st.blocked.length ? `在 ${names(st.blocked)}` : "无阻塞", "red")
     + tile("chase", "催办到期", st.chase.length, "项", st.chase.length ? `归主会话催` : "无到期", "")
     + tile("none", "没人推", balls.none.length, "个", balls.none.length ? "未开工 / 搁置 / 等收尾" : "都在推进", "")
-    + tile("today", "今天交付", st.today.length, "个", `累计 ${st.shut} 个`, "cold");
+    + tile("today", "今天交付", st.today.length, "个", `已关闭 ${st.shut} 个`, "cold");
   const sn = (k, label, num, unit = "个") => `<button class="sn${num ? "" : " zero"}${flt === k ? " on" : ""}" data-flt="${k}">${label}<b>${num}</b>${unit}</button>`;
   const strip = `<div class="strip">${holdChips(true, true)}<div class="strip-meta">${sn("review", "待审查", st.review.length, "项")}${st.odd.length ? `<button class="sn" data-jump="odd">账面整理<b>${st.odd.length}</b>处</button>` : ""}<a class="lk" href="#/map">进度图 →</a></div></div>`;
   const band = (k, title, num, unit, sub, body) => `<section class="band b-${k}"><div class="gut"><b>${title}</b><span class="n">${num}<span class="u">${unit}</span></span><small>${sub}</small></div><div>${body}</div></section>`;
@@ -326,7 +326,7 @@ function pageDone() {
   const groups = new Map();
   for (const t of list) { const d = day(t.closedAt ?? t.updated); (groups.get(d) ?? groups.set(d, []).get(d)).push(t); }
   const chip = (k, label, num) => `<button class="chip${shelf === k ? " on" : ""}" data-filter="${k}">${label}<small>${num}</small></button>`;
-  return `<div class="eye">${esc(data.today)} · 交付</div><h1>已交付 ${total} 个任务${td.length ? `，今天 ${td.length} 个` : ""}</h1>
+  return `<div class="eye">${esc(data.today)} · 交付</div><h1>已关闭 ${total} 个任务${td.length ? `，今天交付 ${td.length} 个` : ""}</h1>
     <div class="chips">${chip("all", "全部", total)}${chip("today", "今天", td.length)}${chip("miss", "缺正式产出", miss.length)}</div>
     ${[...groups].map(([d, l]) => `<section class="band"><div class="gut"><b class="mono" style="font-size:14px;letter-spacing:0">${d.slice(5)}</b><small>关闭 ${l.length} 个</small></div><div>${l.map(shipRow).join("")}</div></section>`).join("") || `<p class="quiet" style="margin-top:20px">${shelf === "today" ? "今天还没有任务记完成。" : shelf === "miss" ? "没有缺正式产出的任务。" : "还没有关闭的任务。"}</p>`}`;
 }

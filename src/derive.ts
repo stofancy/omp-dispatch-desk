@@ -78,15 +78,36 @@ function directHold(l: Table, i: Item, kind: Kind): string[] {
 	if (kind === "waiting") return i.waiting_who?.length ? [...new Set(i.waiting_who)] : [UNKNOWN];
 	return kind === "blocked" ? [BLOCKED] : [];
 }
-function collectHeldItem(l: Table, i: Item, names: Set<string>, seen: Set<Item>): void {
+function collectHeldItem(l: Table, i: Item, names: Set<string>, seenItems: Set<Item>, seenTasks: Set<string>): void {
 	const kind = itemKind(i);
-	if (isClosedKind(kind) || seen.has(i)) return;
-	seen.add(i);
+	if (isClosedKind(kind) || seenItems.has(i)) return;
+	seenItems.add(i);
 	const direct = directHold(l, i, kind);
 	for (const name of direct) names.add(name);
-	if (!direct.length && kind === "parked") for (const ref of i.after ?? []) {
-		const pred = itemRef(l, i.line, ref);
-		if (pred) collectHeldItem(l, pred, names, seen);
+	if (!direct.length && kind === "parked") {
+		for (const ref of i.after ?? []) {
+			const pred = itemRef(l, i.line, ref);
+			if (pred) collectHeldItem(l, pred, names, seenItems, seenTasks);
+		}
+		for (const name of l.tasks.get(i.line)?.after ?? []) {
+			const pred = l.tasks.get(name);
+			if (pred) collectHeldTask(l, pred, names, seenTasks, seenItems);
+		}
+	}
+}
+
+function collectHeldTask(l: Table, t: Task, names: Set<string>, seenTasks: Set<string>, seenItems: Set<Item>): void {
+	if (isDone(t.status) || seenTasks.has(t.name)) return;
+	seenTasks.add(t.name);
+	const items = l.items.get(t.name);
+	if (taskAsks(l, t.name).some(a => !a.item || !items?.has(a.item))) names.add(YOU);
+	if (items?.size) {
+		for (const i of items.values()) collectHeldItem(l, i, names, seenItems, seenTasks);
+	} else {
+		for (const name of t.after) {
+			const pred = l.tasks.get(name);
+			if (pred) collectHeldTask(l, pred, names, seenTasks, seenItems);
+		}
 	}
 }
 
@@ -94,37 +115,37 @@ export function holdOfItem(l: Table, task: string, item: Item): ItemHold {
 	const kind = itemKind(item);
 	if (isClosedKind(kind)) return { d: [], v: [] };
 	const d = directHold(l, item, kind);
-	if (d.length || kind !== "parked" || !item.after?.length) return { d, v: [] };
-	const via = new Set<string>(), seen = new Set([item]);
-	for (const ref of item.after) {
+	const taskAfter = l.tasks.get(task)?.after ?? [];
+	if (d.length || kind !== "parked" || (!item.after?.length && !taskAfter.length)) return { d, v: [] };
+	const via = new Set<string>(), seenItems = new Set([item]), seenTasks = new Set([task]);
+	for (const ref of item.after ?? []) {
 		const pred = itemRef(l, task, ref);
-		if (pred) collectHeldItem(l, pred, via, seen);
+		if (pred) collectHeldItem(l, pred, via, seenItems, seenTasks);
+	}
+	for (const name of taskAfter) {
+		const pred = l.tasks.get(name);
+		if (pred) collectHeldTask(l, pred, via, seenTasks, seenItems);
 	}
 	return { d, v: [...via] };
 }
 
 export function holdOfTask(l: Table, task: Task): string[] {
-	const names = new Set<string>(), seenTasks = new Set<string>(), seenItems = new Set<Item>();
-	const collect = (t: Task) => {
-		if (isDone(t.status) || seenTasks.has(t.name)) return;
-		seenTasks.add(t.name);
-		const items = l.items.get(t.name);
-		if (taskAsks(l, t.name).some(a => !a.item || !items?.has(a.item))) names.add(YOU);
-		if (items?.size) for (const i of items.values()) collectHeldItem(l, i, names, seenItems);
-		else for (const name of t.after) {
-			const pred = l.tasks.get(name);
-			if (pred) collect(pred);
-		}
-	};
-	collect(task);
+	const names = new Set<string>();
+	collectHeldTask(l, task, names, new Set(), new Set());
 	return [...names];
 }
 
 export function itemIdle(l: Table, task: string, i: Item): boolean {
-	return itemKind(i) === "parked" && (i.after ?? []).every(ref => {
+	if (itemKind(i) !== "parked") return false;
+	const itemsClear = (i.after ?? []).every(ref => {
 		const pred = itemRef(l, task, ref);
 		return !pred || isClosedKind(itemKind(pred));
 	});
+	const tasksClear = (l.tasks.get(task)?.after ?? []).every(name => {
+		const pred = l.tasks.get(name);
+		return !pred || isDone(pred.status);
+	});
+	return itemsClear && tasksClear;
 }
 export function taskIdle(l: Table, t: Task): boolean {
 	return t.name !== GENERAL && !isDone(t.status) && !l.items.get(t.name)?.size && t.after.every(name => {
@@ -206,7 +227,7 @@ export function stats(l: Table, day: string, outputsSince = "") {
 		const task = t.name;
 		if (task !== GENERAL && isDone(t.status)) {
 			shut++;
-			if (t.closedAt && localDay(t.closedAt) === day) closedToday.push(t);
+			if (needsReview(t.status) && t.closedAt && localDay(t.closedAt) === day) closedToday.push(t);
 			const asks = taskAsks(l, task).length;
 			let items = 0;
 			for (const i of l.items.get(task)?.values() ?? []) if (!isClosedKind(itemKind(i))) items++;

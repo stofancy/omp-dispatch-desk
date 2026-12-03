@@ -5,6 +5,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { type Ev, GENERAL, foldEvents, isDone } from "./table";
+import { overlaps, readSessionTiming, recordedWaits, type SessionTiming, type Span, type Turn, unionMs } from "./cost-session";
 
 export interface TokenStats {
 	input: number;
@@ -47,11 +48,13 @@ export interface TaskCost {
 	agent: string;
 	closed: boolean;
 	wallSec: number;
+	timing: { modelSec: number; toolSec: number; userSec: number; othersSec: number; helperSec: number; quotaSec: number; firstTokenSec: number };
 	total: CostBucket;
 	byRole: {
 		owner: CostBucket;
 		helpers: CostBucket;
 		reviewers: CostBucket;
+		mainShare: CostBucket;
 	};
 	byModel: ModelCost[];
 	items: Record<string, ItemCost>;
@@ -80,6 +83,7 @@ export interface CostOptions {
 
 interface CallRow {
 	sessionFile: string;
+	entryId: string;
 	ts: number; // ms
 	model: string;
 	provider: string;
@@ -107,21 +111,21 @@ export function emptyBucket(): CostBucket {
 	return { calls: 0, sideCalls: 0, failed429: 0, errors: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, usd: 0, sideUsd: 0, genSec: 0, maxReqSec: 0 };
 }
 
-function addCall(b: CostBucket, r: CallRow): void {
-	b.calls += 1;
+function addCall(b: CostBucket, r: CallRow, fraction = 1): void {
+	b.calls += fraction;
 	if (r.isSide) {
-		b.sideCalls += 1;
-		b.sideUsd += r.usd;
+		b.sideCalls += fraction;
+		b.sideUsd += r.usd * fraction;
 	}
-	if (r.is429) b.failed429 += 1;
-	if (r.isError) b.errors += 1;
-	b.tokens.input += r.input;
-	b.tokens.output += r.output;
-	b.tokens.cacheRead += r.cacheRead;
-	b.tokens.cacheWrite += r.cacheWrite;
-	b.usd += r.usd;
+	if (r.is429) b.failed429 += fraction;
+	if (r.isError) b.errors += fraction;
+	b.tokens.input += r.input * fraction;
+	b.tokens.output += r.output * fraction;
+	b.tokens.cacheRead += r.cacheRead * fraction;
+	b.tokens.cacheWrite += r.cacheWrite * fraction;
+	b.usd += r.usd * fraction;
 	const sec = r.durMs / 1000;
-	b.genSec += sec;
+	b.genSec += sec * fraction;
 	if (sec > b.maxReqSec) b.maxReqSec = sec;
 }
 
@@ -133,11 +137,11 @@ function roundBucket(b: CostBucket): CostBucket {
 	return b;
 }
 
-function addModel(map: Map<string, ModelCost>, r: CallRow): void {
+function addModel(map: Map<string, ModelCost>, r: CallRow, fraction = 1): void {
 	const key = `${r.provider}\0${r.model}`;
 	let m = map.get(key);
 	if (!m) map.set(key, (m = { ...emptyBucket(), model: r.model, provider: r.provider }));
-	addCall(m, r);
+	addCall(m, r, fraction);
 }
 
 const sortModels = (map: Map<string, ModelCost>): ModelCost[] =>
@@ -165,6 +169,7 @@ function queryStatsDb(dbPath: string, sids: string[]): CallRow[] {
 		const sql = `
 			SELECT
 				session_file AS sessionFile,
+				entry_id AS entryId,
 				timestamp AS ts,
 				model,
 				provider,
@@ -188,6 +193,7 @@ function queryStatsDb(dbPath: string, sids: string[]): CallRow[] {
 			const stopReason = r.stopReason;
 			return {
 				sessionFile: String(r.sessionFile ?? ""),
+				entryId: String(r.entryId ?? ""),
 				ts,
 				model: String(r.model ?? "unknown"),
 				provider: String(r.provider ?? ""),
@@ -247,6 +253,7 @@ function parseHelperFile(filePath: string): { rows: CallRow[]; unrecognized: num
 		const ts = typeof e.timestamp === "string" ? Date.parse(e.timestamp) || 0 : 0;
 		rows.push({
 			sessionFile: filePath,
+			entryId: String(e.id ?? ""),
 			ts,
 			model: String(src.model ?? "unknown"),
 			provider: String(src.provider ?? ""),
@@ -442,11 +449,16 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		items: Map<string, ItemCost & { modelUsd: Map<string, number> }>;
 		helperFiles: Set<string>;
 		reviewerFiles: Set<string>;
+		mainShare: CostBucket;
+		toolMs: number;
+		helperMs: number;
+		stallMs: number;
+		quota: Span[];
 	}>();
 	const accOf = (name: string) => {
 		let a = taskAcc.get(name);
 		if (!a) {
-			a = { total: emptyBucket(), owner: emptyBucket(), helpers: emptyBucket(), reviewers: emptyBucket(), models: new Map(), items: new Map(), helperFiles: new Set(), reviewerFiles: new Set() };
+			a = { total: emptyBucket(), owner: emptyBucket(), helpers: emptyBucket(), reviewers: emptyBucket(), models: new Map(), items: new Map(), helperFiles: new Set(), reviewerFiles: new Set(), mainShare: emptyBucket(), toolMs: 0, helperMs: 0, stallMs: 0, quota: [] };
 			taskAcc.set(name, a);
 		}
 		return a;
@@ -472,14 +484,67 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		ic.modelUsd.set(r.model, (ic.modelUsd.get(r.model) ?? 0) + r.usd + 1e-9);
 	};
 
+	const files = new Map<string, RoleMatch>();
+	const metadata = new Map<string, SessionTiming>();
+	const turns = new Map<string, Map<string, Turn>>();
+	const mainQuota: Span[] = [];
+	const waits = recordedWaits(events, now);
+	for (const path of new Set(allRows.map(r => r.sessionFile))) {
+		const match = classifyFile(path, sids, sessionAgentToTask, fallbackAgentToTask);
+		files.set(path, match);
+		if (match.kind === "unassigned") continue;
+		const data = readSessionTiming(path, match.kind === "main");
+		if (!data) continue;
+		metadata.set(path, data);
+		if (match.kind === "main") {
+			turns.set(path, new Map(data.turns.flatMap(t => t.ids.map(id => [id, t] as const))));
+			mainQuota.push(...data.quota.values());
+		} else {
+			const a = accOf(match.task);
+			a.toolMs += unionMs(data.turns.flatMap(t => t.tool));
+			a.helperMs += unionMs(data.turns.flatMap(t => t.wait));
+			a.quota.push(...data.quota.values());
+		}
+	}
+	const shares = new Map<Turn, string[]>();
+	const tasksInTurn = (path: string, turn: Turn): string[] => {
+		const existing = shares.get(turn);
+		if (existing) return existing;
+		const sid = basename(path, ".jsonl");
+		const result = [...new Set([...turn.targets].map(name => {
+			if (table.tasks.has(name) && name !== GENERAL) return name;
+			const agent = squash(name.replace(/Review\d*$/i, "").split(".")[0]);
+			return sessionAgentToTask.get(`${sid}\0${agent}`) ?? fallbackAgentToTask.get(agent);
+		}).filter((name): name is string => !!name))];
+		for (const task of result) {
+			const acc = accOf(task);
+			acc.toolMs += unionMs(turn.tool) / result.length;
+			acc.helperMs += unionMs(turn.wait) / result.length;
+		}
+		shares.set(turn, result);
+		return result;
+	};
 	for (const r of allRows) {
 		addCall(total, r);
 		addModel(globalModels, r);
-		const m = classifyFile(r.sessionFile, sids, sessionAgentToTask, fallbackAgentToTask);
+		const m = files.get(r.sessionFile)!;
+		const stall = metadata.get(r.sessionFile)?.stalls.get(r.entryId) ?? 0;
 		if (m.kind === "main") {
-			addCall(main, r);
+			const turn = turns.get(r.sessionFile)?.get(r.entryId);
+			const targets = turn ? tasksInTurn(r.sessionFile, turn) : [];
+			if (!targets.length) addCall(main, r);
+			for (const task of targets) {
+				const a = accOf(task), fraction = 1 / targets.length;
+				addCall(a.total, r, fraction);
+				addCall(a.mainShare, r, fraction);
+				addModel(a.models, r, fraction);
+				a.stallMs += stall * fraction;
+				const quota = metadata.get(r.sessionFile)?.quota.get(r.entryId);
+				if (quota) a.quota.push(quota);
+			}
 		} else if (m.kind === "task") {
 			const acc = accOf(m.task);
+			acc.stallMs += stall;
 			addCall(acc.total, r);
 			addModel(acc.models, r);
 			if (m.role === "owner") addCall(acc.owner, r);
@@ -525,6 +590,18 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		const bornTs = Date.parse(bornOf.get(t.name) ?? "");
 		const endTs = t.closedAt ? Date.parse(t.closedAt) : now;
 		const wallSec = Number.isFinite(bornTs) ? Math.max(0, Math.round((endTs - bornTs) / 1000)) : 0;
+		const w = waits.get(t.name);
+		const user = w?.user ?? [];
+		const quota = [...(acc?.quota ?? []), ...overlaps(mainQuota, w?.beforeAsk ?? [])];
+		const timing = {
+			modelSec: Math.max(0, (acc?.total.genSec ?? 0) - (acc?.stallMs ?? 0) / 1000),
+			toolSec: (acc?.toolMs ?? 0) / 1000,
+			userSec: unionMs(user) / 1000,
+			othersSec: unionMs(w?.others ?? []) / 1000,
+			helperSec: (acc?.helperMs ?? 0) / 1000,
+			quotaSec: unionMs(quota) / 1000,
+			firstTokenSec: (acc?.stallMs ?? 0) / 1000,
+		};
 		const itemsObj: Record<string, ItemCost> = {};
 		if (acc) {
 			for (const [id, ic] of acc.items) {
@@ -547,11 +624,13 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 			agent: t.agent || "",
 			closed: isDone(t.status),
 			wallSec,
+			timing,
 			total: roundBucket(acc ? acc.total : emptyBucket()),
 			byRole: {
 				owner: roundBucket(acc ? acc.owner : emptyBucket()),
 				helpers: roundBucket(acc ? acc.helpers : emptyBucket()),
 				reviewers: roundBucket(acc ? acc.reviewers : emptyBucket()),
+				mainShare: roundBucket(acc ? acc.mainShare : emptyBucket()),
 			},
 			byModel: acc ? sortModels(acc.models) : [],
 			items: itemsObj,

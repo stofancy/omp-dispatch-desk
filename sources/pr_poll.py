@@ -68,11 +68,44 @@ def wanted_hit(kind, body):
     return kind == "review COMMENTED" and bool((body or "").strip())
 
 
+# GitHub 的 mergeStateStatus：CLEAN 和 HAS_HOOKS 可合并；UNSTABLE 是非必需的检查没过，仍可合并。
+# BLOCKED（必需检查没过/没批）、BEHIND、DIRTY（冲突）、DRAFT、UNKNOWN（还在算）都不算，留在等待里下一轮再看
+MERGEABLE_STATES = ("CLEAN", "HAS_HOOKS", "UNSTABLE")
+
+
 def ready_to_merge(view):
-    """gh pr view --json reviewDecision,mergeable 的结果：有人批准且没被拦才算凑齐。
-    仓库要求审查的看 reviewDecision == APPROVED；没要求审查的（reviewDecision 为空）看 mergeable。"""
-    decision, mergeable = view.get("reviewDecision") or "", view.get("mergeable") or ""
-    return decision == "APPROVED" and mergeable != "CONFLICTING" or (decision == "" and mergeable == "MERGEABLE")
+    """gh pr view --json reviewDecision,mergeStateStatus,isDraft 的结果：审查齐了（APPROVED；仓库不要求审查时为空）且合并状态放行、不是草稿。
+    只看 mergeable 不够：必需检查还在跑或失败时 mergeable 仍是 MERGEABLE。"""
+    return (view.get("reviewDecision") or "") in ("APPROVED", "") and not view.get("isDraft") and view.get("mergeStateStatus") in MERGEABLE_STATES
+
+
+def collect(repo, n, since):
+    """某个 PR 在 since 之后的评论、行内评论、review：[(时间, 谁, 链接, 类型, 正文)]，从旧到新。"""
+    hits = []
+    for c in run_json(["gh", "api", f"repos/{repo}/issues/{n}/comments?since={since}&per_page=100"]):
+        hits.append((c["created_at"], c["user"]["login"], c["html_url"], "comment", c.get("body")))
+    for c in run_json(["gh", "api", f"repos/{repo}/pulls/{n}/comments?since={since}&per_page=100"]):
+        hits.append((c["created_at"], c["user"]["login"], c["html_url"], "review comment", c.get("body")))
+    for r in run_json(["gh", "api", f"repos/{repo}/pulls/{n}/reviews?per_page=100"]):
+        hits.append((r.get("submitted_at") or "", r["user"]["login"], r["html_url"], f"review {r['state']}", r.get("body")))
+    return sorted(hits, key=lambda h: h[0])
+
+
+def emit(hits, since, me, url, where, line, repo, n, waiting, pushed):
+    """把新动态写成外部消息，返回新的游标。带正文的 approve：正文照评论推，批准状态另记进 waiting。"""
+    newest = since
+    for at, who, link, kind, body in hits:
+        if at <= since:
+            continue
+        newest = max(newest, at)
+        if who == me:
+            continue
+        approve = kind == "review APPROVED"
+        if wanted_hit(kind, body) or (approve and (body or "").strip()):
+            write_event("github", who, where, link, line=line, note=kind, text=body)
+        if approve and url not in pushed:
+            waiting.setdefault(url, {"who": who, "where": where, "link": link, "line": line, "repo": repo, "n": n})
+    return newest
 
 
 def github(state, watched, failed):
@@ -102,26 +135,10 @@ def github(state, watched, failed):
         where = f"{repo}#{n} {pr['title'][:60]}"
         newest = since
         if pr["updatedAt"] > since:
-            hits = []
-            for c in run_json(["gh", "api", f"repos/{repo}/issues/{n}/comments?since={since}&per_page=100"]):
-                hits.append((c["created_at"], c["user"]["login"], c["html_url"], "comment", c.get("body")))
-            for c in run_json(["gh", "api", f"repos/{repo}/pulls/{n}/comments?since={since}&per_page=100"]):
-                hits.append((c["created_at"], c["user"]["login"], c["html_url"], "review comment", c.get("body")))
-            for r in run_json(["gh", "api", f"repos/{repo}/pulls/{n}/reviews?per_page=100"]):
-                hits.append((r.get("submitted_at") or "", r["user"]["login"], r["html_url"], f"review {r['state']}", r.get("body")))
-            for at, who, link, kind, body in sorted(hits, key=lambda h: h[0]):
-                if at <= since:
-                    continue
-                newest = max(newest, at)
-                if who == me:
-                    continue
-                if wanted_hit(kind, body):
-                    write_event("github", who, where, link, line=line, note=kind, text=body)
-                elif kind == "review APPROVED" and url not in pushed:
-                    waiting.setdefault(url, {"who": who, "where": where, "link": link, "line": line, "repo": repo, "n": n})
+            newest = emit(collect(repo, n, since), since, me, url, where, line, repo, n, waiting, pushed)
         if url in waiting or url in pushed:  # approve 凑齐可合并时才推，推过记进 pushed，reviewDecision 不再是 APPROVED 才重新等
             try:
-                view = run_json(["gh", "pr", "view", str(n), "-R", repo, "--json", "reviewDecision,mergeable"])
+                view = run_json(["gh", "pr", "view", str(n), "-R", repo, "--json", "reviewDecision,mergeStateStatus,isDraft"])
             except Exception as exc:  # 读不了只记下，游标照样前进（评论已经写出），下一轮再看；不影响别的 PR
                 failed.append(f"github {repo}#{n} pr view: {exc}")
                 view = None
@@ -146,6 +163,12 @@ def github(state, watched, failed):
             failed.append(f"github {m.group(1)}#{m.group(2)}: {exc}")
             continue
         if p.get("state") != "open":
+            repo, n = m.group(1), m.group(2)
+            try:  # 两轮之间收到的评论（比如「合并后记得回填工单」）关闭前沿同一游标补读一次；读不了就不清状态，下一轮再来
+                emit(collect(repo, n, seen[url]), seen[url], me, url, f"{repo}#{n} {p['title'][:60]}", line_of(p["title"]), repo, n, {}, {})
+            except Exception as exc:
+                failed.append(f"github {repo}#{n} final read: {exc}")
+                continue
             merged_at = p.get("merged_at") or ""
             if merged_at and merged_at > seen[url] and (p.get("merged_by") or {}).get("login") != me and merged_at >= iso_ago(2 * 86400):
                 write_event("github", (p.get("merged_by") or {}).get("login", "?"), f"{m.group(1)}#{m.group(2)} {p['title'][:60]}", p["html_url"], line=line_of(p["title"]), note="merged")

@@ -12,10 +12,12 @@ test("wanted_hit: 评论和改动请求推；approve、空正文的 COMMENTED �
 		.toEqual([true, true, true, true, false, false, false]);
 });
 
-test("ready_to_merge: 要求审查的看 reviewDecision=APPROVED 且无冲突；没要求审查的看 mergeable", () => {
-	expect(py(`print(json.dumps([ready_to_merge({"reviewDecision": "APPROVED", "mergeable": "MERGEABLE"}), ready_to_merge({"reviewDecision": "APPROVED", "mergeable": "CONFLICTING"}), ready_to_merge({"reviewDecision": "REVIEW_REQUIRED", "mergeable": "MERGEABLE"}), ready_to_merge({"reviewDecision": "", "mergeable": "MERGEABLE"}), ready_to_merge({"reviewDecision": None, "mergeable": "UNKNOWN"}), ready_to_merge({"reviewDecision": "CHANGES_REQUESTED", "mergeable": "MERGEABLE"})]))`))
-		.toEqual([true, false, false, true, false, false]);
+test("ready_to_merge: 审查齐了且合并状态放行才算；必需检查没过（BLOCKED）、草稿、冲突、还在算（UNKNOWN）都不算", () => {
+	expect(py(`v = lambda d, m, draft=False: {"reviewDecision": d, "mergeStateStatus": m, "isDraft": draft}
+print(json.dumps([ready_to_merge(v("APPROVED", "CLEAN")), ready_to_merge(v("APPROVED", "UNSTABLE")), ready_to_merge(v("APPROVED", "BLOCKED")), ready_to_merge(v("APPROVED", "UNKNOWN")), ready_to_merge(v("APPROVED", "DIRTY")), ready_to_merge(v("APPROVED", "CLEAN", True)), ready_to_merge(v("", "CLEAN")), ready_to_merge(v(None, "BLOCKED")), ready_to_merge(v("REVIEW_REQUIRED", "CLEAN")), ready_to_merge(v("CHANGES_REQUESTED", "CLEAN"))]))`))
+		.toEqual([true, true, false, false, false, false, true, false, false, false]);
 });
+
 
 // 假 gh：一个打开的 PR（别人开的、任务登记的），评论/review 由测试给；pr view 的结果和是否报错由测试给
 const sim = (rounds: string) => py(`
@@ -42,17 +44,17 @@ def rnd(t, reviews=(), comments=(), view=None, fail=False):
     R.update(t=t, reviews=list(reviews), comments=list(comments), view=view or {}, view_fail=fail)
     pr_poll.github(S, PLAN, FAILED)
 def approve(t): return {"submitted_at": f"2026-01-0{t}T01:00:00Z", "user": {"login": "bob"}, "html_url": f"u{t}", "state": "APPROVED", "body": ""}
-OK = {"reviewDecision": "APPROVED", "mergeable": "MERGEABLE"}
+OK = {"reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN", "isDraft": False}
 ${rounds}
 print(json.dumps({"events": EVENTS, "failed": len(FAILED), "seen": S["gh"][URL]}))`) as { events: string[]; failed: number; seen: string };
 
 test("approve 凑齐可合并只推一次：之后再来 approve、decision 仍是 APPROVED 也不再推；decision 变过再回来才重新等", () => {
 	const out = sim(`
-rnd(2, [approve(2)], view={"reviewDecision": "REVIEW_REQUIRED", "mergeable": "MERGEABLE"})
+rnd(2, [approve(2)], view={"reviewDecision": "REVIEW_REQUIRED", "mergeStateStatus": "BLOCKED", "isDraft": False})
 rnd(3, [approve(2), approve(3)], view=OK)
 rnd(4, [approve(2), approve(3), approve(4)], view=OK)
 rnd(5, [approve(2), approve(3), approve(4), approve(5)], view=OK)
-rnd(6, [], view={"reviewDecision": "CHANGES_REQUESTED", "mergeable": "MERGEABLE"})
+rnd(6, [], view={"reviewDecision": "CHANGES_REQUESTED", "mergeStateStatus": "BLOCKED", "isDraft": False})
 rnd(7, [approve(7)], view=OK)`);
 	expect(out.events).toEqual(["review APPROVED: ready to merge", "review APPROVED: ready to merge"]);
 });
@@ -65,4 +67,37 @@ rnd(3, [approve(2)], [${JSON.stringify(c)}], fail=True)`);
 	expect(out.events).toEqual(["comment"]);
 	expect(out.failed).toBe(2);
 	expect(out.seen >= "2026-01-03").toBe(true);
+});
+
+test("CI 先阻塞后放行：BLOCKED 时不推「可合并」，放行那一轮才推一次", () => {
+	const out = sim(`
+BLK = {"reviewDecision": "APPROVED", "mergeStateStatus": "BLOCKED", "isDraft": False}
+rnd(2, [approve(2)], view=BLK)
+rnd(3, [approve(2)], view=BLK)
+rnd(4, [approve(2)], view=OK)
+rnd(5, [approve(2)], view=OK)`);
+	expect(out.events).toEqual(["review APPROVED: ready to merge"]);
+});
+
+test("带正文的 approve：正文照评论推，批准状态另记，之后凑齐照推「可合并」", () => {
+	const out = sim(`
+a = approve(2); a["body"] = "合并前先补截图"
+rnd(2, [a], view={"reviewDecision": "APPROVED", "mergeStateStatus": "BLOCKED", "isDraft": False})
+rnd(3, [a], view=OK)`);
+	expect(out.events).toEqual(["review APPROVED", "review APPROVED: ready to merge"]);
+});
+
+test("两轮之间收到评论并合并：关闭前补读评论，再推 merged；读不了就不清状态下一轮再来", () => {
+	const out = sim(`
+URL2 = "https://github.com/o/r/pull/8"
+S["gh"][URL2] = "2026-01-01T00:00:00Z"
+def fake2(args):
+    a = " ".join(args)
+    if args[:2] == ["gh", "api"] and args[2].endswith("/pulls/8"): return {"state": "closed", "html_url": URL2, "title": "t8", "merged_at": "2999-01-02T00:00:00Z", "merged_by": {"login": "bob"}}
+    if "/issues/8/comments" in a: return [{"created_at": "2026-01-02T00:00:00Z", "user": {"login": "bob"}, "html_url": "c8", "body": "合并后记得回填工单"}]
+    if "/pulls/8/" in a: return []
+    return fake(args)
+pr_poll.run_json = fake2
+rnd(2)`);
+	expect(out.events).toEqual(["comment", "merged"]);
 });

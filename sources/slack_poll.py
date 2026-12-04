@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from inbox import CONFIG, bind_channels, muted, open_tasks, TRIAGE, earlier_in_thread, health, load_state, log_triage, read_secret, save_state, seen, slack_hook, slack_thread_key, triage, triage_reason, watch_plan, write_event
+from inbox import CONFIG, bind_channels, mention_only_channels, muted, open_tasks, TRIAGE, earlier_in_thread, health, load_state, log_triage, read_secret, save_state, seen, slack_hook, slack_thread_key, triage, triage_reason, watch_plan, write_event
 
 SLACK = CONFIG["slack"]
 ME = SLACK["me"]
@@ -102,10 +102,11 @@ def main():
     open_names = open_tasks()
     channels, ignored = bind_channels(SLACK["channels"], plan, open_names, lambda ch: place_name(ch, users))
     # 没绑定任务的频道不整个收，但里面 @ 你所在组的消息仍要读到、交给分拣（实时推送不分拣，这类消息只由这里处理）
-    mention_only = {ch: meta for ch, meta in SLACK["channels"].items() if ch not in channels}
     groups = SLACK.get("groups") or ()
+    # 只在开了分拣、配了组时才补扫：和 slack_socket.ts 交接的条件一致（否则 Socket 仍直送，补扫白读整个频道）
+    mention_only = mention_only_channels(SLACK["channels"], channels, TRIAGE is not None, groups)
     if ignored:
-        print(f"{time.strftime('%F %T')} channels with no open task, reading only group mentions: {', '.join(ignored)}")
+        print(f"{time.strftime('%F %T')} channels with no open task{', reading only group mentions' if mention_only else ''}: {', '.join(ignored)}")
     # 整个频道在读时，任务登记过的单条 thread 里的消息直接归那个任务、不分拣：不靠下面单读 thread 那一遍（刚登记的 thread 第一次只记位置，单读也可能失败）
     threads = {(w["channel"], w["thread"]): w["task"] for w in plan if w.get("thread")}
 

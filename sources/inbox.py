@@ -93,6 +93,11 @@ def bind_channels(configured, plan_slack, open_names, name_of):
     return {ch: m for ch, m in channels.items() if m.get("line")}, [m.get("name", ch) for ch, m in channels.items() if not m.get("line")]
 
 
+def mention_only_channels(configured, bound, triage_on, groups):
+    """配置里有、但没绑任务的频道：只在开了分拣且配了组时才补扫里面 @ 组的消息（和实时推送交接的条件一致；否则推送仍直送，补扫白读整个频道）。"""
+    return {ch: m for ch, m in configured.items() if ch not in bound} if triage_on and groups else {}
+
+
 def muted(channel, thread):
     """config.json 的 slack.muted_threads（"频道:thread_ts" 列表）里的讨论串：不再算频道配置里写死的任务的，消息当作没归到任务、照常分拣。
     撤回：从列表里删掉，重启常驻服务。"""

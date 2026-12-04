@@ -123,3 +123,9 @@ test("triage: 带 broadcast 标记的消息送给模型（不直判相关）；�
 	expect(seen.msgs[0].broadcast).toBe("x");
 	expect(seen.prompt).toContain("optional");
 });
+
+test("mention_only_channels: 没开分拣或没配组时不补扫；开了才补扫没绑任务的配置频道", () => {
+	expect(py(`c = {"C1": {"name": "a"}, "C2": {"name": "b"}}
+print(json.dumps([sorted(mention_only_channels(c, {"C1": {}}, True, ["G"])), mention_only_channels(c, {"C1": {}}, False, ["G"]), mention_only_channels(c, {"C1": {}}, True, [])]))`))
+		.toEqual([["C2"], {}, {}]);
+});

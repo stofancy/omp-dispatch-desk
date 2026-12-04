@@ -203,15 +203,22 @@ function pageNow() {
     + tile("chase", "催办到期", st.chase.length, "项", st.chase.length ? `归主会话催` : "无到期", "")
     + tile("none", "没人推", balls.none.length, "个", balls.none.length ? "未开工 / 搁置 / 等收尾" : "都在推进", "")
     + tile("today", "今天交付", st.today.length, "个", `已关闭 ${st.shut} 个`, "cold");
-  const sn = (k, label, num, unit = "个") => `<button class="sn${num ? "" : " zero"}${flt === k ? " on" : ""}" data-flt="${k}">${label}<b>${num}</b>${unit}</button>`;
-  const strip = `<div class="strip">${holdChips(true, true)}<div class="strip-meta">${sn("review", "待审查", st.review.length, "项")}${st.odd.length ? `<button class="sn" data-jump="odd">账面整理<b>${st.odd.length}</b>处</button>` : ""}<a class="lk" href="#/map">进度图 →</a></div></div>`;
+  const sn = (k, label, num, unit = "个") => `<button class="sn${num ? "" : " zero"}${flt === k ? " on" : ""}" data-flt="${k}" aria-pressed="${flt === k}">${label}<b>${num}</b>${unit}</button>`;
+  const mix = BALLS.map(k => {
+    const count = balls[k].length;
+    return count ? `<i class="s-${k}" style="flex:${count}" title="${BALL[k]} ${count} 个任务"></i>` : "";
+  }).join("");
+  const dist = `<div class="dist"><div class="mix" aria-hidden="true">${mix}</div>
+    <div class="row3"><span>没关的任务 <b class="tot">${st.open}</b> 个：</span>${BALLS.map(k => sn(k, k === "you" ? "有事等你" : BALL[k], balls[k].length)).join("")}
+    <span class="sep"></span>${sn("review", "待审查", st.review.length, "项")}<span class="sep"></span>
+    <button class="sn${st.odd.length ? "" : " zero"}" data-jump="odd"${st.odd.length ? "" : " disabled"}>账面要整理<b>${st.odd.length}</b>处</button></div></div>`;
   const band = (k, title, num, unit, sub, body) => `<section class="band b-${k}"><div class="gut"><b>${title}</b><span class="n">${num}<span class="u">${unit}</span></span><small>${sub}</small></div><div>${body}</div></section>`;
   const gn = flt && flt !== "you" ? groups.reduce((s, { t }) => s + t.mine.n, 0) : n;
   const oo = folds.get("odd") ?? false, fo = folds.get("foot") ?? false;
   const ans = data.answered.filter(a => a.by === "operator");
   const shown = groups.length + us.length + them.length + none.length + td.length;
   return `<div class="eye">${esc(data.today)} · 总览 · 数据截至 ${hm(data.generated)}</div>
-    <div class="top">${hero}<div class="tiles">${tiles}</div></div>${flt ? "" : strip}
+    <div class="top">${hero}<div class="tiles">${tiles}</div></div>${dist}${flt ? "" : holdChips(true)}
     ${flt ? `<div class="fnote"><span>只看：<b>${FLT[flt]}</b>${shown ? "" : "　现在没有"}</span><button class="btn" data-flt="">看全部</button></div>` : ""}
     ${groups.length ? band("you", "等你", gn, "件", `${groups.length} 个任务`, groups.map(({ t, ids }) => { const m = mineOf(t, ids), more = moreOn(t); return `<div class="grp" id="g-${enc(t.name)}"><div class="gh"><a href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${codeOf(t) ? `<span class="mono">${esc(codeOf(t))}</span>` : ""}${t.closed ? "<span>·　任务已关闭</span>" : ""}</div>${more.length ? `<div style="font-size:13px;color:var(--text2);margin:0 0 6px">这个任务另有：${more.map(i => `<button class="lk" data-item="${enc(t.name)}/${enc(i.id)}">${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</button>（${i.kind === "blocked" ? "卡住" : "催办日已到"}）`).join("　")}</div>` : ""}${m.asks.map(a => askTicket(t, a)).join("")}${m.items.map(i => itemTicket(t, i)).join("")}</div>`; }).join("")) : ""}
     ${us.length ? band("us", "在做", us.length, "个任务", "负责 agent、审查者或主会话在推", us.map(t => ledgerRow(t, "us")).join("")) : ""}
@@ -231,12 +238,12 @@ const predsI = (t, i) => (i.after ?? []).map(r => nodeItem(t, r)).filter(Boolean
 const predsT = t => (t.after ?? []).map(T).filter(Boolean);
 const topo = (list, preds) => { const out = [], left = [...list]; while (left.length) { const k = left.findIndex(x => preds(x).every(p => !left.includes(p))); out.push(...left.splice(Math.max(k, 0), 1)); } return out; };
 const askOn = (t, i) => t.askLog.find(a => a.state === "open" && a.item === i.id);
-function holdChips(go, skipYou = false) {
+function holdChips(go) {
   const st = data.stats, h = st.holds, at = go ? "data-holdgo" : "data-hold";
   const chip = (key, cls, html) => `<button class="hd ${cls}${!go && hold === key ? " on" : ""}" ${at}="${esc(key)}" title="${go ? "到进度图，只亮出这些线" : "只亮出这些线；再点一次恢复"}">${html}</button>`;
   const tail = o => (o?.v ? `<i>压着 ${o.v} 条</i>` : "");
-  const list = [!skipYou && st.you.n ? chip("你", "w", `你<b>${st.you.n}</b>件${tail(h.you)}`) : "", ...h.others.map(o => chip(o.name, o.name === "卡住" ? "r" : "", `${esc(o.name)}<b>${o.d}</b>项${tail(o)}`)), h.idle ? chip("-", "", `没人挡也没人推<b>${h.idle}</b>条`) : ""].filter(Boolean);
-  return `<div class="holds"><span>卡在谁手里</span>${list.join("") || `<span class="dim">暂无外部卡点</span>`}${go && !skipYou ? `<a class="lk" href="#/map" style="margin-left:auto">进度图 →</a>` : ""}</div>`;
+  const list = [st.you.n ? chip("你", "w", `你<b>${st.you.n}</b>件${tail(h.you)}`) : "", ...h.others.map(o => chip(o.name, o.name === "卡住" ? "r" : "", `${esc(o.name)}<b>${o.d}</b>项${tail(o)}`)), h.idle ? chip("-", "", `没人挡也没人推<b>${h.idle}</b>条`) : ""].filter(Boolean);
+  return `<div class="holds"><span>卡在谁手里</span>${list.join("") || `<span class="dim">暂无外部卡点</span>`}${go ? `<a class="lk" href="#/map" style="margin-left:auto">进度图 →</a>` : ""}</div>`;
 }
 function mapRows(o = {}) {
   let ts = o.only ? [T(o.only)].filter(Boolean) : data.tasks.filter(t => t.live || (t.closed && !t.daily && (mapDone || t.mine.n)));

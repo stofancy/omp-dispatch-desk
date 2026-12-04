@@ -63,6 +63,44 @@ toolTest("任务完成缺正式产出被拒，同次登记产出能通过，关�
 	assert.deepEqual(readTable().tasks.get("A").outputs.map(o => o.title), ["已验证", "合入修复"]);
 `);
 
+toolTest("关闭任务与新整频道监听互斥，拒收时不留下产出或提问", `
+	await create();
+	append({ sid: "main", kind: "review", line: "A", verdict: "pass" });
+	const watch_add = ["https://x.slack.com/archives/C0A82JJNUE5"];
+	const output_add = [{ kind: "结论", title: "已验证" }];
+	for (const status of ["完成", "取消", "不归我们"]) {
+		await assert.rejects(task({ task: "A", status, output_add, watch_add }), /whole-channel watch.*approval question/);
+		const l = readTable();
+		assert.equal(l.tasks.get("A").status, "");
+		assert.deepEqual(l.tasks.get("A").outputs, []);
+		assert.equal(l.asks.size, 0);
+	}
+	await task({ task: "A", status: "完成", output_add });
+	assert.equal(readTable().tasks.get("A").status, "完成");
+`);
+
+toolTest("给已关闭任务补登记整频道监听不会开出提问", `
+	await create();
+	await task({ task: "A", status: "取消" });
+	await assert.rejects(task({ task: "A", watch_add: ["https://x.slack.com/archives/C0A82JJNUE5"] }), /A is closed/);
+	const l = readTable();
+	assert.deepEqual(l.tasks.get("A").watch, []);
+	assert.equal(l.asks.size, 0);
+`);
+
+toolTest("已关闭任务的纠正规则提议归日常，关闭纠正可一并关闭提问", `
+	await create();
+	await task({ task: "A", status: "取消" });
+	append({ sid: "main", kind: "correction", line: "A", n: 1, text: "旧纠正" });
+	const rule = "发之前请确认";
+	await run("correction", { action: "record", task: "A", text: "你没先确认", rule });
+	await run("correction", { action: "record", n: 1, rule });
+	const l = readTable();
+	assert.deepEqual([...l.asks.values()].map(a => a.line), ["日常", "日常"]);
+	for (const n of [1, 2]) await run("correction", { action: "close", n });
+	assert.equal(readTable().asks.size, 0);
+`);
+
 toolTest("取消任务前必须关掉或改挂没答的提问", `
 	await create();
 	await open();

@@ -186,8 +186,9 @@ export function turnTasks(l: Table, messages: unknown[]): string[] {
 		if (m?.role === "assistant") break;
 		if (m?.role !== "custom") continue;
 		if (m.customType === "dispatch-desk-inbox" || m.customType === "dispatch-desk-report") {
+			// 按程序自己写的完整标记逐个任务名精确比对：任务名可以含空格，也不会被同前缀的任务名截走
 			const body = textOf(m.content);
-			for (const hit of body.matchAll(/(?:^|[|\s])task[= ]([^\s|?·/]+)/gm)) if (l.tasks.has(hit[1])) out.add(hit[1]);
+			for (const name of l.tasks.keys()) if (body.includes(`task=${name} | owner=`) || body.includes(`[REPORT · task ${name} · `) || body.includes(`[REPORT · task ${name} / `)) out.add(name);
 			continue;
 		}
 		for (const t of triggersOf(m)) {

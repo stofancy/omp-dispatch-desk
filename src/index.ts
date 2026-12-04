@@ -28,7 +28,7 @@ import { OFF_MESSAGE, isOn, setOn } from "./switch";
 import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, logError, needsReview, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
-import { decidedFor, dueReports, handoff, renderViews, reportMessage, since, snapshot, taskCard } from "./views";
+import { decidedFor, dueReports, handoff, readReport, renderViews, reportMessage, since, snapshot, taskCard } from "./views";
 import { isChannelWatch, matchTask } from "./watch";
 
 const TICK_MS = 5_000;
@@ -981,7 +981,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (item && !l.items.get(t.name)?.has(item)) throw new Error(`${t.name} has no item ${item}; items: ${[...(l.items.get(t.name)?.keys() ?? [])].join(", ") || "none"}`);
 			if (!p.evidence.trim()) throw new Error("evidence is required");
 			if (p.verdict === "fail" && !p.findings?.trim()) throw new Error("a fail verdict needs findings");
-			record({ sid: s, kind: "review", line: t.name, ...(item ? { item } : {}), verdict: p.verdict, evidence: p.evidence, findings: p.findings ?? "", by: id });
+			// 通过时把登记的汇报文件和它此刻内容的哈希一起记下：程序只贴审查过的这一版
+			const report = p.verdict === "pass" ? (item ? l.items.get(t.name)?.get(item)?.report : t.report) : undefined;
+			const version = report ? readReport(report) : undefined;
+			if (report && !version) throw new Error(`the registered report file ${report} cannot be read; ask the owner to fix the path before recording a pass`);
+			record({ sid: s, kind: "review", line: t.name, ...(item ? { item } : {}), verdict: p.verdict, evidence: p.evidence, findings: p.findings ?? "", by: id, ...(report && version ? { report, report_hash: version.hash } : {}) });
 			return { content: [{ type: "text", text: `recorded ${p.verdict} for ${t.name}${item ? `/${item}` : ""}` }] };
 		},
 	};

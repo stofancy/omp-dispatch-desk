@@ -7,7 +7,7 @@ import { ERRLOG, TASKS } from "./paths";
 export const GENERAL = "日常"; // 不属于任何任务的事
 
 export type Ev = { ts: string; sid: string; kind: string; line?: string; [k: string]: unknown };
-export interface Review { verdict: "pass" | "fail"; by: string; at: string; evidence: string; findings: string }
+export interface Review { verdict: "pass" | "fail"; by: string; at: string; evidence: string; findings: string; report?: string; reportHash?: string } // report/reportHash：审查通过时登记的汇报文件和它当时内容的哈希
 export const OUTPUT_KINDS = ["文档", "PR", "消息", "结论"] as const;
 export type OutputKind = (typeof OUTPUT_KINDS)[number];
 export interface Output { kind: OutputKind; title: string; ref?: string }
@@ -236,7 +236,7 @@ function fold(l: Table, ev: Ev): void {
 		}
 		case "review": {
 			// 带事项号的是这个事项的审查，不带的是整个任务的审查
-			const review: Review = { verdict: ev.verdict === "pass" ? "pass" : "fail", by: String(ev.by ?? ""), at: ev.ts, evidence: String(ev.evidence ?? ""), findings: String(ev.findings ?? "") };
+			const review: Review = { verdict: ev.verdict === "pass" ? "pass" : "fail", by: String(ev.by ?? ""), at: ev.ts, evidence: String(ev.evidence ?? ""), findings: String(ev.findings ?? ""), ...(typeof ev.report === "string" ? { report: ev.report } : {}), ...(typeof ev.report_hash === "string" ? { reportHash: ev.report_hash } : {}) };
 			if (typeof ev.item === "string" && ev.item) {
 				const item = l.items.get(line)?.get(ev.item);
 				if (item) item.review = review;

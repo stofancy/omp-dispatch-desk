@@ -1,4 +1,5 @@
 // 给人看的 Markdown 视图（tasks/views/），以及每次请求注入的任务表摘要和任务卡。都由程序生成。
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { pendingByTask } from "./derive";
@@ -247,37 +248,46 @@ function failedReviews(l: Table, t: Task): string[] {
 	return out;
 }
 
-// 审查通过、登记了汇报文件、还没贴给用户的：程序把汇报开头原样贴进主会话
-export interface DueReport { task: string; item?: string; path: string; by: string; at: string }
+// 汇报文件：相对路径按数据目录算；读不到返回 undefined
+export const reportPath = (path: string) => (isAbsolute(path) ? path : join(HOME, path));
+export function readReport(path: string): { text: string; hash: string } | undefined {
+	try {
+		const text = readFileSync(reportPath(path), "utf8");
+		return { text, hash: createHash("sha256").update(text).digest("hex") };
+	} catch {
+		return undefined;
+	}
+}
+
+// 审查通过、还没贴给用户的汇报：通过时记下的路径和内容哈希要和现在一致（通过后改了文件或换了路径，就等新的审查，不贴）
+export interface DueReport { task: string; item?: string; path: string; by: string; at: string; text: string }
 export function dueReports(l: Table): DueReport[] {
 	const out: DueReport[] = [];
+	const check = (task: string, item: string | undefined, current: string | undefined, r: Review | undefined, shown: string | undefined) => {
+		if (!current || r?.verdict !== "pass" || !r.report || !r.reportHash || shown === r.at || r.report !== current) return;
+		const now = readReport(current);
+		if (now?.hash === r.reportHash) out.push({ task, ...(item ? { item } : {}), path: current, by: r.by, at: r.at, text: now.text });
+	};
 	for (const t of l.tasks.values()) {
-		if (t.report && t.review?.verdict === "pass" && t.reportShown !== t.review.at) out.push({ task: t.name, path: t.report, by: t.review.by, at: t.review.at });
-		for (const i of l.items.get(t.name)?.values() ?? [])
-			if (i.report && i.review?.verdict === "pass" && i.reportShown !== i.review.at) out.push({ task: t.name, item: i.id, path: i.report, by: i.review.by, at: i.review.at });
+		check(t.name, undefined, t.report, t.review, t.reportShown);
+		for (const i of l.items.get(t.name)?.values() ?? []) check(t.name, i.id, i.report, i.review, i.reportShown);
 	}
 	return out;
 }
 
 export const REPORT_HEAD_LINES = 12;
-// 汇报开头：跳过开头的空行，取前 12 行，原样不改
+// 汇报开头：用审查通过的那一版内容，跳过开头的空行，取前 12 行，原样不改
 export function reportMessage(r: DueReport): string {
-	const file = isAbsolute(r.path) ? r.path : join(HOME, r.path);
-	let head: string;
-	try {
-		const lines = readFileSync(file, "utf8").split("\n");
-		const start = lines.findIndex(s => s.trim());
-		head = start < 0 ? "（汇报文件是空的）" : lines.slice(start, start + REPORT_HEAD_LINES).join("\n").trimEnd();
-	} catch {
-		head = `（读不到汇报文件 ${file}）`;
-	}
+	const lines = r.text.split("\n");
+	const start = lines.findIndex(s => s.trim());
+	const head = start < 0 ? "（汇报文件是空的）" : lines.slice(start, start + REPORT_HEAD_LINES).join("\n").trimEnd();
 	const what = `${r.task}${r.item ? ` / ${r.item}` : ""}`;
 	return [
 		`[REPORT · task ${what} · review passed by ${r.by}] Delivered by the program, verbatim: the first ${REPORT_HEAD_LINES} lines of the owner's report. The operator already sees it on screen. Do not rewrite, summarise or repeat it; add at most one line of your own starting with 「主会话：」 (your judgement, a conflict with a recorded decision, or what it means for other tasks).`,
 		"────",
 		head,
 		"────",
-		`全文：${file}`,
+		`全文：${reportPath(r.path)}`,
 	].join("\n");
 }
 

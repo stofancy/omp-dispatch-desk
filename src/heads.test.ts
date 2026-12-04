@@ -97,3 +97,9 @@ test("这一轮跟哪些任务有关：负责 agent 或审查者交回、带 tas
 	expect(turnTasks(l, [job("TaskC"), { role: "assistant" }, job("TaskAReview2"), { role: "custom", customType: "dispatch-desk-inbox", content: "source=slack | who=Bo | task=B | owner=agent://TaskB" }])).toEqual(["B", "A"]);
 	expect(turnTasks(l, [{ role: "custom", customType: "dispatch-desk-report", content: "[REPORT · task C / T1 · review passed by R]" }])).toEqual(["C"]);
 });
+
+test("任务名含空格或有同前缀的任务时，按完整任务名认出这一轮的任务", () => {
+	const l = foldEvents(["Google AI 额度", "Google"].map((line, i) => JSON.stringify({ ts: "2026-12-01T00:00:00Z", sid: "s", kind: "task", line, agent: `T${i}`, done_when: "x" })));
+	expect(turnTasks(l, [{ role: "custom", customType: "dispatch-desk-inbox", content: "source=slack | who=Bo | task=Google AI 额度 | owner=agent://T0" }])).toEqual(["Google AI 额度"]);
+	expect(turnTasks(l, [{ role: "custom", customType: "dispatch-desk-report", content: "[REPORT · task Google AI 额度 / T1 · review passed by R]" }])).toEqual(["Google AI 额度"]);
+});

@@ -78,6 +78,9 @@ async function handle(ev: SlackMessage): Promise<void> {
 	// 整频道监听必须绑定未完成的任务（channelLine）：没绑定或任务已关的频道不收；@ 你所在的组照收（不归任务、不紧急，留给分拣）
 	const groupMention = (slack.groups ?? []).some(g => (ev.text ?? "").includes(`<!subteam^${g}`));
 	if (!channelLine && !direct && !mention && !task && !groupMention) return;
+	// 只是 @ 了你的组、又不归任何任务，且在 slack.channels 配过的频道：实时推送不分拣，留给 slack_poll.py（它会读到并分拣，判无关的只记 triage.jsonl）。
+	// 不在配置里的频道 slack_poll.py 读不到，仍由这里直接送；没配分拣时也照旧直接送
+	if (!channelLine && !direct && !mention && !task && watched && config.triage) return;
 	const who = await lookup("users.info", "user", ev.user);
 	const reply = ev.thread_ts && ev.thread_ts !== ev.ts;
 	const place = watched?.name ?? (ev.channel_type === "im" ? `DM ${who}` : direct ? "group DM" : await lookup("conversations.info", "channel", ev.channel));

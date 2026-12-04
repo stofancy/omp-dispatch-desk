@@ -33,7 +33,7 @@ function py(code: string): unknown {
 	return JSON.parse(r.stdout.toString());
 }
 
-test("slack_hook: @channel/@here/@你的组、你发起的 thread、你说话后紧跟的 2 条直判；再往后带你说的话给模型；别的组和别人的 thread 不算", () => {
+test("slack_hook: 你发起的 thread、你说话后紧跟的 2 条直判（@组/@channel 只带 broadcast 标记交给模型）；再往后带你说的话给模型；别的组和别人的 thread 不算", () => {
 	expect(py(`R = [{"ts": "1.0", "user": "U2"}, {"ts": "2.0", "user": "ME", "text": "my q"}, {"ts": "3.0", "user": "U3"}, {"ts": "4.0", "user": "U4"}, {"ts": "5.0", "user": "U5"}]
 other = {"user": "U2", "reply_users": ["U3", "ME"]}
 print(json.dumps([
@@ -49,7 +49,7 @@ print(json.dumps([
   slack_hook({"text": "x", "ts": "3.0"}, other, "ME"),
   slack_hook({"text": "x", "ts": "3.0"}, {"user": "U2", "reply_users": ["U3"]}, "ME"),
   slack_hook({"text": "x"}, None, "ME"),
-]))`)).toEqual([["mentions the operator's group", {}], ["mentions the operator's group", {}], ["mentions the operator's group", {}], [null, {}],
+]))`)).toEqual([[null, { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, {}],
 		["thread the operator started", {}], ["reply right after the operator in this thread", {}], ["reply right after the operator in this thread", {}],
 		[null, { operator_said: "my q", replies_since_operator: 2 }], [null, {}], ["thread the operator replied in", {}], [null, {}], [null, {}]]);
 });
@@ -103,4 +103,23 @@ test("bind_channels: 整频道必须绑定未完成的任务；任务关了自�
 	const out = py(`print(json.dumps(bind_channels({"C1": {"name": "#a", "line": "T1"}, "C2": {"name": "#team"}, "C3": {"name": "#c", "line": "DONE"}}, [{"task": "T2", "channel": "C4"}, {"task": "T2", "channel": "C2"}, {"task": "T2", "channel": "C1", "thread": "1.2"}], {"T1", "T2"}, lambda ch: "#" + ch)))`) as [Record<string, { line: string }>, string[]];
 	expect(Object.fromEntries(Object.entries(out[0]).map(([k, v]) => [k, v.line]))).toEqual({ C1: "T1", C2: "T2", C4: "T2" });
 	expect(out[1]).toEqual(["#c"]);
+});
+
+test("slack_hook: @组/@channel 不再直判，只给模型一个 broadcast 标记；你发起的 thread 等直判不变并带上标记", () => {
+	expect(py(`print(json.dumps([
+  slack_hook({"text": "Hi <!subteam^G1> 可选参加"}, None, "ME", ["G1"]),
+  slack_hook({"text": "<!channel> x"}, None, "ME"),
+  slack_hook({"text": "plain"}, None, "ME", ["G1"]),
+  slack_hook({"text": "<!subteam^G1> x", "ts": "3.0"}, {"user": "ME"}, "ME", ["G1"]),
+  slack_hook({"text": "<!subteam^G2> x"}, None, "ME", ["G1"]),
+]))`)).toEqual([[null, { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, {}],
+		["thread the operator started", { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, {}]]);
+});
+
+test("triage: 带 broadcast 标记的消息送给模型（不直判相关）；提示词写明广播不等于相关", () => {
+	const out = py(`print(json.dumps(triage([{"who": "A", "where": "#t", "text": "<!subteam^G1> 可选参加", "broadcast": "x"}], [])))`);
+	expect(out).toEqual([["irrelevant", null, "s", "r"]]);
+	const seen = JSON.parse(readFileSync(join(home, "seen.json"), "utf8"));
+	expect(seen.msgs[0].broadcast).toBe("x");
+	expect(seen.prompt).toContain("optional");
 });

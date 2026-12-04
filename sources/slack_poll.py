@@ -101,8 +101,11 @@ def main():
     plan = watch_plan().get("slack", [])
     open_names = open_tasks()
     channels, ignored = bind_channels(SLACK["channels"], plan, open_names, lambda ch: place_name(ch, users))
+    # 没绑定任务的频道不整个收，但里面 @ 你所在组的消息仍要读到、交给分拣（实时推送不分拣，这类消息只由这里处理）
+    mention_only = {ch: meta for ch, meta in SLACK["channels"].items() if ch not in channels}
+    groups = SLACK.get("groups") or ()
     if ignored:
-        print(f"{time.strftime('%F %T')} ignoring channels with no open task: {', '.join(ignored)}")
+        print(f"{time.strftime('%F %T')} channels with no open task, reading only group mentions: {', '.join(ignored)}")
     # 整个频道在读时，任务登记过的单条 thread 里的消息直接归那个任务、不分拣：不靠下面单读 thread 那一遍（刚登记的 thread 第一次只记位置，单读也可能失败）
     threads = {(w["channel"], w["thread"]): w["task"] for w in plan if w.get("thread")}
 
@@ -111,7 +114,7 @@ def main():
         return {**meta, "line": task} if task and not meta.get("line") else meta
 
     # 一个地方整个读完才收下它的消息：中途失败的游标不动、下次重读，读到一半的这次不处理，免得拦下的消息下次又分拣一遍
-    for ch, meta in channels.items():
+    for ch, meta in {**channels, **mention_only}.items():
         if ch not in cursors:
             cursors[ch] = now  # 第一次只记位置
             continue
@@ -136,6 +139,8 @@ def main():
         except Exception as exc:  # 一个地方读不了不影响别的；它的游标不动，下次重读
             failed.append(f"{meta['name']}: {exc}")
             continue
+        if ch in mention_only:
+            got = [g for g in got if any(f"<!subteam^{x}" in (g[2].get("text") or "") for x in groups)]
         found += got
         cursors[ch] = f"{newest:.6f}"
     for w in plan:  # 任务登记的单条 thread。所在频道已经整个在读也照读：早于 7 天的 thread 上面读不到，重复的写不进去
@@ -232,7 +237,7 @@ def main():
                                text=readable(e["m"].get("text"), users),
                                parent=top and f"{display_name(top.get('user', '?'), users)}: {readable(top.get('text'), users)}")
     # 不再登记的地方把游标丢掉：以后重新登记时从那一刻读起，不回放中间这段。配置里的频道一直留着
-    live = set(channels) | {f"{w['channel']}:{w['thread']}" for w in plan if w.get("thread")}
+    live = set(channels) | set(mention_only) | {f"{w['channel']}:{w['thread']}" for w in plan if w.get("thread")}
     cursors = {k: v for k, v in cursors.items() if k in live}
     # 游标在消息写完之后才保存：中途失败下次会重读，宁可重复不丢
     save_state("slack-users.json", users)

@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type Task, foldEvents } from "./table";
-import { correctionLine, decidedFor, renderTask, snapshot, taskCard } from "./views";
+import { correctionLine, decidedFor, dueReports, readReport, renderTask, reportMessage, snapshot, taskCard } from "./views";
 
 const at = (minute: number) => new Date(Date.UTC(2026, 10, 18, 1, minute)).toISOString();
 const ev = (minute: number, kind: string, line: string | undefined, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: at(minute), sid: "s", kind, line, ...extra });
@@ -125,4 +128,56 @@ test("摘要的等你件数合并提问和事项，不重复计入提问指向�
 		ev(3, "ask", "A", { n: 1, text: "今天上线吗", item: "T1" }),
 	]);
 	expect(snapshot([], l)).toContain("Waiting on the operator (2):\n[1] (A) 今天上线吗\n[T2] (A) 打开记录\n");
+});
+
+test("任务卡三方同一份：带本任务决定原文和没通过的审查发现原文；只有负责 agent 的那份附补写；审查通过后发现不再出现", () => {
+	const l = foldEvents([
+		ev(0, "task", "A", { agent: "TaskA", done_when: "x" }),
+		ev(0, "decision", "A", { text: "范围只看 checkout" }),
+		ev(0, "decision", "B", { text: "别的任务的决定" }),
+		ev(1, "item", "A", { id: "T1", title: "结论", state: "待审查" }),
+		ev(2, "review", "A", { item: "T1", verdict: "fail", by: "TaskAReview", evidence: "e", findings: "阻断：第 3 行没有出处" }),
+		ev(3, "unrecorded", "A", { agent: "TaskA", handback: "做完" }),
+	]);
+	const t = l.tasks.get("A") as Task;
+	const owner = taskCard(t, l, "owner");
+	const reviewer = taskCard(t, l, "reviewer");
+	for (const s of ["范围只看 checkout", "阻断：第 3 行没有出处"]) expect(reviewer).toContain(s);
+	expect(reviewer).not.toContain("别的任务的决定");
+	expect(taskCard(t, l, "main")).toBe(reviewer);
+	expect(owner.startsWith(reviewer.replace("</task-card>", ""))).toBe(true);
+	expect(owner).toContain("补写");
+	const passed = foldEvents([ev(0, "task", "A", { agent: "TaskA", done_when: "x" }), ev(1, "item", "A", { id: "T1", title: "结论" }), ev(2, "review", "A", { item: "T1", verdict: "fail", by: "R", evidence: "e", findings: "旧发现" }), ev(3, "review", "A", { item: "T1", verdict: "pass", by: "R2", evidence: "e" })]);
+	expect(taskCard(passed.tasks.get("A") as Task, passed, "owner")).not.toContain("旧发现");
+});
+
+test("只贴审查通过时那一版汇报：贴过不再贴；通过后改了文件或换了路径就不贴；开头原样取前 12 行", () => {
+	const dir = mkdtempSync(join(tmpdir(), "report-"));
+	try {
+		const file = join(dir, "r.md");
+		writeFileSync(file, `\n${Array.from({ length: 20 }, (_, i) => `第 ${i + 1} 行`).join("\n")}`);
+		const hash = readReport(file)?.hash;
+		const base = [
+			ev(0, "task", "A", { agent: "TaskA", done_when: "x" }),
+			ev(1, "item", "A", { id: "T1", title: "结论", report: file }),
+			ev(2, "review", "A", { item: "T1", verdict: "fail", by: "R", evidence: "e", findings: "f" }),
+		];
+		expect(dueReports(foldEvents(base))).toEqual([]);
+		const passed = [...base, ev(3, "review", "A", { item: "T1", verdict: "pass", by: "R2", evidence: "e", report: file, report_hash: hash })];
+		const due = dueReports(foldEvents(passed));
+		expect(due.map(r => [r.task, r.item, r.by])).toEqual([["A", "T1", "R2"]]);
+		expect(dueReports(foldEvents([...passed, ev(4, "report_shown", "A", { item: "T1", review_at: due[0].at })]))).toEqual([]);
+		const msg = reportMessage(due[0]);
+		expect(msg).toContain("第 1 行\n");
+		expect(msg).toContain("第 12 行");
+		expect(msg).not.toContain("第 13 行");
+		// 通过后登记了另一个路径：等新的审查
+		writeFileSync(join(dir, "other.md"), "另一份");
+		expect(dueReports(foldEvents([...passed, ev(4, "item", "A", { id: "T1", report: join(dir, "other.md") })]))).toEqual([]);
+		// 通过后改了同一个文件：等新的审查
+		writeFileSync(file, "改过的结论");
+		expect(dueReports(foldEvents(passed))).toEqual([]);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
 });

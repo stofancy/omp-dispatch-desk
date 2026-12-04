@@ -7,7 +7,7 @@ import { ERRLOG, TASKS } from "./paths";
 export const GENERAL = "日常"; // 不属于任何任务的事
 
 export type Ev = { ts: string; sid: string; kind: string; line?: string; [k: string]: unknown };
-export interface Review { verdict: "pass" | "fail"; by: string; at: string; evidence: string; findings: string }
+export interface Review { verdict: "pass" | "fail"; by: string; at: string; evidence: string; findings: string; report?: string; reportHash?: string } // report/reportHash：审查通过时登记的汇报文件和它当时内容的哈希
 export const OUTPUT_KINDS = ["文档", "PR", "消息", "结论"] as const;
 export type OutputKind = (typeof OUTPUT_KINDS)[number];
 export interface Output { kind: OutputKind; title: string; ref?: string }
@@ -15,7 +15,7 @@ export interface OutputChange { add?: Output[]; remove?: string[] }
 // 事项的固定状态；status 是可选的补充说明，写成「状态（说明）」。搁置 = 有意放着、不在等谁；不归我们 = 别人在跟，我们不做（关闭，不用审查）
 export const STATES = ["进行中", "等你", "等别人", "卡住", "待审查", "搁置", "完成", "取消", "不归我们"] as const;
 export type State = (typeof STATES)[number];
-export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; waiting_who?: string[]; after?: string[]; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; review?: Review }
+export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; waiting_who?: string[]; after?: string[]; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; review?: Review; report?: string; reportShown?: string }
 // 提问的结构化字段：背景（读者不看会话也懂）、选项（每项带后果）、推荐和理由。旧数据没有，只有问题本身
 export interface AskOption { option: string; consequence: string }
 export interface Ask { n: number; line: string; text: string; opened: string; item?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; watchPending?: { task: string; entries: string[] } }
@@ -35,6 +35,8 @@ export interface Task {
 	reopens?: number;
 	review?: Review; // 最近一次审查的结论：没有通过的审查，任务记不成「完成」
 	reopened?: boolean; // 记成完成之后又打开过：再完成要整个任务重新审，事项各自审过不算
+	report?: string; // 负责 agent 登记的汇报文件（整个任务的）：审查通过后程序把开头贴给用户
+	reportShown?: string; // 程序贴过的那次通过审查的时间：同一次通过只贴一次
 }
 export interface Table {
 	tasks: Map<string, Task>;
@@ -215,7 +217,7 @@ function fold(l: Table, ev: Ev): void {
 			const t = taskOf(l, line);
 			t.recorded = true;
 			const wasDone = isDone(t.status);
-			for (const [field, key] of [["title", "title"], ["agent", "agent"], ["goal", "goal"], ["doneWhen", "done_when"], ["status", "status"]] as const) {
+			for (const [field, key] of [["title", "title"], ["agent", "agent"], ["goal", "goal"], ["doneWhen", "done_when"], ["status", "status"], ["report", "report"]] as const) {
 				const v = ev[key];
 				if (typeof v === "string") t[field] = v;
 			}
@@ -234,7 +236,7 @@ function fold(l: Table, ev: Ev): void {
 		}
 		case "review": {
 			// 带事项号的是这个事项的审查，不带的是整个任务的审查
-			const review: Review = { verdict: ev.verdict === "pass" ? "pass" : "fail", by: String(ev.by ?? ""), at: ev.ts, evidence: String(ev.evidence ?? ""), findings: String(ev.findings ?? "") };
+			const review: Review = { verdict: ev.verdict === "pass" ? "pass" : "fail", by: String(ev.by ?? ""), at: ev.ts, evidence: String(ev.evidence ?? ""), findings: String(ev.findings ?? ""), ...(typeof ev.report === "string" ? { report: ev.report } : {}), ...(typeof ev.report_hash === "string" ? { reportHash: ev.report_hash } : {}) };
 			if (typeof ev.item === "string" && ev.item) {
 				const item = l.items.get(line)?.get(ev.item);
 				if (item) item.review = review;
@@ -248,7 +250,7 @@ function fold(l: Table, ev: Ev): void {
 			if (!byTask) l.items.set(line, (byTask = new Map()));
 			const next: Item = { ...(byTask.get(id) ?? { line, id, title: id, status: "" }), updated: ev.ts };
 			const wasDone = isDone(next.status);
-			for (const f of ["title", "status", "state", "waiting_on", "next", "chase", "pr", "source", "by"] as const) {
+			for (const f of ["title", "status", "state", "waiting_on", "next", "chase", "pr", "source", "by", "report"] as const) {
 				const v = ev[f];
 				if (typeof v === "string") next[f] = v;
 			}
@@ -297,6 +299,15 @@ function fold(l: Table, ev: Ev): void {
 			l.corrections.set(Number(ev.n), { n: Number(ev.n), line, text: String(ev.text), opened: ev.ts, ...(typeof ev.rule === "string" ? { rule: ev.rule } : {}), ...(typeof ev.ask === "number" ? { ask: ev.ask } : {}) });
 			l.lastCorrection = Math.max(l.lastCorrection, Number(ev.n));
 			break;
+		case "report_shown": {
+			// 程序把汇报开头贴给了用户：记下贴的是哪一次通过的审查
+			const at = String(ev.review_at ?? "");
+			if (typeof ev.item === "string" && ev.item) {
+				const item = l.items.get(line)?.get(ev.item);
+				if (item) item.reportShown = at;
+			} else taskOf(l, line).reportShown = at;
+			break;
+		}
 		case "correction_close":
 			l.corrections.delete(Number(ev.n));
 			break;

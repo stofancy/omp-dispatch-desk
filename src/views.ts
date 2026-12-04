@@ -1,10 +1,14 @@
 // 给人看的 Markdown 视图（tasks/views/），以及每次请求注入的任务表摘要和任务卡。都由程序生成。
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { pendingByTask } from "./derive";
-import { TASKS } from "./paths";
+import { HOME, TASKS } from "./paths";
 import { type Correction, type Ev, GENERAL, type Item, type Review, type Table, type Task, isDone, openItems, openTasks, readTable, tidyItems, today, writeAtomic } from "./table";
 
 const TIDY_MAX = 3;
+const CARD_DECISIONS = 15; // 任务卡带这个任务最近这么多条用户决定
+const DECISION_MAX = 400; // 每条决定最多这么多字（取末尾：回答在末尾）
 
 const SNAPSHOT_MAX = 4000; // 字符
 const RECENT_DECISIONS = 10;
@@ -208,15 +212,19 @@ export function snapshot(running: string[], l: Table = readTable(), monitoring: 
 	].join("\n");
 }
 
-// 每次请求注入给任务的负责 agent：这个任务登记在任务表里的内容。压缩之后它也还看得到自己负责什么、盯着什么。
-// 末尾附最多 3 条需要它补写的事项（状态写法不规范、等别人缺催办日期或等谁、进行中没动静，各带怎么处理），以及上次交回没记任务表的提示：它下一轮顺手补，不找用户
-export function taskCard(t: Task, l?: Table): string {
-	const tidy = l ? tidyItems(l, t.name, today()) : [];
-	const missed = l?.unrecorded.get(t.name);
+// 每次请求注入给任务的负责 agent 和审查者，主会话在这个任务的回合也注入同一份：这个任务登记在任务表里的内容、用户对它的决定、没通过的审查发现原文。
+// 压缩之后也还看得到；三方看到的是同一段文本（负责 agent 的那份末尾多一段要它补写的事项）。
+// 补写：最多 3 条需要它补写的事项（状态写法不规范、等别人缺催办日期或等谁、进行中没动静，各带怎么处理），以及上次交回没记任务表的提示：它下一轮顺手补，不找用户
+export type CardRole = "owner" | "reviewer" | "main";
+export function taskCard(t: Task, l?: Table, role: CardRole = "owner"): string {
+	const tidy = l && role === "owner" ? tidyItems(l, t.name, today()) : [];
+	const missed = role === "owner" ? l?.unrecorded.get(t.name) : undefined;
 	const fix = [
 		...(missed ? [`- 你 ${when(missed.ts)} 交回「${String(missed.handback ?? "")}」时没有更新任务表：用 tasktable_update 补记这次的结果`] : []),
 		...tidy.slice(0, TIDY_MAX).map(x => `- [${x.item.id}] ${x.item.title}：${x.reasons.join("；")}。${x.fix}`),
 	];
+	const decided = l ? l.decisions.filter(d => d.line === t.name).slice(-CARD_DECISIONS) : [];
+	const failed = l ? failedReviews(l, t) : [];
 	return [
 		`<task-card task="${t.name}">`,
 		`任务：${t.name}${t.title ? ` ${t.title}` : ""}`,
@@ -224,8 +232,62 @@ export function taskCard(t: Task, l?: Table): string {
 		`完成判据：${t.doneWhen || "（没登记）"}`,
 		...taskDetails(t),
 		`盯的外部输入：${t.watch.length ? t.watch.join("；") : "（无）"}`,
+		...(decided.length ? [`用户对这个任务已定的事（最近 ${decided.length} 条，原文）：`, ...decided.map(d => `- ${String(d.date ?? d.ts.slice(0, 10))}：${tail(String(d.text), DECISION_MAX)}`)] : []),
+		...(failed.length ? ["上一轮审查没通过的发现（审查者原文，程序直接转来，没有经主会话改写）：", ...failed] : []),
 		...(fix.length ? [`任务表要你补写（用 tasktable_update 更新事项的 state、waiting_on、waiting_who、next、chase；不需要了就记取消）${tidy.length > TIDY_MAX ? `，另有 ${tidy.length - TIDY_MAX} 项见看板` : ""}：`, ...fix] : []),
 		"</task-card>",
+	].join("\n");
+}
+
+// 最近一次审查没通过、还没关掉的：整个任务的和各事项的，审查发现原样带上
+function failedReviews(l: Table, t: Task): string[] {
+	const out: string[] = [];
+	const block = (what: string, r: Review) => out.push(`### ${what}（${r.by}，${when(r.at)}）`, r.findings || "（没写发现）");
+	if (t.review?.verdict === "fail" && !isDone(t.status)) block("整个任务", t.review);
+	for (const i of l.items.get(t.name)?.values() ?? []) if (i.review?.verdict === "fail" && !isDone(i.status)) block(`[${i.id}] ${i.title}`, i.review);
+	return out;
+}
+
+// 汇报文件：相对路径按数据目录算；读不到返回 undefined
+export const reportPath = (path: string) => (isAbsolute(path) ? path : join(HOME, path));
+export function readReport(path: string): { text: string; hash: string } | undefined {
+	try {
+		const text = readFileSync(reportPath(path), "utf8");
+		return { text, hash: createHash("sha256").update(text).digest("hex") };
+	} catch {
+		return undefined;
+	}
+}
+
+// 审查通过、还没贴给用户的汇报：通过时记下的路径和内容哈希要和现在一致（通过后改了文件或换了路径，就等新的审查，不贴）
+export interface DueReport { task: string; item?: string; path: string; by: string; at: string; text: string }
+export function dueReports(l: Table): DueReport[] {
+	const out: DueReport[] = [];
+	const check = (task: string, item: string | undefined, current: string | undefined, r: Review | undefined, shown: string | undefined) => {
+		if (!current || r?.verdict !== "pass" || !r.report || !r.reportHash || shown === r.at || r.report !== current) return;
+		const now = readReport(current);
+		if (now?.hash === r.reportHash) out.push({ task, ...(item ? { item } : {}), path: current, by: r.by, at: r.at, text: now.text });
+	};
+	for (const t of l.tasks.values()) {
+		check(t.name, undefined, t.report, t.review, t.reportShown);
+		for (const i of l.items.get(t.name)?.values() ?? []) check(t.name, i.id, i.report, i.review, i.reportShown);
+	}
+	return out;
+}
+
+export const REPORT_HEAD_LINES = 12;
+// 汇报开头：用审查通过的那一版内容，跳过开头的空行，取前 12 行，原样不改
+export function reportMessage(r: DueReport): string {
+	const lines = r.text.split("\n");
+	const start = lines.findIndex(s => s.trim());
+	const head = start < 0 ? "（汇报文件是空的）" : lines.slice(start, start + REPORT_HEAD_LINES).join("\n").trimEnd();
+	const what = `${r.task}${r.item ? ` / ${r.item}` : ""}`;
+	return [
+		`[REPORT · task ${what} · review passed by ${r.by}] Delivered by the program, verbatim: the first ${REPORT_HEAD_LINES} lines of the owner's report. The operator already sees it on screen. Do not rewrite, summarise or repeat it; add at most one line of your own starting with 「主会话：」 (your judgement, a conflict with a recorded decision, or what it means for other tasks).`,
+		"────",
+		head,
+		"────",
+		`全文：${reportPath(r.path)}`,
 	].join("\n");
 }
 

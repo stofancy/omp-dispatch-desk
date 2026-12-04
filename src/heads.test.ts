@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { completedTurn, handbackKind, recorderOf, headLabel, headLine, rowFor, tailTriggers, triggersOf } from "./heads";
+import { completedTurn, handbackKind, recorderOf, headLabel, headLine, rowFor, tailTriggers, triggersOf, turnTasks } from "./heads";
 import { foldEvents } from "./table";
 
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: "2026-11-19T01:00:00.000Z", sid: "s", kind, line, ...extra });
@@ -89,4 +89,11 @@ test("记账判断：帮手代记算负责 agent 的；任何 tasktable_* 都算
 	expect(completedTurn("error")).toBe(false);
 	expect(completedTurn("stop")).toBe(true);
 	expect(completedTurn(undefined)).toBe(true);
+});
+
+test("这一轮跟哪些任务有关：负责 agent 或审查者交回、带 task= 的外部消息、程序贴的汇报；上一条助手消息之前的不算", () => {
+	const l = foldEvents([JSON.stringify({ ts: "2026-12-01T00:00:00Z", sid: "s", kind: "task", line: "A", agent: "TaskA", done_when: "x" }), JSON.stringify({ ts: "2026-12-01T00:00:00Z", sid: "s", kind: "task", line: "B", agent: "TaskB", done_when: "x" }), JSON.stringify({ ts: "2026-12-01T00:00:00Z", sid: "s", kind: "task", line: "C", agent: "TaskC", done_when: "x" })]);
+	const job = (agentId: string) => ({ role: "custom", customType: "async-result", content: "做完", details: { jobs: [{ agentId, type: "task" }] }, timestamp: 1 });
+	expect(turnTasks(l, [job("TaskC"), { role: "assistant" }, job("TaskAReview2"), { role: "custom", customType: "dispatch-desk-inbox", content: "source=slack | who=Bo | task=B | owner=agent://TaskB" }])).toEqual(["B", "A"]);
+	expect(turnTasks(l, [{ role: "custom", customType: "dispatch-desk-report", content: "[REPORT · task C / T1 · review passed by R]" }])).toEqual(["C"]);
 });

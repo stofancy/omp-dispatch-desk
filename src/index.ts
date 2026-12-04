@@ -18,7 +18,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { holdHandback, releaseHandback } from "./agents";
 import { stats } from "./derive";
 import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, projectProfile, pushFeishuAsk, replyFeishu, rememberOwnerChat, runLark } from "./feishu";
-import { completedTurn, handbackKind, recorderOf } from "./heads";
+import { completedTurn, handbackKind, recorderOf, turnTasks } from "./heads";
 import { DISPATCH_RULES, HANDOFF, HELD, HOME, INBOX_CLAIMED, INBOX_NEW, OPERATOR_NEW, ORDERS, OWNER_RULES, REVIEW_RULES, SERVICE_STATE, TRIAGE_LOG, USER_RULES, WRITING_RULES } from "./paths";
 import { receiptsOf, resultText, worthKeeping } from "./remote";
 import { checkReply, feedback, renderRules, settings } from "./rules";
@@ -28,7 +28,7 @@ import { OFF_MESSAGE, isOn, setOn } from "./switch";
 import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, logError, needsReview, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
-import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
+import { decidedFor, dueReports, handoff, renderViews, reportMessage, since, snapshot, taskCard } from "./views";
 import { isChannelWatch, matchTask } from "./watch";
 
 const TICK_MS = 5_000;
@@ -56,7 +56,7 @@ interface Ctx {
 		rerenderMessage?(timestamp: number): void;
 	};
 }
-interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[] }
+interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[] }
 const NEXT_MAX = 120; // 下一步只写一步；历史和证据放 source
 interface AskParams { action: "open" | "close" | "decide" | "move"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string }
 // 登记提问缺了结构化字段：返回拒收原因（给模型看，英文），齐了返回 undefined
@@ -75,7 +75,7 @@ export function askMissing(p: { background?: string; options?: AskOption[]; reco
 export const WAKE_NOTE =
 	"<dispatch-desk-turn>本回合不是用户发话引起的：只记账、只输出一行。This turn was not started by the operator. Record what changed in the task table (open questions with tasktable_ask; they appear as cards above the operator's input box) and reply with a single line. Do not restate open questions or progress the operator is not waiting for.</dispatch-desk-turn>";
 interface ReviewParams { task: string; item?: string; verdict: "pass" | "fail"; evidence: string; findings?: string }
-interface TaskParams { task: string; agent?: string; title?: string; goal?: string; done_when?: string; watch_add?: string[]; watch_remove?: string[]; output_add?: Output[]; output_remove?: string[]; after_add?: string[]; after_remove?: string[]; status?: string }
+interface TaskParams { task: string; agent?: string; title?: string; goal?: string; done_when?: string; report?: string; watch_add?: string[]; watch_remove?: string[]; output_add?: Output[]; output_remove?: string[]; after_add?: string[]; after_remove?: string[]; status?: string }
 type Input = Record<string, unknown>;
 
 // 子代理的会话文件在 <主会话>/<子代理>.jsonl，孙代理在 <主会话>/<子代理>/<子代理.孙代理>.jsonl：
@@ -143,7 +143,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	const draw = pi as unknown as { registerAssistantTextRenderer?(fn: typeof screen.render): void; registerMessageRenderer?(type: string, fn: typeof messageRow): void; pi?: { settings?: unknown } };
 	draw.registerAssistantTextRenderer?.(screen.render);
 	// 插件自己送进会话的三种消息各画成一行，不把给模型看的英文说明整段摊在屏幕上
-	for (const type of ["dispatch-desk-inbox", "dispatch-desk-handback", "dispatch-desk-stall"]) draw.registerMessageRenderer?.(type, messageRow);
+	for (const type of ["dispatch-desk-inbox", "dispatch-desk-handback", "dispatch-desk-stall", "dispatch-desk-report"]) draw.registerMessageRenderer?.(type, messageRow);
 	// 这个接口默认是关的（omp 的设置「扩展回复渲染」）：调度器模式开着时在本进程里打开，不改用户的配置文件；用户自己配过的不动
 	let rendererForced = false;
 	const syncRenderer = async () => {
@@ -252,6 +252,18 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	};
 	const showStatus = (ctx: Ctx) => ctx.ui.setStatus?.(STATUS_KEY, isOn(session) ? status(ctx) : undefined);
 
+	// ---------- 审查通过的汇报：程序把汇报文件开头原样贴进主会话，主会话不改写 ----------
+	const deliverReports = () => {
+		const s = session;
+		if (!s || !isOn(s)) return;
+		const l = readTable();
+		if (l.lastInputSid && l.lastInputSid !== s && isOn(l.lastInputSid)) return; // 和外部消息一样：只交给最近发话的会话
+		for (const r of dueReports(l)) {
+			record({ sid: s, kind: "report_shown", line: r.task, ...(r.item ? { item: r.item } : {}), review_at: r.at });
+			pi.sendMessage({ customType: "dispatch-desk-report", content: reportMessage(r), display: true, attribution: "agent" }, { deliverAs: "nextTurn", triggerTurn: true });
+		}
+	};
+
 	// ---------- 外部消息：只交给打开了调度器模式、用户最近发话的会话；分三档（见 tiers.ts），到点的连同攒着的合成一条消息 ----------
 	// 没到点的留在 inbox/new，等的时间按文件写入时间算：会话重启也不丢、不重算
 
@@ -338,6 +350,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		}
 		if (ui !== ctx || session !== sid || !isOn(sid)) return;
 		claimInbox();
+		deliverReports();
 		showStatus(ctx);
 		screen.tick(ctx.ui, jobs(ctx));
 	};
@@ -526,6 +539,12 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const notes = [replyNote, awayDelivered ? awayNote : undefined].filter(Boolean);
 			text = `${preface}${cached ? "" : stable}${extra ? `<dispatch-desk-user-rules>\n${extra}</dispatch-desk-user-rules>\n` : ""}${snapshot(screen.running(jobs(ctx)), readTable(), screen.monitoring())}`;
 			if (notes.length) text += `\n<dispatch-desk-notes>\n${notes.join("\n")}\n</dispatch-desk-notes>`;
+			// 这一轮跟哪些任务有关（它的负责 agent 或审查者交回、带 task= 的外部消息）：附上和负责 agent 同一份任务卡
+			const l = readTable();
+			for (const name of turnTasks(l, e.messages)) {
+				const t = l.tasks.get(name);
+				if (t) text += `\n${taskCard(t, l, "main")}`;
+			}
 			// 不是用户发话引起的回合（子代理交回、外部消息、程序通知）：完整信息进任务表和输入框上方的卡片，回复只留一行
 			if (!userTurn) text += `\n${WAKE_NOTE}`;
 		} else {
@@ -543,7 +562,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				if (r)
 					text += `\n<review-running>${r.by} has been reviewing your work on ${owned.name} since ${clock(r.since)}. Until its verdict is in, do not send this work's results, status reports, boards or summaries to anyone outside this session (Slack, PR or ticket comments, email); prepare them and send after the verdict. Answering a collaborator's direct question is fine if you say the result is still under review.</review-running>`;
 			}
-			if (reviewed) text += `<dispatch-desk-review-rules>\n${PROMPTS.review}</dispatch-desk-review-rules>\n${writingRules()}${taskCard(reviewed)}`;
+			if (reviewed) text += `<dispatch-desk-review-rules>\n${PROMPTS.review}</dispatch-desk-review-rules>\n${writingRules()}${taskCard(reviewed, l, "reviewer")}`;
 		}
 		return { messages: [...e.messages, { role: "user", content: [{ type: "text", text }], timestamp: Date.now() }] };
 	});
@@ -721,6 +740,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			after_add: z.array(z.string()).optional().describe("Names of registered tasks that strictly block this task (hard dependencies only; do not record soft scheduling order)."),
 			after_remove: z.array(z.string()).optional().describe("Task dependencies to remove, by task name."),
 			status: z.string().optional().describe("Leave empty while in progress. 完成, 取消 and 不归我们 close the task."),
+			report: z.string().optional().describe("The owner's report file for the whole task (absolute path, or a path under the data dir such as lines/<task>/reports/task.md). Once a review of the whole task passes, the program posts its first lines to the operator verbatim."),
 		}),
 		async execute(_id: string, p: TaskParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);
@@ -787,6 +807,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			chase: z.string().optional().describe("Chase date YYYY-MM-DD for waiting items."),
 			pr: z.string().optional().describe("PR link once one exists."),
 			source: z.string().optional().describe("Evidence link or place."),
+			report: z.string().optional().describe("The report file for this item, written for the reader named in the task's intent (absolute path, or a path under the data dir such as lines/<task>/reports/T3.md). Once this item's review passes, the program posts its first lines to the operator verbatim; nobody rewrites it."),
 			artifacts_add: z.array(z.string()).optional().describe("Deliverables of this item to attach: files (absolute path or path under the data dir, normally <data_dir>/lines/<task>/...) or links. The board lists them on the item and on the task's artifacts page so the operator can open them; attach every deliverable here, not only in next or source."),
 			artifacts_remove: z.array(z.string()).optional().describe("Artifacts to detach (exactly as attached)."),
 			after_add: z.array(z.string()).optional().describe("Items that strictly block this item (hard dependencies only): T6 in the same task, or TaskName/T6 in another task."),

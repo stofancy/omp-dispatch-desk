@@ -72,7 +72,7 @@ export function tailTriggers(messages: unknown[]): Array<{ at: number; triggers:
 }
 
 // 负责 agent 交回时第一行写明的种类（见负责人规则）、审查者的结论
-const KIND = /^(不通过|通过|进展|等别人|要用户定|做完|待审查|卡住|不归我)/;
+const KIND = /^(不通过|通过|进展|复述|等别人|要用户定|做完|待审查|卡住|不归我)/;
 
 // 一段回复是不是一条交回，是的话是哪一种。「进展」不算：没人等的进展不值得为它叫醒主会话
 // 调了任务表工具（任何一个 tasktable_*）就算这一轮记过账；帮手代记的算到它所属的负责 agent 名下
@@ -165,10 +165,36 @@ export function rowFor(l: Table, customType: string, content: string): string | 
 		if (!others.length) return `⏰ 提醒 ${reminders.length} 条：${reminders.join("；")}`;
 		return `📨 外部消息 ${lines.length} 条：${[...others, ...reminders.map(r => `提醒 ${r}`)].join("；")}`;
 	}
+	if (customType === "dispatch-desk-report") {
+		const what = /\[REPORT · task ([^·\]]+?) ·/.exec(content)?.[1]?.trim() ?? "?";
+		return `📄 ${what} 的汇报（审查已通过，程序原样贴出；展开看全文开头）`;
+	}
 	const t = triggersOf({ role: "custom", customType, content })[0];
 	if (!t || t.kind === "inbox" || !t.agent) return undefined;
 	const who = roleOf(l, t.agent).task ?? t.agent;
 	if (customType === "dispatch-desk-handback") return `📥 ${who} 写好了交回，omp 还压着没送，程序代送`;
 	if (t.kind === "stall") return `⏱ ${who} 已经 ${t.minutes} 分钟没交回，叫主会话去看一眼`;
 	return undefined;
+}
+
+// 这一轮跟哪些任务有关：叫醒它的负责 agent 或审查者交回、来信、久未交回，带 task=<名字> 的外部消息，程序贴来的汇报。
+// 主会话这一轮据此附上这些任务的任务卡（和负责 agent 看到的同一份）
+export function turnTasks(l: Table, messages: unknown[]): string[] {
+	const out = new Set<string>();
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i] as Custom;
+		if (m?.role === "assistant") break;
+		if (m?.role !== "custom") continue;
+		if (m.customType === "dispatch-desk-inbox" || m.customType === "dispatch-desk-report") {
+			const body = textOf(m.content);
+			for (const hit of body.matchAll(/(?:^|[|\s])task[= ]([^\s|?·/]+)/gm)) if (l.tasks.has(hit[1])) out.add(hit[1]);
+			continue;
+		}
+		for (const t of triggersOf(m)) {
+			if (t.kind === "inbox" || !t.agent) continue;
+			const { task } = roleOf(l, t.agent);
+			if (task) out.add(task);
+		}
+	}
+	return [...out];
 }

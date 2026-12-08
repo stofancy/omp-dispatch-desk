@@ -46,12 +46,25 @@ lines.on("line", line => {
 			send({ method: "item/agentMessage/delta", params: { threadId: "other", turnId: "turn", delta: "其他会话" } });
 			if (scenario === "early") codexDone(text);
 			rpc(e.id, { turn: { id: "turn" } });
-			if (scenario === "early" || scenario === "steer" || scenario === "cancel") return;
+			if (scenario === "early" || scenario === "steer" || scenario === "steer-denied" || scenario === "cancel") return;
 			if (scenario === "disconnect") process.exit(0);
 			codexDone("Codex: " + text, scenario === "failed" ? "failed" : "completed");
 			break;
 		}
-		case "turn/steer": rpc(e.id, { turnId: "turn" }); codexDone("Codex: " + e.params.input[0].text); break;
+		case "turn/steer": {
+			if (scenario === "steer-denied") {
+				send({ id: e.id, error: { code: -32602, message: "Turn cannot be steered" } });
+				codexDone("初始任务完成");
+			} else {
+				// 同一个 stdout 数据块：先收回执，再收回答和终态。
+				process.stdout.write([
+					{ id: e.id, result: { turnId: "turn" } },
+					{ method: "item/completed", params: { threadId: thread, turnId: "turn", item: { type: "agentMessage", text: "Codex: " + e.params.input[0].text } } },
+					{ method: "turn/completed", params: { threadId: thread, turn: { id: "turn", status: "completed" } } },
+				].map(frame => JSON.stringify(frame) + "\n").join(""));
+			}
+			break;
+		}
 		case "turn/interrupt": rpc(e.id, {}); break;
 		case "session/prompt": {
 			pending = e;

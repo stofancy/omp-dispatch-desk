@@ -34,7 +34,7 @@ const add = (a: string, b: string) => (a + b).slice(-MAX_TEXT);
 const pgText = (text: string) => visible(text).replace(/\s+/g, " ").trim().slice(-100);
 type Vendor = {
 	id?: string;
-	steer?: (text: string) => Promise<void>;
+	steer?: (text: string, onAccepted: () => void) => Promise<void>;
 };
 
 function bufferTurn(kind: Harness, turn: Turn) {
@@ -193,7 +193,9 @@ async function runVendor(kind: Harness, state: Vendor, cwd: string, prompt: stri
 			if (typeof active !== "string" || !active) throw new Error("Codex 未返回本轮 ID");
 			if (early?.id === active) completed.resolve(early!);
 			interrupt = () => rpc.request("turn/interrupt", { threadId: state.id, turnId: active }, 500);
-			state.steer = async text => { await rpc.request("turn/steer", { threadId: state.id, expectedTurnId: active, input: input(text) }); };
+			state.steer = async (text, onAccepted) => {
+				await rpc.request("turn/steer", { threadId: state.id, expectedTurnId: active, input: input(text) }, undefined, onAccepted);
+			};
 			const ended = await Promise.race([completed.promise, process.untilExit()]);
 			turn.signal.throwIfAborted();
 			if (ended.status !== "completed") throw new Error("Codex 未成功完成（" + ended.status + "）");
@@ -247,8 +249,8 @@ export async function startHarness(
 			if (!current || current.signal.aborted) throw new Error("子代理正在结束，等它空闲后再发");
 			const text = messageText(m);
 			if (kind === "codex" && state.steer) {
-				await state.steer(text);
-				current?.append(user(text));
+				const receivingTurn = current;
+				await state.steer(text, () => receivingTurn.append(user(text)));
 				return;
 			}
 			if (queue.length >= 8) throw new Error("排队消息已满");

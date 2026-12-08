@@ -78,9 +78,13 @@ export function harnessRpc(process: HarnessProcess, jsonrpc: boolean) {
 	const pending = new Map<number, (entry: Wire) => void>();
 	const send = (entry: Wire) => process.send(jsonrpc ? { jsonrpc: "2.0", ...entry } : entry);
 	return {
-		async request(method: string, params: Wire, timeout = 15_000) {
+		async request(method: string, params: Wire, timeout = 15_000, onAccepted?: () => void) {
 			const id = ++seq;
-			const response = new Promise<Wire>(resolve => pending.set(id, resolve));
+			const response = new Promise<Wire>(resolve => pending.set(id, entry => {
+				resolve(entry);
+				// 同一批 stdout 可能紧跟着输出该指令的回答；按帧顺序记录接受的指令。
+				if (!entry.error) onAccepted?.();
+			}));
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			try {
 				send({ id, method, params });

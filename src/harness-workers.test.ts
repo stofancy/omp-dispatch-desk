@@ -79,10 +79,21 @@ for (const broadcast of [false, true]) {
 			const steer = frames().find((e: Wire) => e.method === "turn/steer");
 			expect(steer.params.expectedTurnId).toBe("turn");
 			expect(steer.params.input[0].text).toBe(expected);
+			expect(transcript.map((m: Wire) => m.role)).toEqual(["user", "assistant"]);
 			expect(JSON.stringify(transcript)).not.toContain("其他会话");
 		});
 	});
 }
+
+test("Codex 拒绝的介入指令不写入已送达的历史", async () => {
+	await exercise("codex", "steer-denied", async ({ spec, report, until, transcript }) => {
+		await until((e: Wire) => e.method === "turn/start");
+		await Bun.sleep(25);
+		await expect(spec.onMessage({ from: "user", operator: true, text: "未接受的指令" })).rejects.toThrow("turn/steer");
+		expect(await report).toBe("初始任务完成");
+		expect(transcript.map((m: Wire) => m.role)).toEqual(["assistant"]);
+	});
+});
 
 test("Codex 能处理早于 turn/start 回执的终态", async () => {
 	await exercise("codex", "early", async ({ report }) => expect(await report).toBe("初始任务"));

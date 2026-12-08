@@ -192,3 +192,25 @@ test("整频道监听：tasktable_task 先登记提问不生效（只加频道�
 		rmSync(root, { recursive: true });
 	}
 });
+
+toolTest("外部 worker 需显式启用；只用 OMP 原生登记并返回实际 agent ID", `
+	const { writeFileSync } = await import("node:fs");
+	const call = (p = { harness: "codex", name: "Worker", brief: "只读核对" }) => tools.get("dispatch_harness").execute("id", p, undefined, undefined, ctx);
+	await assert.rejects(call(), /未启用/);
+	writeFileSync(process.env.DISPATCH_DESK_HOME + "/config.json", JSON.stringify({ external_workers: ["codex"] }));
+	await assert.rejects(call(), /ctx.startAgent/);
+	let registered;
+	ctx.startAgent = async (spec, run) => {
+		assert.equal(typeof run, "function");
+		registered = spec;
+		return { id: "Worker2", jobId: "Worker2-1", close() {} };
+	};
+	const result = await call();
+	assert.equal(registered.agent, "codex");
+	assert.ok(registered.task.startsWith("只读核对"));
+	assert.ok(result.content[0].text.includes("agent://Worker2"));
+	assert.deepEqual(result.details, { id: "Worker2", jobId: "Worker2-1" });
+	await assert.rejects(call({ harness: "agy", name: "Other", brief: "只读" }), /未启用/);
+	setOn("main", false);
+	await assert.rejects(call(), /dispatcher mode is off/);
+`);

@@ -243,7 +243,7 @@ export async function startHarness(
 	const spec: HarnessSpec = {
 		name, agent: kind, description: "调度台 · " + name, task: assignment, recordOperatorMessages: false,
 		async onMessage(m) {
-			if (m.broadcast) return;
+			// OMP 只把广播交给正在运行的 worker；直接返回会被 OMP 计作已投递。
 			if (!current || current.signal.aborted) throw new Error("子代理正在结束，等它空闲后再发");
 			const text = messageText(m);
 			if (kind === "codex" && state.steer) {

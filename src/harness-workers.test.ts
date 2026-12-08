@@ -48,9 +48,10 @@ for (const kind of ["claude", "agy"] as const) {
 			expect(spec.task).toBe("初始任务");
 			await until((e: Wire) => e.method === "session/prompt" || e.type === "user");
 			await spec.onMessage({ from: "user", text: "追加任务", operator: true });
-			expect(await report).toEndWith("追加任务");
+			await spec.onMessage({ from: "Main", text: "广播：停写文件", broadcast: true });
+			expect(await report).toEndWith("追加任务\n\n[Main] 广播：停写文件");
 			expect(await spec.onFollowUp({ from: "Parent", text: "空闲追问" }, turn)).toEndWith("[Parent] 空闲追问");
-			expect(transcript.filter((m: Wire) => m.role === "user").map((m: Wire) => m.content)).toEqual(["追加任务", "[Parent] 空闲追问"]);
+			expect(transcript.filter((m: Wire) => m.role === "user").map((m: Wire) => m.content)).toEqual(["追加任务\n\n[Main] 广播：停写文件", "[Parent] 空闲追问"]);
 			expect(activity.some((s: string) => s.includes("已排队"))).toBe(true);
 			expect(JSON.stringify(transcript)).not.toContain("旧历史重放");
 			if (kind === "agy") {
@@ -63,17 +64,25 @@ for (const kind of ["claude", "agy"] as const) {
 	});
 }
 
-test("Codex 运行中通过对应 turn/steer 介入；不用新开 turn", async () => {
-	await exercise("codex", "steer", async ({ spec, report, until, frames, transcript }) => {
-		await until((e: Wire) => e.method === "turn/start");
-		await Bun.sleep(25); // 假原厂已答复 turn/start，随后保持本轮运行
-		await spec.onMessage({ from: "user", text: "改方向", operator: true });
-		expect(await report).toBe("Codex: 改方向");
-		expect(frames().filter((e: Wire) => e.method === "turn/start")).toHaveLength(1);
-		expect(frames().find((e: Wire) => e.method === "turn/steer").params.expectedTurnId).toBe("turn");
-		expect(JSON.stringify(transcript)).not.toContain("其他会话");
+for (const broadcast of [false, true]) {
+	test("Codex 运行中通过对应 turn/steer " + (broadcast ? "接收广播" : "接收定向指令") + "；不用新开 turn", async () => {
+		await exercise("codex", "steer", async ({ spec, report, until, frames, transcript }) => {
+			await until((e: Wire) => e.method === "turn/start");
+			await Bun.sleep(25); // 假原厂已答复 turn/start，随后保持本轮运行
+			const message = broadcast
+				? { from: "Main", text: "改方向", broadcast: true as const }
+				: { from: "user", text: "改方向", operator: true as const };
+			await spec.onMessage(message);
+			const expected = broadcast ? "[Main] 改方向" : "改方向";
+			expect(await report).toBe("Codex: " + expected);
+			expect(frames().filter((e: Wire) => e.method === "turn/start")).toHaveLength(1);
+			const steer = frames().find((e: Wire) => e.method === "turn/steer");
+			expect(steer.params.expectedTurnId).toBe("turn");
+			expect(steer.params.input[0].text).toBe(expected);
+			expect(JSON.stringify(transcript)).not.toContain("其他会话");
+		});
 	});
-});
+}
 
 test("Codex 能处理早于 turn/start 回执的终态", async () => {
 	await exercise("codex", "early", async ({ report }) => expect(await report).toBe("初始任务"));

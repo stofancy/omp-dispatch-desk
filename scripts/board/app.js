@@ -90,6 +90,8 @@ function side(r) {
 }
 
 // ---------- 总览 ----------
+// 汇报原文和核对、放行状态：和会话里的待定面板是同一份
+const pendLine = p => p ? `<div class="ln"><i>汇报</i> ${p.path ? fileLink({ path: p.path, name: "打开原文" }) : "（没有汇报文件）"} <span class="tagl">${esc(p.status)}</span></div>` : "";
 function askTicket(t, a) {
   const it = a.item && t.items.find(i => i.id === a.item);
   const read = it ? it.artifacts.filter(x => x.path || x.url).slice(0, 3) : [];
@@ -98,7 +100,7 @@ function askTicket(t, a) {
     return `<li class="${o.option === a.recommend ? "rec" : ""}"><button class="optb" data-copy="${esc(cmd)}" title="点击复制「${esc(cmd)}」"><b>${esc(o.option)}</b> → ${esc(o.consequence)}${o.option === a.recommend ? "（推荐）" : ""}</button></li>`;
   }).join("");
   const text = reply(a);
-  return `<article class="tk" data-scroll-ask="${a.n}"><div class="q"><b>${esc(a.text)}</b><span>#${a.n} · 拍板 · ${ago(a.opened)}</span></div>
+  return `<article class="tk" data-scroll-ask="${a.n}"><div class="q"><b>${esc(a.pend?.title ?? a.text)}</b><span>#${a.n} · ${a.send ? "待放行" : "拍板"} · ${ago(a.opened)}</span></div>${pendLine(a.pend)}
     ${it ? `<div class="ln"><i>关于</i> <button class="lk" data-item="${enc(t.name)}/${enc(it.id)}">${esc(it.id)} ${esc(it.title)}</button></div>` : ""}
     ${read.length ? `<div class="ln"><i>先看</i> ${read.map(x => fileLink(x)).join("　")}${it.artifacts.length > read.length ? ` <i>等 ${it.artifacts.length} 份</i>` : ""}</div>` : ""}
     ${a.background ? `<div class="ln"><i>背景</i> ${esc(a.background)}</div>` : ""}${opts ? `<ul class="opts">${opts}</ul>` : ""}
@@ -107,7 +109,7 @@ function askTicket(t, a) {
 }
 function itemTicket(t, i) {
   const read = (i.artifacts ?? []).filter(x => x.path || x.url).slice(0, 3);
-  return `<article class="tk" data-scroll-item="${keyOf(t.name, i.id)}"><div class="q"><b>${esc(i.title)}</b><span>${esc(i.id)} · 动手 · ${ago(i.updated)}</span></div>
+  return `<article class="tk" data-scroll-item="${keyOf(t.name, i.id)}"><div class="q"><b>${esc(i.pend?.title ?? i.title)}</b><span>${esc(i.id)} · 动手 · ${ago(i.updated)}</span></div>${pendLine(i.pend)}
     ${i.next ? `<div class="ln"><i>要你做的</i> ${esc(i.next)}</div>` : ""}
     ${read.length ? `<div class="ln"><i>先看</i> ${read.map(x => fileLink(x)).join("　")}${i.artifacts.length > read.length ? ` <i>等 ${i.artifacts.length} 份</i>` : ""}</div>` : ""}
     <div class="act"><button class="btn" data-item="${enc(t.name)}/${enc(i.id)}">看事项</button></div></article>`;

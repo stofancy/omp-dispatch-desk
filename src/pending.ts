@@ -258,7 +258,8 @@ export function pendingList(l: Table): Pending[] {
 	for (const [task, byTask] of l.items) {
 		for (const i of byTask.values()) {
 			if (linked.has(`${task}/${i.id}`) || !waitsOnOperator(l, i)) continue;
-			out.push(fromBlock(l, { key: `${task}/${i.id}`, kind: "do", task, item: i.id, ...(i.report ? { path: i.report } : {}), check: checkOf(i.review, i.report), opened: i.updated }, i.title));
+			const p = fromBlock(l, { key: `${task}/${i.id}`, kind: "do", task, item: i.id, ...(i.report ? { path: i.report } : {}), check: checkOf(i.review, i.report), opened: i.updated }, i.title);
+			out.push(p.options.length ? { ...p, kind: "decide" } : p); // 事项汇报里是「要你定」块：在面板里直接拍板
 		}
 	}
 	return out;

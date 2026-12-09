@@ -1,7 +1,7 @@
 // PR 没合并，任务不算结束：收集任务挂着的 PR，按 PR 轮询记下的状态（state/pr.json 的 status）和结束那一刻现查的结果，判断还开着没有。
 // 挂着 = 任务的 watch、正式产出、事项的 pr / source / 产物里出现的 PR 链接；标了「不归我们」的事项不算（别人在跟）。
 // 有意不合的 PR 不豁免：合并或关掉之前，任务记不成完成，也记不成取消、不归我们。
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { PR_STATE } from "./paths";
 import { type Output, type Table, stateOf } from "./table";
@@ -82,46 +82,69 @@ export function readPrStatus(path = PR_STATE): Map<string, PrStatus> {
 
 export const isFinal = (s?: { state?: string }) => s?.state === "merged" || s?.state === "closed";
 
-export type Lookup = (p: PrRef) => PrState | undefined;
+export type Lookup = (p: PrRef) => Promise<PrState | undefined>;
 const ADO_RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798"; // Azure DevOps 的 AAD 资源 ID，固定值
-const LIVE_TIMEOUT_MS = 10_000;
+const LIVE_TIMEOUT_MS = 10_000; // 单个 PR 现查的上限
+export const LIVE_TOTAL_MS = 15_000; // 一次结束检查里所有现查加起来的上限：并发查，到点没回来的按缓存
 
-// 结束那一刻现查一次：轮询的缓存可能晚了几分钟。读不到返回 undefined，按缓存处理
-export const liveState: Lookup = p => {
-	const run = (cmd: string, args: string[]): unknown => JSON.parse(execFileSync(cmd, args, { encoding: "utf8", timeout: LIVE_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"] }));
+const run = (cmd: string, args: string[]) => new Promise<unknown>((resolve, reject) =>
+	execFile(cmd, args, { encoding: "utf8", timeout: LIVE_TIMEOUT_MS }, (err, out) => {
+		if (err) return reject(err);
+		try {
+			resolve(JSON.parse(out));
+		} catch (e) {
+			reject(e);
+		}
+	}));
+
+// 结束那一刻现查一次：轮询的缓存可能晚了几分钟。只认明确的状态；读不到、返回空或不认识的值都返回 undefined，按缓存处理
+export const liveState: Lookup = async p => {
 	try {
 		if (p.kind === "github") {
-			const r = run("gh", ["api", `repos/${p.repo}/pulls/${p.number}`, "--jq", "{state, merged_at}"]);
+			const r = await run("gh", ["api", `repos/${p.repo}/pulls/${p.number}`, "--jq", "{state, merged_at}"]);
 			if (!r || typeof r !== "object" || !("state" in r)) return undefined;
-			return r.state === "open" ? "open" : "merged_at" in r && r.merged_at ? "merged" : "closed";
+			if (r.state === "open") return "open";
+			if (r.state !== "closed") return undefined;
+			return "merged_at" in r && r.merged_at ? "merged" : "closed";
 		}
-		const r = run("az", ["rest", "--resource", ADO_RESOURCE, "--url", `https://dev.azure.com/${p.org}/${p.project}/_apis/git/repositories/${p.repo}/pullrequests/${p.number}?api-version=7.1`, "--query", "status", "-o", "json"]);
-		if (typeof r !== "string") return undefined;
-		return r === "active" ? "open" : r === "completed" ? "merged" : "closed";
+		const r = await run("az", ["rest", "--resource", ADO_RESOURCE, "--url", `https://dev.azure.com/${p.org}/${p.project}/_apis/git/repositories/${p.repo}/pullrequests/${p.number}?api-version=7.1`, "--query", "status", "-o", "json"]);
+		return r === "active" ? "open" : r === "completed" ? "merged" : r === "abandoned" ? "closed" : undefined;
 	} catch {
 		return undefined;
 	}
 };
 
-export interface Pending { pr: TaskPr; state?: PrState } // state 为空：缓存里没有、现查也读不到
-// 还没合并也没关的：缓存里已是合并/关闭的直接放过；其余有 lookup 就现查，读不到按缓存
-export function pendingPrs(prs: TaskPr[], status: Map<string, PrStatus>, lookup?: Lookup): Pending[] {
+// state 为空：缓存里没有、现查也读不到；asOf：现查没结果、按缓存判断时，缓存最后读到的时间
+export interface Pending { pr: TaskPr; state?: PrState; asOf?: string }
+// 还没合并也没关的：缓存里已是合并/关闭的直接放过；其余并发现查（总时限 totalMs），读不到按缓存
+export async function pendingPrs(prs: TaskPr[], status: Map<string, PrStatus>, lookup?: Lookup, totalMs = LIVE_TOTAL_MS): Promise<Pending[]> {
+	const todo = prs.filter(pr => !isFinal(status.get(pr.key)));
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<undefined>(resolve => (timer = setTimeout(() => resolve(undefined), totalMs)));
+	const live = await Promise.all(todo.map(pr => (lookup ? Promise.race([lookup(pr), deadline]) : undefined)));
+	clearTimeout(timer);
 	const out: Pending[] = [];
-	for (const pr of prs) {
+	todo.forEach((pr, n) => {
 		const cached = status.get(pr.key);
-		if (isFinal(cached)) continue;
-		const state = lookup?.(pr) ?? cached?.state;
-		if (state === "merged" || state === "closed") continue;
-		out.push({ pr, state });
-	}
+		const state = live[n] ?? cached?.state;
+		if (state === "merged" || state === "closed") return;
+		out.push({ pr, state, ...(!live[n] && cached?.seen ? { asOf: cached.seen } : {}) });
+	});
 	return out;
 }
 
-export function prBlocker(name: string, status: string, pending: Pending[]): string | undefined {
+const ago = (ts: string, now: number) => Math.max(0, Math.round((now - Date.parse(ts)) / 60_000));
+export function prBlocker(name: string, status: string, pending: Pending[], now = Date.now()): string | undefined {
 	if (!pending.length) return undefined;
-	const list = pending.map(({ pr, state }) => `${pr.url} (${state === "open" ? "open" : "state unreadable"}; attached via ${pr.from.join(", ")})`).join("; ");
+	const list = pending.map(({ pr, state, asOf }) => {
+		const what = state === "open" ? (asOf ? `open as of ${ago(asOf, now)} min ago; live check failed` : "open") : "state unreadable";
+		return `${pr.url} (${what}; attached via ${pr.from.join(", ")})`;
+	}).join("; ");
 	return `${name} cannot close as ${status}: these PRs are not merged or closed yet: ${list}. A task stays open until its PRs are merged or closed, including PRs deliberately left unmerged; keep chasing them (an item in state 等别人 with waiting_who and chase). If a PR is not this task's to wait on, remove its link from the item's pr/source/artifacts, the watch list or the outputs, or mark that item 不归我们.`;
 }
+
+// PR 链接的短名：看板的催办到期里显示用
+export const prLabel = (p: PrRef) => `${p.repo}#${p.number}`;
 
 // 接收程序的监听范围：未完成任务登记的 watch，加上所有任务（关了的也算）挂着、缓存里还不是合并/关闭的 PR
 export function planWatching(l: Table, open: Array<{ name: string; watch: string[] }>, status: Map<string, PrStatus>): Array<{ name: string; watch: string[] }> {

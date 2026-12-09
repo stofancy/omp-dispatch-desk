@@ -178,7 +178,7 @@ function moreOn(t) {
   const { blocked, chase } = data.stats;
   const refs = new Set(blocked.filter(r => r.task === t.name).map(r => r.id));
   for (const { task, id } of chase) if (task === t.name && t.items.find(i => i.id === id)?.kind !== "you") refs.add(id);
-  return t.items.filter(i => refs.has(i.id));
+  return [...t.items.filter(i => refs.has(i.id)), ...chase.filter(r => r.task === t.name && r.url).map(r => ({ id: r.id, title: "PR 没有事项在追", kind: "waiting", url: r.url }))];
 }
 function pageNow() {
   const st = data.stats, { n, asks: na, items: ni, oldest } = st.you;
@@ -220,7 +220,7 @@ function pageNow() {
   return `<div class="eye">${esc(data.today)} · 总览 · 数据截至 ${hm(data.generated)}</div>
     <div class="top">${hero}<div class="tiles">${tiles}</div></div>${dist}${flt ? "" : holdChips(true)}
     ${flt ? `<div class="fnote"><span>只看：<b>${FLT[flt]}</b>${shown ? "" : "　现在没有"}</span><button class="btn" data-flt="">看全部</button></div>` : ""}
-    ${groups.length ? band("you", "等你", gn, "件", `${groups.length} 个任务`, groups.map(({ t, ids }) => { const m = mineOf(t, ids), more = moreOn(t); return `<div class="grp" id="g-${enc(t.name)}"><div class="gh"><a href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${codeOf(t) ? `<span class="mono">${esc(codeOf(t))}</span>` : ""}${t.closed ? "<span>·　任务已关闭</span>" : ""}</div>${more.length ? `<div style="font-size:13px;color:var(--text2);margin:0 0 6px">这个任务另有：${more.map(i => `<button class="lk" data-item="${enc(t.name)}/${enc(i.id)}">${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</button>（${i.kind === "blocked" ? "卡住" : "催办日已到"}）`).join("　")}</div>` : ""}${m.asks.map(a => askTicket(t, a)).join("")}${m.items.map(i => itemTicket(t, i)).join("")}</div>`; }).join("")) : ""}
+    ${groups.length ? band("you", "等你", gn, "件", `${groups.length} 个任务`, groups.map(({ t, ids }) => { const m = mineOf(t, ids), more = moreOn(t); return `<div class="grp" id="g-${enc(t.name)}"><div class="gh"><a href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${codeOf(t) ? `<span class="mono">${esc(codeOf(t))}</span>` : ""}${t.closed ? "<span>·　任务已关闭</span>" : ""}</div>${more.length ? `<div style="font-size:13px;color:var(--text2);margin:0 0 6px">这个任务另有：${more.map(i => `${i.url ? `<a class="lk" href="${esc(i.url)}" target="_blank" rel="noopener">${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</a>` : `<button class="lk" data-item="${enc(t.name)}/${enc(i.id)}">${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</button>`}（${i.kind === "blocked" ? "卡住" : "催办日已到"}）`).join("　")}</div>` : ""}${m.asks.map(a => askTicket(t, a)).join("")}${m.items.map(i => itemTicket(t, i)).join("")}</div>`; }).join("")) : ""}
     ${us.length ? band("us", "在做", us.length, "个任务", "负责 agent、审查者或主会话在推", us.map(t => ledgerRow(t, "us")).join("")) : ""}
     ${them.length ? band("them", "等别人", them.length, "个任务", "催办归主会话；到期没提，你说一声", them.map(t => ledgerRow(t, "them")).join("")) : ""}
     ${none.length ? band("none", "没人推", none.length, "个任务", "没开工、搁置，或等记完成", none.map(t => ledgerRow(t, "none")).join("")) : ""}

@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openPrs, stats, unattachedPrs } from "./derive";
-import { type PrStatus, githubKey, adoKey, pendingPrs, planWatching, prBlocker, prRefs, readPrStatus, taskPrs } from "./prs";
+import { type PrStatus, githubKey, adoKey, liveState, pendingPrs, planWatching, prBlocker, prRefs, readPrStatus, taskPrs } from "./prs";
 import { foldEvents } from "./table";
 
 const fixture = (...events: [kind: string, line: string, fields?: Record<string, unknown>][]) => foldEvents(events.map(([kind, line, fields], n) => JSON.stringify({ ts: new Date(Date.UTC(2026, 11, 3, 12, 0, n)).toISOString(), sid: "s", kind, line, ...fields })));
@@ -29,17 +29,19 @@ test("taskPrs：watch、产出、事项的 pr/source/产物都算；不归我们
 	expect(taskPrs(l, "A", { watch: [], outputs: [] }).map(p => p.number)).toEqual([3, 4, 5]);
 });
 
-test("pendingPrs：缓存已是合并/关闭的放过；其余现查，读不到按缓存；有意不合的照样拦", () => {
+test("pendingPrs：缓存已是合并/关闭的放过；其余现查，读不到按缓存并注明几分钟前；有意不合的照样拦", async () => {
 	const l = fixture(["task", "A", { agent: "A", done_when: "x", watch_add: ["https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2", "https://github.com/o/r/pull/3", "https://github.com/o/r/pull/4"] }]);
 	const prs = taskPrs(l, "A");
 	const st = status({ [githubKey("o/r", 1)]: { state: "merged" }, [githubKey("o/r", 2)]: { state: "open" }, [githubKey("o/r", 3)]: { state: "open" } });
 	const asked: number[] = [];
-	const pending = pendingPrs(prs, st, p => (asked.push(p.number), p.number === 3 ? "merged" : undefined));
+	const st2 = new Map(st);
+	st2.set(githubKey("o/r", 2), { state: "open", seen: "2026-12-03T11:50:00Z" });
+	const pending = await pendingPrs(prs, st2, async p => (asked.push(p.number), p.number === 3 ? "merged" : undefined));
 	expect(asked).toEqual([2, 3, 4]);
-	expect(pending.map(p => [p.pr.number, p.state])).toEqual([[2, "open"], [4, undefined]]);
+	expect(pending.map(p => [p.pr.number, p.state, p.asOf])).toEqual([[2, "open", "2026-12-03T11:50:00Z"], [4, undefined, undefined]]);
+	expect(prBlocker("A", "取消", pending, Date.parse("2026-12-03T12:00:00Z"))).toContain("open as of 10 min ago; live check failed");
 	const msg = prBlocker("A", "取消", pending)!;
 	expect(msg).toContain("cannot close as 取消");
-	expect(msg).toContain("https://github.com/o/r/pull/2 (open; attached via watch)");
 	expect(msg).toContain("https://github.com/o/r/pull/4 (state unreadable");
 	expect(prBlocker("A", "完成", [])).toBeUndefined();
 });
@@ -68,7 +70,7 @@ test("看板：已关任务的未合并 PR、只在 watch 里没人追的 PR、�
 	expect(openPrs(l, st, "2026-12-03").map(p => [p.task, p.url, p.closed, p.due])).toEqual([["A", GH, false, true], ["B", "https://github.com/o/r/pull/8", true, false]]);
 	expect(unattachedPrs(l, st)).toEqual(["https://github.com/o/r/pull/10"]);
 	const s = stats(l, "2026-12-03", "", st);
-	expect(s.chase).toContainEqual({ task: "A", id: GH });
+	expect(s.chase).toContainEqual({ task: "A", id: "o/r#7", url: GH });
 	const odd = s.odd.map(o => `${o.task}:${o.text}`);
 	expect(odd.some(t => t.startsWith("B:任务已关闭，但挂着的 PR 还没合并"))).toBe(true);
 	expect(odd.some(t => t.startsWith("A:PR 只登记在 watch"))).toBe(true);
@@ -83,4 +85,36 @@ test("readPrStatus：只收形状对的条目，文件坏了或没有返回空",
 	writeFileSync(f, "{");
 	expect(readPrStatus(f).size).toBe(0);
 	expect(readPrStatus(join(dir, "none.json")).size).toBe(0);
+});
+
+test("pendingPrs：现查有总时限，到点没回来的按缓存", async () => {
+	const l = fixture(["task", "A", { agent: "A", done_when: "x", watch_add: ["https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"] }]);
+	const st = status({ [githubKey("o/r", 1)]: { state: "open", seen: "2026-12-03T11:00:00Z" } });
+	const start = Date.now();
+	const pending = await pendingPrs(taskPrs(l, "A"), st, p => (p.number === 2 ? Promise.resolve("merged") : new Promise(() => {})), 200);
+	expect(Date.now() - start).toBeLessThan(2000);
+	expect(pending.map(p => [p.pr.number, p.state])).toEqual([[1, "open"]]);
+});
+
+test("liveState：gh 返回空或不认识的 state 算读不到，不算关闭", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "fakegh-"));
+	const gh = join(dir, "gh");
+	writeFileSync(gh, "#!/bin/sh\ncat \"$FAKE_GH_OUT\"\n", { mode: 0o755 });
+	const out = join(dir, "out.json");
+	const old = { PATH: process.env.PATH, FAKE_GH_OUT: process.env.FAKE_GH_OUT };
+	process.env.PATH = `${dir}:${process.env.PATH}`;
+	process.env.FAKE_GH_OUT = out;
+	try {
+		const ref = prRefs("https://github.com/o/r/pull/1")[0];
+		const states: unknown[] = [];
+		for (const body of ['{"state":""}', '{"state":null}', "null", '{"state":"closed","merged_at":null}', '{"state":"closed","merged_at":"2026-01-01"}', '{"state":"open"}']) {
+			writeFileSync(out, body);
+			states.push(await liveState(ref));
+		}
+		expect(states).toEqual([undefined, undefined, undefined, "closed", "merged", "open"]);
+	} finally {
+		process.env.PATH = old.PATH;
+		if (old.FAKE_GH_OUT === undefined) delete process.env.FAKE_GH_OUT;
+		else process.env.FAKE_GH_OUT = old.FAKE_GH_OUT;
+	}
 });

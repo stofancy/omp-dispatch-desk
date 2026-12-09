@@ -801,7 +801,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				const removed = new Set(p.watch_remove ?? []);
 				const watch = [...new Set([...(t?.watch ?? []), ...(p.watch_add ?? [])])].filter(w => !removed.has(w));
 				const outputs = changedOutputs(t?.outputs ?? [], { add: p.output_add, remove: p.output_remove });
-				const prBlock = prBlocker(task, p.status.trim(), pendingPrs(taskPrs(l, task, { watch, outputs }), readPrStatus(), liveState));
+				const prBlock = prBlocker(task, p.status.trim(), await pendingPrs(taskPrs(l, task, { watch, outputs }), readPrStatus(), liveState));
 				if (prBlock) throw new Error(prBlock);
 			}
 			if (p.after_add?.length) {

@@ -59,7 +59,8 @@ export interface Table {
 	notified: Map<string, string>; // 待定或汇报的键 → 程序在会话里报过一行时的内容哈希：同一版只报一次
 	sent: Set<number>; // 发件箱里已经发出去的编号（对上了一次外发回执）
 	sends: Map<number, { line: string; send: Send }>; // 发件箱登记过的每一件（提问关了也留着：放行、发出要对账）
-	unreleased: Ev[]; // 外发回执对不上任何已放行的发件：要马上报给用户
+	unreleased: Ev[]; // 回执对上了发件箱里还没放行的那件：抢先发了，马上报给用户
+	unmatched: Ev[]; // 回执没有标识或对不上发件箱任何一件：要人看一眼，不算没放行
 	noticeFrom?: string; // 程序从这时起在会话里报新汇报；之前登记的汇报不补报
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
 }
@@ -151,7 +152,7 @@ export const EVENTS = join(TASKS, "events.jsonl");
 let cache: { key: string; table: Table } | undefined;
 
 export function foldEvents(rawLines: Iterable<string>): Table {
-	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sent: new Set(), sends: new Map(), unreleased: [], unrecorded: new Map() };
+	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sent: new Set(), sends: new Map(), unreleased: [], unmatched: [], unrecorded: new Map() };
 	for (const raw of rawLines) {
 		if (!raw.trim()) continue;
 		try {
@@ -328,6 +329,9 @@ function fold(l: Table, ev: Ev): void {
 			break;
 		case "unreleased":
 			l.unreleased.push(ev);
+			break;
+		case "unmatched":
+			l.unmatched.push(ev);
 			break;
 		case "report_read":
 			// 用户在面板里看过这份汇报：记下当时内容的哈希，之后改了又算没看过

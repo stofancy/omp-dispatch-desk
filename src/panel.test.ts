@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { actionTarget, buttonsOf, hitAt, keyAction, paintPanel, type PanelState } from "./panel";
+import { actionTarget, countsAsRead, buttonsOf, hitAt, keyAction, paintPanel, type PanelState } from "./panel";
 import type { Pending } from "./pending";
 import { foldEvents } from "./table";
 
@@ -43,4 +43,11 @@ test("动作前按现在的任务表确认：提问已关就不记账，也不�
 	const open = [ev(0, "ask", { n: 1, text: "第一件", options: opts, recommend: "甲" })];
 	expect(actionTarget(foldEvents(open), items[0])?.ask?.n).toBe(1);
 	expect(actionTarget(foldEvents([...open, ev(1, "ask_close", { n: 1, by: "main" })]), items[0])).toBeUndefined();
+});
+
+test("已读只算打开时的第一件和用户自己换到的那件；拍板后自动落到下一件不算", () => {
+	expect(countsAsRead("open", 0, 0)).toBe(true);
+	expect(countsAsRead("user", 0, 1)).toBe(true);
+	expect(countsAsRead("user", 1, 1)).toBe(false);
+	expect(countsAsRead("after-action", 0, 1)).toBe(false);
 });

@@ -93,6 +93,10 @@ export function actionTarget(l: Table, p: Pending): { ask?: Ask } | undefined {
 	return ask ? { ask } : undefined;
 }
 
+// 什么时候算用户看过选中的那份汇报：打开面板时的第一件，或用户用按键、点击换到的那件；拍完板自动落到下一件不算
+export type ReadCause = "open" | "user" | "after-action";
+export const countsAsRead = (cause: ReadCause, before: number, after: number) => cause === "open" || (cause === "user" && before !== after);
+
 // 点击落在哪个区域；行列按面板左上角从 0 算
 export function hitAt(p: Painted, row: number, col: number): Hit["act"] | undefined {
 	return p.hits.find(h => h.row === row && col >= h.from && col < h.to)?.act;

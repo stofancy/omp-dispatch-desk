@@ -30,8 +30,8 @@ import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutput
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
-import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, hitAt, keyAction, keyLabel, paintPanel } from "./panel";
-import { BLOCK_FORMAT, askFile, decisionVersion, idsOf, receiptIds, pendingList, blockOf, classReleased, decidedError, dueNotices, isOutbound, matchRelease, readReport, writeAskFile } from "./pending";
+import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, hitAt, keyAction, keyLabel, paintPanel } from "./panel";
+import { BLOCK_FORMAT, askFile, decisionVersion, idsOf, receiptIds, pendingList, blockOf, decidedError, dueNotices, isOutbound, reconcile, readReport, writeAskFile } from "./pending";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
 
@@ -539,7 +539,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const r = p?.path ? readReport(p.path) : undefined;
 			if (p?.path && r && readTable().reportsRead.get(p.path) !== r.hash) record({ sid: session ?? "", kind: "report_read", line: p.task, path: p.path, hash: r.hash });
 		};
-		markRead();
+		if (countsAsRead("open", 0, 0)) markRead();
 		for (;;) {
 			const act = (await ctx.ui.custom((tui, _theme, _keys, done) => {
 				// canvas 按信号重画：paint 里读 tick，状态变了就加一；有 requestRender 也一起调
@@ -556,7 +556,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 						else return done(r), true; // 全屏切换和各种动作都交给外层：全屏要换打开方式重开
 					} else st = { ...st, ...r };
 					if (painted) st.scroll = Math.min(st.scroll, painted.maxScroll);
-					if (st.sel !== before) markRead();
+					if (countsAsRead("user", before, st.sel)) markRead();
 					redraw();
 					return true;
 				};
@@ -817,20 +817,19 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		const s = sessionOf(ctx);
 		if (!call || !s || !e.toolCallId) return;
 		pending.delete(e.toolCallId);
-		const actions = receiptsOf(call.toolName, call.args, resultText(e.result), !!e.isError);
+		const out = resultText(e.result);
+		const actions = receiptsOf(call.toolName, call.args, out, !!e.isError);
 		if (!actions.length) return; // 没有对方回的成功回执就不记
 		const by = isMain(ctx) ? "main" : (ctx.agent?.id ?? "subagent");
 		const line = by === "main" ? undefined : taskOfAgent(readTable(), by.split(".")[0])?.name;
 		for (const action of actions) {
 			record({ sid: s, kind: "action", line, ...action, by });
 			if (!isOutbound(action)) continue;
-			// 外发对账：放行过的那件记成已发；对不上任何放行的，记下来由程序马上报给用户（只报，不拦）
-			const l = readTable();
-			// 对账要对上发到哪：回执的目标、链接和这次调用的参数里要出现登记的 to 里的标识（频道 ID、链接、工单号）
-			const hay = receiptIds(action, call.args);
-			const n = matchRelease(l, line ?? GENERAL, hay);
-			if (n !== undefined) record({ sid: s, kind: "sent", line, n, link: action.link });
-			else if (!classReleased(l, line ?? GENERAL, hay)) record({ sid: s, kind: "unreleased", line, ...action, by });
+			// 外发对账：只用对方系统回来的标识（频道、线程、链接、工单键），不解析命令文字。只报，不拦
+			const r = reconcile(readTable(), line ?? GENERAL, receiptIds(action, out));
+			if (r.kind === "sent") record({ sid: s, kind: "sent", line, n: r.n, link: action.link });
+			else if (r.kind === "unreleased") record({ sid: s, kind: "unreleased", line, n: r.n, ...action, by });
+			else if (r.kind === "unmatched") record({ sid: s, kind: "unmatched", line, ...action, by });
 		}
 	});
 

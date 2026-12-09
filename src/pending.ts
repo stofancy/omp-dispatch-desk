@@ -188,40 +188,53 @@ export function idsOf(s: string): Set<string> {
 	return out;
 }
 
-// 回执这边的标识：工具结果的目标和链接，加上调用里的标识参数；消息正文一律不看（正文里提到的频道、工单、PR 不算发到那里）
-const BODY_FLAGS = /(?:^|\s)--?(?:text|body|commentBody|content|blocks|markdown|comment|message|description|title|summary)(?:=|\s+)(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+)/g;
-const pick = (o: Record<string, unknown>, ...keys: string[]) => keys.map(k => o[k]).find(v => typeof v === "string" || typeof v === "number");
-function structured(o: Record<string, unknown>, out: Set<string>) {
-	const channel = pick(o, "channel", "channel_id", "channelId");
-	const thread = pick(o, "thread_ts", "threadTs");
-	if (channel) {
-		out.add(`slack:${channel}`);
-		if (thread) out.add(`slack:${channel}@${thread}`);
+// 回执这边的标识：只取对方系统成功后回给我们的标识，不解析命令文字（bash 的传参写法没有边界）。
+// 工具输出里的 JSON 逐层找标识字段，跳过正文字段：Slack 的 channel / ts / thread_ts / permalink，GitHub 的 html_url，
+// Jira、Confluence、ADO 返回的 self / url / href / webui 链接和 Jira 键。gh 的回执目标本身就是返回的链接
+const BODY_KEYS = new Set(["text", "blocks", "attachments", "body", "content", "commentBody", "description", "title", "summary", "markdown", "comment", "files", "file"]);
+const LINK_KEYS = /^(html_url|url|self|href|webui|tinyui|web|permalink|link)$/i;
+function walk(v: unknown, out: Set<string>, depth: number) {
+	if (depth > 6 || !v || typeof v !== "object") return;
+	if (Array.isArray(v)) {
+		for (const x of v.slice(0, 50)) walk(x, out, depth + 1);
+		return;
 	}
-	const key = pick(o, "issueIdOrKey", "issueKey");
-	if (typeof key === "string" && /^[A-Z][A-Z0-9]+-\d+$/.test(key)) out.add(`jira:${key}`);
-	const page = pick(o, "pageId", "contentId", "page_id", "id");
-	if (page !== undefined && /^\d+$/.test(String(page))) out.add(`page:${page}`);
-	const repo = pick(o, "repositoryId", "repository", "repo");
-	const n = pick(o, "pullRequestId", "pullNumber", "pull_number", "issue_number", "issueNumber");
-	if (repo !== undefined && n !== undefined) out.add(`pr:${String(repo).toLowerCase()}#${n}`);
+	const o = v as Record<string, unknown>;
+	const channel = typeof o.channel === "string" ? o.channel : undefined;
+	const thread = typeof o.thread_ts === "string" ? o.thread_ts : (o.message as { thread_ts?: unknown } | undefined)?.thread_ts;
+	if (channel && /^[CDG][A-Z0-9]{6,}$/.test(channel)) {
+		out.add(`slack:${channel}`);
+		if (typeof thread === "string") out.add(`slack:${channel}@${thread}`);
+	}
+	if (typeof o.key === "string" && /^[A-Z][A-Z0-9]+-\d+$/.test(o.key)) out.add(`jira:${o.key}`);
+	for (const [k, x] of Object.entries(o)) {
+		if (BODY_KEYS.has(k)) continue;
+		if (typeof x === "string") {
+			if (LINK_KEYS.test(k)) for (const id of idsOf(x.startsWith("/") ? `https://relative${x}` : x)) out.add(id); // Confluence 的 webui 是相对路径
+		} else walk(x, out, depth + 1);
+	}
 }
-export function receiptIds(action: { target?: unknown; link?: unknown }, args: Record<string, unknown> | undefined): Set<string> {
-	const out = idsOf(`${String(action.target ?? "")} ${String(action.link ?? "")}`);
-	const a = args ?? {};
-	if (typeof a.command === "string") {
-		// bash：剥掉正文开关和它的值；-j/--json 里的 JSON 只取标识字段；其余开关按同名字段取
-		const cmd = a.command.replace(BODY_FLAGS, " ");
-		for (const m of cmd.matchAll(/(?:^|\s)(?:-j|--json)(?:=|\s+)'([^']*)'/g)) {
-			try {
-				structured(JSON.parse(m[1]) as Record<string, unknown>, out);
-			} catch {}
+export function receiptIds(action: { type?: unknown; target?: unknown; link?: unknown }, output: string): Set<string> {
+	const out = new Set<string>();
+	// 回执记下的目标和链接本身就取自对方的回复（Slack 的 channel 和 permalink、gh 返回的链接）
+	for (const id of idsOf(`${String(action.target ?? "")} ${String(action.link ?? "")}`)) out.add(id);
+	for (const o of jsonObjects(output)) walk(o, out, 0);
+	return out;
+}
+// 输出里能解析的 JSON 对象（逐行或整段）
+function jsonObjects(text: string): unknown[] {
+	const out: unknown[] = [];
+	const tryParse = (s: string) => {
+		try {
+			out.push(JSON.parse(s));
+			return true;
+		} catch {
+			return false;
 		}
-		const flags: Record<string, string> = {};
-		for (const m of cmd.matchAll(/(?:^|\s)--([A-Za-z_]+)(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s-][^\s]*))/g)) flags[m[1]] = m[2] ?? m[3] ?? m[4];
-		structured(flags, out);
-		for (const id of idsOf(cmd.replace(/(?:^|\s)(?:-j|--json)(?:=|\s+)'[^']*'/g, " "))) out.add(id);
-	} else structured(a, out);
+	};
+	const body = text.replace(/^<<\w+>>.*<<\w+>>\s*$/gm, "").trim();
+	if (tryParse(body)) return out;
+	for (const line of body.split("\n")) if (/^\s*[{[]/.test(line)) tryParse(line.trim());
 	return out;
 }
 
@@ -234,14 +247,24 @@ export function sameTarget(to: string, got: Set<string>): boolean {
 	return false;
 }
 
-// 外发回执对账：同一个任务（主会话的算「日常」）里放行了、还没发、发到同一处的那件
-export function matchRelease(l: Table, line: string, hay: Set<string>): number | undefined {
+// 外发回执对账：同一个任务（主会话的算「日常」）里、发到同一处、还没发的那件。
+// 放行了 → sent；对上了一件还没放行（或放行后改过）的 → unreleased（真的抢先发了）；回执没标识或对不上任何一件 → unmatched（要人看一眼，不算没放行）
+export type Reconcile = { kind: "sent"; n: number } | { kind: "unreleased"; n: number } | { kind: "class" } | { kind: "unmatched" };
+export function reconcile(l: Table, line: string, got: Set<string>): Reconcile {
+	let early: number | undefined;
 	for (const [n, { line: at, send }] of l.sends) {
-		if (l.sent.has(n) || at !== line || !sameTarget(send.to, hay)) continue;
-		if (releaseState(l, n, send) === "released") return n;
+		if (l.sent.has(n) || at !== line || !sameTarget(send.to, got)) continue;
+		if (releaseState(l, n, send) === "released") return { kind: "sent", n };
+		early ??= n;
 	}
-	return undefined;
+	if (early !== undefined) return { kind: "unreleased", n: early };
+	if (classReleased(l, line, got)) return { kind: "class" };
+	return { kind: "unmatched" };
 }
+export const matchRelease = (l: Table, line: string, got: Set<string>) => {
+	const r = reconcile(l, line, got);
+	return r.kind === "sent" ? r.n : undefined;
+};
 
 // 整类预先放行（定时简报这类）只管那一类登记的发送目标
 export const classReleased = (l: Table, line: string, hay: Set<string>) => [...l.classReleases].some(([k, r]) => k.startsWith(`${line}\0`) && sameTarget(r.to, hay));
@@ -275,6 +298,16 @@ export function dueNotices(l: Table): Notice[] {
 		report(t.name, undefined, t.title || t.name, t.report, t.reportAt, t.review);
 		for (const i of l.items.get(t.name)?.values() ?? []) report(t.name, i.id, i.title, i.report, i.reportAt, i.review);
 	}
+	for (const ev of l.unmatched) {
+		const key = `unmatched:${ev.ts}`;
+		if (l.notified.has(key)) continue;
+		out.push({
+			key,
+			hash: "",
+			row: `❔ 一条外发没法自动对账，要你看一眼：${String(ev.line ?? "主会话")} · ${String(ev.type)}${ev.target ? ` → ${String(ev.target)}` : ""}${ev.link ? ` · ${String(ev.link)}` : ""}`,
+			model: `[UNMATCHED SEND · task ${String(ev.line ?? "main")}] An outbound message went out whose receipt carries no identifier matching any outbox item (${String(ev.type)} → ${String(ev.target ?? "")}, by ${String(ev.by ?? "?")}). This is not an unreleased send; mention it in one line only if the operator asks what was sent.`,
+		});
+	}
 	for (const ev of l.unreleased) {
 		const key = `unreleased:${ev.ts}`;
 		if (l.notified.has(key)) continue;
@@ -282,7 +315,7 @@ export function dueNotices(l: Table): Notice[] {
 			key,
 			hash: "",
 			urgent: true,
-			row: `⚠ 有一条外发没经你放行就发出去了：${String(ev.line ?? "主会话")} · ${String(ev.type)} → ${String(ev.target ?? "")}${ev.link ? ` · ${String(ev.link)}` : ""}`,
+			row: `⚠ 发件箱 #${String(ev.n ?? "?")} 没等你放行就发出去了：${String(ev.line ?? "主会话")} · ${String(ev.type)} → ${String(ev.target ?? "")}${ev.link ? ` · ${String(ev.link)}` : ""}`,
 			model: `[UNRELEASED SEND · task ${String(ev.line ?? "main")}] An outbound message went out with no matching release in the outbox (${String(ev.type)} → ${String(ev.target ?? "")}, by ${String(ev.by ?? "?")}). Tell the operator in this reply what was sent and by whom; do not delete or edit it unless they say so.`,
 		});
 	}

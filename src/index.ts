@@ -29,7 +29,8 @@ import { OFF_MESSAGE, isOn, setOn } from "./switch";
 import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, logError, isFinished, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
-import { decidedFor, dueReports, handoff, readReport, renderViews, reportMessage, since, snapshot, taskCard } from "./views";
+import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
+import { BLOCK_FORMAT, askFile, blockOf, classReleased, decidedError, dueNotices, isOutbound, matchRelease, readReport, writeAskFile } from "./pending";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
 
@@ -60,7 +61,7 @@ interface Ctx extends HarnessHost {
 }
 interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[] }
 const NEXT_MAX = 120; // 下一步只写一步；历史和证据放 source
-interface AskParams { action: "open" | "close" | "decide" | "move"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string }
+interface AskParams { action: "open" | "close" | "decide" | "move" | "send"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string; report?: string; to?: string; as?: string; check?: "pass" | "unfixed" | "none" | "dictated"; unfixed?: number; changes?: string; class?: string }
 // 登记提问缺了结构化字段：返回拒收原因（给模型看，英文），齐了返回 undefined
 export function askMissing(p: { background?: string; options?: AskOption[]; recommend?: string; why?: string }): string | undefined {
 	const gaps: string[] = [];
@@ -254,15 +255,20 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	};
 	const showStatus = (ctx: Ctx) => ctx.ui.setStatus?.(STATUS_KEY, isOn(session) ? status(ctx) : undefined);
 
-	// ---------- 审查通过的汇报：程序把汇报文件开头原样贴进主会话，主会话不改写 ----------
+	// ---------- 汇报和外发：登记了汇报就在会话里报一行（标未核对，核对结果到了再补一行），汇报本身不贴；没放行就发出的外发马上报 ----------
 	const deliverReports = () => {
 		const s = session;
 		if (!s || !isOn(s)) return;
 		const l = readTable();
 		if (l.lastInputSid && l.lastInputSid !== s && isOn(l.lastInputSid)) return; // 和外部消息一样：只交给最近发话的会话
-		for (const r of dueReports(l)) {
-			record({ sid: s, kind: "report_shown", line: r.task, ...(r.item ? { item: r.item } : {}), review_at: r.at });
-			pi.sendMessage({ customType: "dispatch-desk-report", content: reportMessage(r), display: true, attribution: "agent" }, { deliverAs: "nextTurn", triggerTurn: true });
+		if (!l.noticeFrom) {
+			record({ sid: s, kind: "notice", key: "start", hash: "" }); // 从现在起报；之前登记的汇报不补报
+			return;
+		}
+		for (const n of dueNotices(l)) {
+			// 先送再记：送出去了才算报过
+			pi.sendMessage({ customType: "dispatch-desk-report", content: `${n.row}\n${n.model}`, display: true, attribution: "agent" }, { deliverAs: n.urgent ? "steer" : "nextTurn", triggerTurn: true });
+			record({ sid: s, kind: "notice", key: n.key, hash: n.hash });
 		}
 	};
 
@@ -504,10 +510,24 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		for (const m of answers) {
 			const ask = l.asks.get(Number(m[1]));
 			if (!ask) continue;
-			record({ sid: session ?? "", kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${m[2]}`, n: ask.n });
+			record({ sid: session ?? "", kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${m[2]}`, n: ask.n, ...decisionVersion(ask, m[2]) });
 			record({ sid: session ?? "", kind: "ask_close", line: ask.line, n: ask.n, outcome: m[2], by: "operator" });
 			applyWatchApproval(ask, m[2], session ?? "");
 		}
+	};
+	// 拍板记下拍的是哪一版：「要你定」块的哈希和正文哈希；发件箱的「放行」记终稿哈希，「整类放行」记类别
+	const decisionVersion = (ask: Ask, answer: string): Record<string, string> => {
+		const out: Record<string, string> = {};
+		if (ask.report) {
+			const { block } = blockOf(ask.report);
+			if (block) Object.assign(out, { report: ask.report, block_hash: block.hash, body_hash: block.bodyHash });
+		}
+		if (ask.send && /放行|^发$|可以|同意|ok|yes/i.test(answer.trim())) {
+			const now = readReport(ask.send.path);
+			if (now) out.release_hash = now.hash;
+			if (/整类/.test(answer) && ask.send.class) out.release_class = ask.send.class;
+		}
+		return out;
 	};
 	pi.on("input", async (e: { text?: string }, ctx: Ctx) => {
 		if (isMain(ctx) && on(ctx)) await recordInput(String(e.text ?? ""), ctx);
@@ -708,7 +728,15 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		if (!actions.length) return; // 没有对方回的成功回执就不记
 		const by = isMain(ctx) ? "main" : (ctx.agent?.id ?? "subagent");
 		const line = by === "main" ? undefined : taskOfAgent(readTable(), by.split(".")[0])?.name;
-		for (const action of actions) record({ sid: s, kind: "action", line, ...action, by });
+		for (const action of actions) {
+			record({ sid: s, kind: "action", line, ...action, by });
+			if (!isOutbound(action)) continue;
+			// 外发对账：放行过的那件记成已发；对不上任何放行的，记下来由程序马上报给用户（只报，不拦）
+			const l = readTable();
+			const n = matchRelease(l, line);
+			if (n !== undefined) record({ sid: s, kind: "sent", line, n, link: action.link });
+			else if (!(line && classReleased(l, line))) record({ sid: s, kind: "unreleased", line, ...action, by });
+		}
 	});
 
 	// ---------- 任务表工具（调度器模式关着时报错） ----------
@@ -879,6 +907,15 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const l = readTable();
 			const { error, ...fix } = checkItemState(p, l.items.get(line)?.get(p.id));
 			if (error) throw new Error(error);
+			const was = l.items.get(line)?.get(p.id);
+			if (stateOf(fix.status ?? p.status ?? was?.status ?? "", fix.state ?? p.state ?? (p.status === undefined ? was?.state : undefined)) === "等你") {
+				// 等你 = 要用户定或动手：汇报文件开头要有「要你定」或「要你做」块，卡片只显示块里的问题
+				const report = p.report ?? was?.report;
+				const { block, error: bad } = blockOf(report);
+				if (!block) throw new Error(`state 等你 needs a report file whose head says what the operator must decide or do: ${bad}.\n${BLOCK_FORMAT}`);
+				const again = block.kind === "decide" ? decidedError(l, block) : undefined;
+				if (again) throw new Error(again);
+			}
 			if (p.after_add?.length) {
 				const error = afterError(l, line, p.id, p.after_add);
 				if (error) throw new Error(error);
@@ -897,13 +934,37 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		},
 	};
 
+	// 发件箱：登记终稿（程序算哈希）、发到哪、以谁的名义、事实核对结果；登记成一个提问，用户答「N 放行」才算放行
+	const registerSend = (p: AskParams, s: string, line: string, before: Table, item: string | undefined, ctx: Ctx) => {
+		const path = p.report?.trim();
+		const gaps = [!path && "report (the final draft file)", !p.to?.trim() && "to", !p.as?.trim() && "as", !p.check && "check"].filter(Boolean);
+		if (gaps.length) throw new Error(`send refused, missing: ${gaps.join(", ")}`);
+		const draft = readReport(path as string);
+		if (!draft) throw new Error(`cannot read ${path}`);
+		if (p.check === "unfixed" && !(p.unfixed && p.unfixed > 0)) throw new Error("check=unfixed needs unfixed (how many defects are left)");
+		if (p.check !== "dictated" && p.check !== "none" && !p.changes?.trim()) throw new Error("changes is required: one line on what you changed after the cold read (「没改」 if nothing)");
+		const blocker = askBlocker(before, line);
+		if (blocker) throw new Error(blocker);
+		// 同一份终稿已经登记、还没发：不重复登记
+		for (const [n, x] of before.sends) if (!before.sent.has(n) && x.send.path === path && x.send.hash === draft.hash) return { content: [{ type: "text", text: `already in the outbox as ${n}` }] };
+		const n = before.lastAsk + 1;
+		const send = { to: p.to!.trim(), as: p.as!.trim(), path: path as string, hash: draft.hash, check: p.check!, ...(p.unfixed ? { unfixed: p.unfixed } : {}), ...(p.changes?.trim() ? { changes: p.changes.trim() } : {}), ...(p.class?.trim() ? { class: p.class.trim() } : {}) };
+		const options = [
+			{ option: "放行", consequence: "按这一版终稿发出；终稿再改要重新放行" },
+			...(send.class ? [{ option: "整类放行", consequence: `以后「${send.class}」这一类不再逐条等你放行` }] : []),
+			{ option: "不发", consequence: "不发，负责 agent 按你的话改或作罢" },
+		];
+		record({ sid: s, kind: "ask", line, n, text: p.text?.trim() || `发给 ${send.to}（以 ${send.as} 的名义）`, options, recommend: "放行", why: "终稿和核对结果见卡片", report: send.path, send, ...(item ? { item } : {}) }, ctx);
+		return { content: [{ type: "text", text: `outbox number ${n}. Do not send until the operator releases ${n}; the program records the release against this exact draft (any edit needs a new release).` }] };
+	};
+
 	const askTool = {
 		name: "tasktable_ask",
 		label: "Task table ask",
 		description:
 			"Questions and decisions for the operator. action=open registers a question and returns its number (use that number when asking); it needs checked, background, options (each with its consequence) and recommend with why, and is refused without them. The program shows open questions as cards above the operator's input box, built from these fields, so each must make sense on its own without this conversation. It returns what is already decided for that task so you can withdraw a question that is already answered. action=move changes where an unanswered question is attached; pass n, the target task if changing it, and item if changing or clearing the attachment. Closed tasks cannot receive questions. action=close closes a question that became moot. action=decide records a decision the operator stated in prose; pass n when it answers an open question, which also closes it. Replies made only of numbered answers like '1 做 2 不做' are recorded automatically; do not record them again.",
 		parameters: z.object({
-			action: z.enum(["open", "close", "decide", "move"]),
+			action: z.enum(["open", "close", "decide", "move", "send"]),
 			task: z.string().optional().describe(`Task name; open defaults to ${GENERAL}. For move, the target task; omit to keep the current task.`),
 			item: z.string().optional().describe("open or move: id of the item in the target task that this question is about (e.g. T10), so the board counts them as one. For move, use an empty string to clear the item or omit it to keep the current item id."),
 			text: z.string().optional().describe("open: the question, answerable in 1-2 words. decide: the decision in the operator's terms."),
@@ -914,6 +975,13 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			why: z.string().optional().describe("open: why you recommend it, one sentence."),
 			n: z.number().optional().describe("close or move: number of an open question. decide: the question this decision answers, if any."),
 			outcome: z.string().optional().describe("close: answer or why it is moot."),
+			report: z.string().optional().describe("open: a report file that already opens with the 「要你定」 block (then options/recommend/why come from the block). send: the final draft file, exactly what will be sent."),
+			to: z.string().optional().describe("send: where it goes (channel, thread link, PR, ticket, person)."),
+			as: z.string().optional().describe("send: whose name it goes out under (the operator, a bot, ...)."),
+			check: z.enum(["pass", "unfixed", "none", "dictated"]).optional().describe("send: the one cold-read fact check of the final draft: pass = no defects left; unfixed = defects you did not fix (give unfixed); none = not done; dictated = the operator dictated the text himself, no check needed."),
+			unfixed: z.number().optional().describe("send with check=unfixed: how many defects are left unfixed (list them in the draft file's notes)."),
+			changes: z.string().optional().describe("send: what you changed after the cold read, one line."),
+			class: z.string().optional().describe("send: a recurring kind of message (e.g. daily summary) the operator may release as a whole class."),
 		}),
 		async execute(_id: string, p: AskParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);
@@ -941,14 +1009,24 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				record({ sid: s, kind: "ask_move", line, n: p.n, ...(item === undefined ? {} : { item }) }, ctx);
 				return { content: [{ type: "text", text: `moved question ${p.n} to ${line}${item ? `/${item}` : ""}` }] };
 			}
+			if (p.action === "send") return registerSend(p, s, line, before, item, ctx);
 			if (!p.text) throw new Error("text is required");
 			if (p.action === "open") {
 				if (!p.checked?.trim()) throw new Error(`checked is required: say where you looked for an existing answer and what you found.\n${decidedFor(before, line, 0)}`);
-				const missing = askMissing(p);
-				if (missing) throw new Error(missing);
 				const n = before.lastAsk + 1;
-				const options = (p.options ?? []).map(o => ({ option: o.option.trim(), consequence: o.consequence.trim() }));
-				record({ sid: s, kind: "ask", line, n, text: p.text, checked: p.checked, background: p.background?.trim(), options, recommend: p.recommend?.trim(), why: p.why?.trim(), ...(item ? { item } : {}) }, ctx);
+				// 卡片和面板只从汇报文件开头的「要你定」块读：给了现成的汇报就校验它，只给了字段就由程序写成 lines/<任务>/asks/<编号>.md
+				let report = p.report?.trim();
+				if (!report) {
+					const missing = askMissing(p);
+					if (missing) throw new Error(missing);
+					report = askFile(line, n);
+					writeAskFile(report, { text: p.text, background: p.background?.trim(), options: (p.options ?? []).map(o => ({ option: o.option.trim(), consequence: o.consequence.trim() })), recommend: p.recommend?.trim(), why: p.why?.trim() });
+				}
+				const { block, error: bad } = blockOf(report);
+				if (!block || block.kind !== "decide") throw new Error(`question refused: ${bad ?? "the report opens with 「要你做」; a question needs 「要你定」"}.\n${BLOCK_FORMAT}`);
+				const again = decidedError(before, block);
+				if (again) throw new Error(again);
+				record({ sid: s, kind: "ask", line, n, text: block.question, checked: p.checked, background: p.background?.trim(), options: block.options, recommend: block.recommend, why: block.why, report, ...(item ? { item } : {}) }, ctx);
 				const decided = decidedFor(readTable(), line, n);
 				let hint = "";
 				if (!item) for (const i of items?.values() ?? []) {
@@ -958,7 +1036,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				}
 				return { content: [{ type: "text", text: `question number ${n}${decided ? `\n${decided}\nIf one of these already answers it, close ${n} now (action=close) instead of asking.` : ""}${hint}` }] };
 			}
-			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }) }, ctx);
+			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }), ...(ask && !ask.send ? decisionVersion(ask, "") : {}) }, ctx);
 			if (ask) record({ sid: s, kind: "ask_close", line, n: ask.n, outcome: p.text, by: "operator" });
 			return { content: [{ type: "text", text: "decision recorded" }] };
 		},

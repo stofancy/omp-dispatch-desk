@@ -248,49 +248,6 @@ function failedReviews(l: Table, t: Task): string[] {
 	return out;
 }
 
-// 汇报文件：相对路径按数据目录算；读不到返回 undefined
-export const reportPath = (path: string) => (isAbsolute(path) ? path : join(HOME, path));
-export function readReport(path: string): { text: string; hash: string } | undefined {
-	try {
-		const text = readFileSync(reportPath(path), "utf8");
-		return { text, hash: createHash("sha256").update(text).digest("hex") };
-	} catch {
-		return undefined;
-	}
-}
-
-// 审查通过、还没贴给用户的汇报：通过时记下的路径和内容哈希要和现在一致（通过后改了文件或换了路径，就等新的审查，不贴）
-export interface DueReport { task: string; item?: string; path: string; by: string; at: string; text: string }
-export function dueReports(l: Table): DueReport[] {
-	const out: DueReport[] = [];
-	const check = (task: string, item: string | undefined, current: string | undefined, r: Review | undefined, shown: string | undefined) => {
-		if (!current || r?.verdict !== "pass" || !r.report || !r.reportHash || shown === r.at || r.report !== current) return;
-		const now = readReport(current);
-		if (now?.hash === r.reportHash) out.push({ task, ...(item ? { item } : {}), path: current, by: r.by, at: r.at, text: now.text });
-	};
-	for (const t of l.tasks.values()) {
-		check(t.name, undefined, t.report, t.review, t.reportShown);
-		for (const i of l.items.get(t.name)?.values() ?? []) check(t.name, i.id, i.report, i.review, i.reportShown);
-	}
-	return out;
-}
-
-export const REPORT_HEAD_LINES = 12;
-// 汇报开头：用审查通过的那一版内容，跳过开头的空行，取前 12 行，原样不改
-export function reportMessage(r: DueReport): string {
-	const lines = r.text.split("\n");
-	const start = lines.findIndex(s => s.trim());
-	const head = start < 0 ? "（汇报文件是空的）" : lines.slice(start, start + REPORT_HEAD_LINES).join("\n").trimEnd();
-	const what = `${r.task}${r.item ? ` / ${r.item}` : ""}`;
-	return [
-		`[REPORT · task ${what} · review passed by ${r.by}] Delivered by the program, verbatim: the first ${REPORT_HEAD_LINES} lines of the owner's report. The operator already sees it on screen. Do not rewrite, summarise or repeat it; add at most one line of your own starting with 「主会话：」 (your judgement, a conflict with a recorded decision, or what it means for other tasks).`,
-		"────",
-		head,
-		"────",
-		`全文：${reportPath(r.path)}`,
-	].join("\n");
-}
-
 // 交接包：原来的负责 agent 会话没了（文件被删、换了主会话），只能新派时注入给新的那个。
 // 任务卡已经在前面；这里补这个任务已定的事、最近 30 条动作，并指明原来那个的记录在哪（还读得到就先读它最后一次交回）
 export function handoff(t: Task, l: Table, now: string): string {

@@ -160,7 +160,7 @@ toolTest("取消任务前必须关掉或改挂没答的提问", `
 toolTest("提问改挂后归到新任务及指定事项，无效事项号会列出已有事项", `
 	await create();
 	await create("B");
-	await update({ task: "B", id: "T2", title: "核对结果", state: "等你" });
+	await update({ task: "B", id: "T2", title: "核对结果", state: "进行中" });
 	await open();
 	await assert.rejects(ask({ action: "move", n: 1, task: "B", item: "T9" }), /B has no item T9; items: T2/);
 	await ask({ action: "move", n: 1, task: "B", item: "T2" });
@@ -181,7 +181,7 @@ toolTest("已关闭任务不能再开提问或接收改挂", `
 `);
 
 toolTest("任务有未关事项时，开提问未指明事项才提示补挂", `
-	await update({ task: "A", id: "T1", title: "核对结果", state: "等你" });
+	await update({ task: "A", id: "T1", title: "核对结果", state: "进行中" });
 	const unlinked = await open();
 	assert.match(unlinked.content[0].text, /action=move n=1 item=<item id>/);
 	await assert.rejects(open({ item: "T9" }), /A has no item T9; items: T1/);

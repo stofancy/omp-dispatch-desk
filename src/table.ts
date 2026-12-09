@@ -15,10 +15,11 @@ export interface OutputChange { add?: Output[]; remove?: string[] }
 // 事项的固定状态；status 是可选的补充说明，写成「状态（说明）」。搁置 = 有意放着、不在等谁；不归我们 = 别人在跟，我们不做（关闭，不用审查）
 export const STATES = ["进行中", "等你", "等别人", "卡住", "待审查", "搁置", "完成", "取消", "不归我们"] as const;
 export type State = (typeof STATES)[number];
-export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; waiting_who?: string[]; after?: string[]; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; review?: Review; report?: string; reportShown?: string }
+export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; waiting_who?: string[]; after?: string[]; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; review?: Review; report?: string; reportAt?: string } // reportAt：登记汇报文件的时间
 // 提问的结构化字段：背景（读者不看会话也懂）、选项（每项带后果）、推荐和理由。旧数据没有，只有问题本身
 export interface AskOption { option: string; consequence: string }
-export interface Ask { n: number; line: string; text: string; opened: string; item?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; watchPending?: { task: string; entries: string[] } }
+export interface Ask { n: number; line: string; text: string; opened: string; item?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; watchPending?: { task: string; entries: string[] }; report?: string; send?: Send } // report：这件事的汇报文件（开头是「要你定」块）；send：发件箱里的一件
+export interface Send { to: string; as: string; path: string; hash: string; check: "pass" | "unfixed" | "none" | "dictated"; unfixed?: number; changes?: string; class?: string }
 export interface Correction extends Ask { rule?: string; ask?: number } // ask：规则提议登记成的那个提问的编号
 export interface Task {
 	name: string;
@@ -33,10 +34,9 @@ export interface Task {
 	after: string[];
 	closedAt?: string;
 	reopens?: number;
-	review?: Review; // 最近一次审查的结论：没有通过的审查，任务记不成「完成」
-	reopened?: boolean; // 记成完成之后又打开过：再完成要整个任务重新审，事项各自审过不算
+	review?: Review; // 最近一次审查的结论：只显示，不拦记完成
 	report?: string; // 负责 agent 登记的汇报文件（整个任务的）：审查通过后程序把开头贴给用户
-	reportShown?: string; // 程序贴过的那次通过审查的时间：同一次通过只贴一次
+	reportAt?: string; // 登记汇报文件的时间
 }
 export interface Table {
 	tasks: Map<string, Task>;
@@ -51,6 +51,16 @@ export interface Table {
 	lastInput?: string; // 用户最近一次发话的时间
 	lastInputSid?: string; // 那次发话所在的会话：开着几个会话时，外部消息只交给它
 	lastReply?: string; // 最近一次给用户最终回复的时间：「离开多久」从发话和回复里较晚的那个算
+	decidedBlocks: Map<string, { ts: string; n?: number; text: string }>; // 拍过板的「要你定」块哈希 → 那次决定
+	decidedBodies: Map<string, { blockHash: string; bodyHash: string }>; // 汇报文件 → 最近一次拍板时块和正文的哈希
+	releases: Map<number, { at: string; hash: string }>; // 发件箱编号 → 用户放行时终稿的哈希
+	classReleases: Map<string, string>; // 「任务\0类别」→ 用户整类预先放行的时间（定时简报、每日刷新）
+	reportsRead: Map<string, string>; // 汇报文件 → 用户在面板里看过时内容的哈希
+	notified: Map<string, string>; // 待定或汇报的键 → 程序在会话里报过一行时的内容哈希：同一版只报一次
+	sent: Set<number>; // 发件箱里已经发出去的编号（对上了一次外发回执）
+	sends: Map<number, { line: string; send: Send }>; // 发件箱登记过的每一件（提问关了也留着：放行、发出要对账）
+	unreleased: Ev[]; // 外发回执对不上任何已放行的发件：要马上报给用户
+	noticeFrom?: string; // 程序从这时起在会话里报新汇报；之前登记的汇报不补报
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
 }
 
@@ -141,7 +151,7 @@ export const EVENTS = join(TASKS, "events.jsonl");
 let cache: { key: string; table: Table } | undefined;
 
 export function foldEvents(rawLines: Iterable<string>): Table {
-	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], unrecorded: new Map() };
+	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sent: new Set(), sends: new Map(), unreleased: [], unrecorded: new Map() };
 	for (const raw of rawLines) {
 		if (!raw.trim()) continue;
 		try {
@@ -199,6 +209,8 @@ export function askFromEvent(ev: Ev, line: string): Ask {
 		...(typeof ev.recommend === "string" ? { recommend: ev.recommend } : {}),
 		...(typeof ev.why === "string" ? { why: ev.why } : {}),
 		...(Array.isArray(ev.watch_pending) && ev.watch_pending.length ? { watchPending: { task: line, entries: strings(ev.watch_pending) } } : {}),
+		...(typeof ev.report === "string" && ev.report ? { report: ev.report } : {}),
+		...(ev.send && typeof ev.send === "object" ? { send: ev.send as Send } : {}),
 	};
 }
 
@@ -221,10 +233,10 @@ function fold(l: Table, ev: Ev): void {
 				const v = ev[key];
 				if (typeof v === "string") t[field] = v;
 			}
+			if (typeof ev.report === "string") t.reportAt = ev.ts;
 			const done = isDone(t.status);
 			if (wasDone && !done) {
-				t.review = undefined; // 重新打开的任务：之前的审查不算数，再完成要重新审
-				t.reopened = true;
+				t.review = undefined; // 重新打开的任务：之前的审查结论不再显示
 				delete t.closedAt;
 				t.reopens = (t.reopens ?? 0) + 1;
 			} else if (!wasDone && done) t.closedAt = ev.ts;
@@ -254,6 +266,7 @@ function fold(l: Table, ev: Ev): void {
 				const v = ev[f];
 				if (typeof v === "string") next[f] = v;
 			}
+			if (typeof ev.report === "string") next.reportAt = ev.ts;
 			if (ev.artifacts_add !== undefined || ev.artifacts_remove !== undefined) {
 				const gone = new Set(strings(ev.artifacts_remove));
 				next.artifacts = [...new Set([...(next.artifacts ?? []), ...strings(ev.artifacts_add)])].filter(a => !gone.has(a));
@@ -272,6 +285,7 @@ function fold(l: Table, ev: Ev): void {
 			const ask = askFromEvent(ev, line);
 			l.asks.set(ask.n, ask);
 			l.lastAsk = Math.max(l.lastAsk, ask.n);
+			if (ask.send) l.sends.set(ask.n, { line, send: ask.send });
 			break;
 		}
 		case "ask_move": {
@@ -287,6 +301,12 @@ function fold(l: Table, ev: Ev): void {
 		}
 		case "decision":
 			l.decisions.push(ev);
+			if (typeof ev.block_hash === "string") l.decidedBlocks.set(ev.block_hash, { ts: ev.ts, ...(typeof ev.n === "number" ? { n: ev.n } : {}), text: String(ev.text ?? "") });
+			if (typeof ev.report === "string" && typeof ev.block_hash === "string" && typeof ev.body_hash === "string") l.decidedBodies.set(ev.report, { blockHash: ev.block_hash, bodyHash: ev.body_hash });
+			if (typeof ev.release_hash === "string" && typeof ev.n === "number") l.releases.set(ev.n, { at: ev.ts, hash: ev.release_hash });
+			if (typeof ev.release_class === "string") l.classReleases.set(`${line}\0${ev.release_class}`, ev.ts);
+			// 在面板里对「等你」事项拍板：算答掉了，事项要再更新一次才重新等你
+			if (ev.by === "operator" && typeof ev.item === "string") l.answered.set(`${line}/${ev.item}`, ev.ts);
 			break;
 		case "input":
 			l.lastInput = ev.ts;
@@ -299,15 +319,20 @@ function fold(l: Table, ev: Ev): void {
 			l.corrections.set(Number(ev.n), { n: Number(ev.n), line, text: String(ev.text), opened: ev.ts, ...(typeof ev.rule === "string" ? { rule: ev.rule } : {}), ...(typeof ev.ask === "number" ? { ask: ev.ask } : {}) });
 			l.lastCorrection = Math.max(l.lastCorrection, Number(ev.n));
 			break;
-		case "report_shown": {
-			// 程序把汇报开头贴给了用户：记下贴的是哪一次通过的审查
-			const at = String(ev.review_at ?? "");
-			if (typeof ev.item === "string" && ev.item) {
-				const item = l.items.get(line)?.get(ev.item);
-				if (item) item.reportShown = at;
-			} else taskOf(l, line).reportShown = at;
+		case "notice":
+			l.noticeFrom ??= ev.ts;
+			if (typeof ev.key === "string") l.notified.set(ev.key, String(ev.hash ?? ""));
 			break;
-		}
+		case "sent":
+			l.sent.add(Number(ev.n));
+			break;
+		case "unreleased":
+			l.unreleased.push(ev);
+			break;
+		case "report_read":
+			// 用户在面板里看过这份汇报：记下当时内容的哈希，之后改了又算没看过
+			if (typeof ev.path === "string" && typeof ev.hash === "string") l.reportsRead.set(ev.path, ev.hash);
+			break;
 		case "correction_close":
 			l.corrections.delete(Number(ev.n));
 			break;

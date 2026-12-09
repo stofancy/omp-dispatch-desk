@@ -1,0 +1,86 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openPrs, stats, unattachedPrs } from "./derive";
+import { type PrStatus, githubKey, adoKey, pendingPrs, planWatching, prBlocker, prRefs, readPrStatus, taskPrs } from "./prs";
+import { foldEvents } from "./table";
+
+const fixture = (...events: [kind: string, line: string, fields?: Record<string, unknown>][]) => foldEvents(events.map(([kind, line, fields], n) => JSON.stringify({ ts: new Date(Date.UTC(2026, 11, 3, 12, 0, n)).toISOString(), sid: "s", kind, line, ...fields })));
+const GH = "https://github.com/o/r/pull/7";
+const ADO = "https://dev.azure.com/serko/My%20Proj/_git/repo/pullrequest/77700";
+const status = (entries: Record<string, PrStatus>) => new Map(Object.entries(entries));
+
+test("prRefs：文字里的 GitHub 和 ADO PR 链接都认出，锚点、紧跟的标点和另一个链接不影响，同一个 PR 只算一次", () => {
+	const refs = prRefs(`见 ${GH}#issuecomment-1；${ADO}；https://github.com/O/R/pull/7/files 和 https://github.com/o/r/issues/9`);
+	expect(refs.map(r => r.key)).toEqual([githubKey("o/r", 7), adoKey("serko", "My Proj", "repo", 77700)]);
+	expect(refs[1].key).toBe("ado:serko/my proj/repo#77700");
+});
+
+test("taskPrs：watch、产出、事项的 pr/source/产物都算；不归我们的事项不算", () => {
+	const l = fixture(
+		["task", "A", { agent: "A", done_when: "x", watch_add: ["https://github.com/o/r/pull/1"], output_add: [{ kind: "PR", title: "修复", ref: "https://github.com/o/r/pull/2" }] }],
+		["item", "A", { id: "T1", state: "进行中", pr: "https://github.com/o/r/pull/3", source: "另见 https://github.com/o/r/pull/4" }],
+		["item", "A", { id: "T2", state: "完成", artifacts_add: ["https://github.com/o/r/pull/5"] }],
+		["item", "A", { id: "T3", state: "不归我们", waiting_on: "别的任务", pr: "https://github.com/o/r/pull/6" }],
+	);
+	const prs = taskPrs(l, "A");
+	expect(prs.map(p => [p.number, p.from])).toEqual([[1, ["watch"]], [2, ["产出"]], [3, ["T1"]], [4, ["T1"]], [5, ["T2"]]]);
+	expect(taskPrs(l, "A", { watch: [], outputs: [] }).map(p => p.number)).toEqual([3, 4, 5]);
+});
+
+test("pendingPrs：缓存已是合并/关闭的放过；其余现查，读不到按缓存；有意不合的照样拦", () => {
+	const l = fixture(["task", "A", { agent: "A", done_when: "x", watch_add: ["https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2", "https://github.com/o/r/pull/3", "https://github.com/o/r/pull/4"] }]);
+	const prs = taskPrs(l, "A");
+	const st = status({ [githubKey("o/r", 1)]: { state: "merged" }, [githubKey("o/r", 2)]: { state: "open" }, [githubKey("o/r", 3)]: { state: "open" } });
+	const asked: number[] = [];
+	const pending = pendingPrs(prs, st, p => (asked.push(p.number), p.number === 3 ? "merged" : undefined));
+	expect(asked).toEqual([2, 3, 4]);
+	expect(pending.map(p => [p.pr.number, p.state])).toEqual([[2, "open"], [4, undefined]]);
+	const msg = prBlocker("A", "取消", pending)!;
+	expect(msg).toContain("cannot close as 取消");
+	expect(msg).toContain("https://github.com/o/r/pull/2 (open; attached via watch)");
+	expect(msg).toContain("https://github.com/o/r/pull/4 (state unreadable");
+	expect(prBlocker("A", "完成", [])).toBeUndefined();
+});
+
+test("planWatching：未完成任务照旧；已关闭任务挂着、缓存不是终态的 PR 也交给轮询", () => {
+	const l = fixture(
+		["task", "Open", { agent: "O", done_when: "x", watch_add: ["https://x.slack.com/archives/C1/p1700000000000100"] }],
+		["task", "Shut", { agent: "S", done_when: "x" }], ["item", "Shut", { id: "T1", state: "完成", pr: "https://github.com/o/r/pull/8 和 https://github.com/o/r/pull/9" }], ["task", "Shut", { status: "完成" }],
+	);
+	const open = [{ name: "Open", watch: ["https://x.slack.com/archives/C1/p1700000000000100"] }];
+	const plan = planWatching(l, open, status({ [githubKey("o/r", 9)]: { state: "merged" } }));
+	expect(plan).toEqual([...open, { name: "Shut", watch: ["https://github.com/o/r/pull/8"] }]);
+});
+
+test("看板：已关任务的未合并 PR、只在 watch 里没人追的 PR、没挂任务的自己的 PR 进需要整理；只在 watch 里且两天没动静的算催办到期", () => {
+	const l = fixture(
+		["task", "A", { agent: "A", done_when: "x", watch_add: [GH] }],
+		["task", "B", { agent: "B", done_when: "x" }], ["item", "B", { id: "T1", state: "完成", pr: "https://github.com/o/r/pull/8" }], ["task", "B", { status: "取消" }],
+	);
+	const st = status({
+		[githubKey("o/r", 7)]: { state: "open", updated: "2026-12-01T00:00:00Z" },
+		[githubKey("o/r", 8)]: { state: "open", updated: "2026-12-03T00:00:00Z" },
+		[githubKey("o/r", 10)]: { state: "open", mine: true, url: "https://github.com/o/r/pull/10" },
+		[githubKey("o/r", 11)]: { state: "open", mine: false, url: "https://github.com/o/r/pull/11" },
+	});
+	expect(openPrs(l, st, "2026-12-03").map(p => [p.task, p.url, p.closed, p.due])).toEqual([["A", GH, false, true], ["B", "https://github.com/o/r/pull/8", true, false]]);
+	expect(unattachedPrs(l, st)).toEqual(["https://github.com/o/r/pull/10"]);
+	const s = stats(l, "2026-12-03", "", st);
+	expect(s.chase).toContainEqual({ task: "A", id: GH });
+	const odd = s.odd.map(o => `${o.task}:${o.text}`);
+	expect(odd.some(t => t.startsWith("B:任务已关闭，但挂着的 PR 还没合并"))).toBe(true);
+	expect(odd.some(t => t.startsWith("A:PR 只登记在 watch"))).toBe(true);
+	expect(odd.some(t => t.startsWith("日常:PR 没挂任何任务：https://github.com/o/r/pull/10"))).toBe(true);
+});
+
+test("readPrStatus：只收形状对的条目，文件坏了或没有返回空", () => {
+	const dir = mkdtempSync(join(tmpdir(), "prs-"));
+	const f = join(dir, "pr.json");
+	writeFileSync(f, JSON.stringify({ gh: {}, status: { a: { state: "open" }, b: { state: "weird" }, c: 3 } }));
+	expect([...readPrStatus(f).keys()]).toEqual(["a"]);
+	writeFileSync(f, "{");
+	expect(readPrStatus(f).size).toBe(0);
+	expect(readPrStatus(join(dir, "none.json")).size).toBe(0);
+});

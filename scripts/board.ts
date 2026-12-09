@@ -11,6 +11,7 @@ import { sources } from "../src/setup";
 import { type Sources, type Target, type WatchPlan, matchTask, observed, targetOf } from "../src/watch";
 import { type ItemHold, type Kind, ballOf, holdOfItem, holdOfTask, isClosedKind, itemIdle, kindOf, lacksOutput, liveTasks, stats, taskIdle } from "../src/derive";
 import { buildCostOverview } from "../src/cost";
+import { readPrStatus } from "../src/prs";
 
 export { type Kind, isClosedKind, kindOf } from "../src/derive";
 
@@ -273,7 +274,7 @@ export function buildBoard(lines: string[], day: string = today(), outputsSince 
 		if (!asks) asksByTask.set(a.line, asks = []);
 		asks.push(a);
 	}
-	const summary = stats(l, day, outputsSince);
+	const summary = stats(l, day, outputsSince, readPrStatus());
 	const mines = new Map(summary.you.tasks.map(g => [g.task, g]));
 	const live = new Set(liveTasks(l).map(t => t.name));
 	const names = new Set(live);

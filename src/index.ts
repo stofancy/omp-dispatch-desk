@@ -527,7 +527,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	const openPanel = async (ctx: Ctx) => {
 		if (!isMain(ctx) || !on(ctx)) return ctx.ui.notify("调度器模式没开：先 /调度", "warning");
 		if (!ctx.ui.custom) return ctx.ui.notify("这个 omp 版本不支持自定义面板", "warning");
-		const { jsx } = (await import("@oh-my-pi/pi-tui")) as unknown as { jsx(type: string, props: Record<string, unknown>): unknown };
+		const { jsx, signal } = (await import("@oh-my-pi/pi-tui")) as unknown as { jsx(type: string, props: Record<string, unknown>): unknown; signal<T>(v: T): { (): T; update(f: (v: T) => T): void } };
+		const tick = signal(0);
 		let st: PanelState = { sel: 0, scroll: 0, full: false };
 		let painted: Painted | undefined;
 		let items = pendingList(readTable());
@@ -541,8 +542,12 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		markRead();
 		for (;;) {
 			const act = (await ctx.ui.custom((tui, _theme, _keys, done) => {
-				const redraw = () => (tui as { requestRender?(): void } | undefined)?.requestRender?.();
-				const height = () => (st.full ? (process.stdout.rows ?? 40) - 1 : Math.min(24, Math.max(12, Math.floor((process.stdout.rows ?? 40) * 0.6))));
+				// canvas 按信号重画：paint 里读 tick，状态变了就加一；有 requestRender 也一起调
+				const redraw = () => {
+					tick.update(n => n + 1);
+					(tui as { requestRender?(): void } | undefined)?.requestRender?.();
+				};
+				const height = () => (st.full ? (process.stdout.rows ?? 40) - 3 : Math.min(24, Math.max(12, Math.floor((process.stdout.rows ?? 40) * 0.6))));
 				const apply = (r: ReturnType<typeof keyAction> | Hit) => {
 					if (!r) return false;
 					const before = st.sel;
@@ -557,6 +562,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				};
 				return jsx("canvas", {
 					paint: (w: number) => {
+						tick();
 						const fresh = readTable().lastReply;
 						const extra = fresh && Date.parse(fresh) > seenAt ? "会话有新回复" : "";
 						painted = paintPanel(items, st, w, height(), extra);

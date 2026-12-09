@@ -6,11 +6,11 @@
 // - 每次请求末尾附规则（不写进会话历史，压缩丢不掉）：主会话收调度规则、常设约束和任务表摘要；任务的负责 agent 收常设约束、负责 agent 的规矩和任务卡；任务的审查者收常设约束、审查规则和任务卡；其他子代理只收常设约束。插件自带的规则和代码一起在进程启动时读，用户自己的规则文件每次现读。
 // - 外部消息：会话外的程序写进 inbox/new；每 5 秒认领一次，按任务登记的「要盯的外部输入」归到任务，合成一条消息叫醒主会话，由它交给负责 agent。
 // - 按层定模型：派出任务的负责 agent 时由程序指定模型（默认跟主会话一样）；它再派的帮手照 omp 自己的配置。
-// - 审查：任务要记成「完成」，任务表里得先有主会话另派的审查者记下的「通过」；事项记完成不拦，审不审由主会话按大小定。审查者在跑时，提醒负责 agent 先别把这份结果往外发。 挂着的 PR（watch、产出、事项的 pr/source/产物）没合并也没关时，完成、取消、不归我们都不收，有意不合的也不豁免；PR 轮询把每个 PR 的状态记进 state/pr.json，任务关了挂着的未合并 PR 照样轮询。
+// - 审查：主会话另派的审查者把结论记进任务表，只显示，不拦记完成。任务记完成只看机械条件：提问关了、事项关了、有正式产出。审查者在跑时，提醒负责 agent 先别把这份结果往外发。 挂着的 PR（watch、产出、事项的 pr/source/产物）没合并也没关时，完成、取消、不归我们都不收，有意不合的也不豁免；PR 轮询把每个 PR 的状态记进 state/pr.json，任务关了挂着的未合并 PR 照样轮询。
 // - 提问：登记提问时要写查过哪里，程序把这个任务已有的决定列给模型看。用户纠正后提议的规则也登记成提问。
 // - 看得见：每条回复上方画一行标头（回答、交出、交回、审查结果…），输入框上方固定显示等用户定的事、在跑的负责 agent、接收程序的故障、插件已更新待重启；状态栏数着接收程序拦下的无关消息。
 // - 不傻等：子代理写好了却被 omp 压着的交回由程序送达；子代理久未交回时叫醒主会话去看。
-// 远端写入自动记到任务表；给人看的视图里配上它之前用户最近的决定。除了审查那一条和挂着未合并 PR 的任务不许结束，不拦截任何操作。
+// 远端写入自动记到任务表；给人看的视图里配上它之前用户最近的决定。除了任务记完成的机械条件和挂着未合并 PR 的任务不许结束，不拦截任何操作。
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -26,7 +26,7 @@ import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow, readReviewing } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, logError, needsReview, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
+import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, logError, isFinished, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, dueReports, handoff, readReport, renderViews, reportMessage, since, snapshot, taskCard } from "./views";
@@ -754,7 +754,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		name: "tasktable_task",
 		label: "Task table task",
 		description:
-			"Create or update a task: its owner agent, goal, completion criteria, watched inputs, formal outputs and dependencies. Only the fields you pass are changed. A new task needs agent and done_when; after creating it, spawn the owner with the task tool using exactly that agent name, so agent://<name> is this task's owner. Watched Slack, Feishu and PR links are read by the receivers, and new activity there is routed to this task; the result of this call says which of the entries you added no receiver can observe. To set status to 完成, answer or close all open questions, close all items, register at least one formal output, and have a passing task review or passing reviews of all completed items. Before setting status to 取消 or 不归我们, close or move unanswered questions with tasktable_ask; items, outputs and reviews do not block cancellation. Any of 完成, 取消 and 不归我们 is refused while a PR attached to the task (in watch, outputs, or an item's pr/source/artifacts, except items marked 不归我们) is not yet merged or closed; there is no exemption for PRs deliberately left unmerged. Formal outputs can still be registered after closing the task.",
+			"Create or update a task: its owner agent, goal, completion criteria, watched inputs, formal outputs and dependencies. Only the fields you pass are changed. A new task needs agent and done_when; after creating it, spawn the owner with the task tool using exactly that agent name, so agent://<name> is this task's owner. Watched Slack, Feishu and PR links are read by the receivers, and new activity there is routed to this task; the result of this call says which of the entries you added no receiver can observe. To set status to 完成, answer or close all open questions, close all items, register at least one formal output. Reviews are not a condition: whether a result was checked is shown on the board, not enforced. Before setting status to 取消 or 不归我们, close or move unanswered questions with tasktable_ask; items, outputs and reviews do not block cancellation. Any of 完成, 取消 and 不归我们 is refused while a PR attached to the task (in watch, outputs, or an item's pr/source/artifacts, except items marked 不归我们) is not yet merged or closed; there is no exemption for PRs deliberately left unmerged. Formal outputs can still be registered after closing the task.",
 		parameters: z.object({
 			task: z.string().describe("Task name, e.g. a ticket key like PROJ-123 or a short name."),
 			agent: z.string().optional().describe("Owner agent name, CamelCase ASCII (e.g. Proj123); unique among open tasks."),
@@ -792,7 +792,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				if (kind === "结论" && ref !== undefined) throw new Error("output_add kind 结论 does not take ref; put the conclusion in title");
 			}
 			if (p.status && isDone(p.status)) {
-				const blocker = needsReview(p.status)
+				const blocker = isFinished(p.status)
 					? doneBlocker(l, task, agent, p.done_when, { add: p.output_add, remove: p.output_remove })
 					: closeBlocker(l, task);
 				if (blocker) throw new Error(blocker);
@@ -810,7 +810,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				if (prBlock) throw new Error(prBlock);
 				// 等待 gh / az 期间另一会话可能追加了事项、提问或新 PR：写入前重读任务表再核一次
 				const l2 = readTable();
-				const recheck = needsReview(p.status)
+				const recheck = isFinished(p.status)
 					? doneBlocker(l2, task, p.agent ?? l2.tasks.get(task)?.agent, p.done_when, { add: p.output_add, remove: p.output_remove })
 					: closeBlocker(l2, task);
 				if (recheck) throw new Error(recheck);
@@ -1023,7 +1023,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		name: "tasktable_review",
 		label: "Task table review",
 		description:
-			"Record the verdict of an independent review: of one item's result (pass item) or of the task as a whole (omit item). Only the reviewer the main session spawned for that task (a subagent named <owner agent>Review) can call it; the owner, its helpers and the main session cannot. A task can be closed as 完成 only with a passing review of the task as a whole, or when all its items are closed and every completed item has its own passing review. Marking an item 完成 is not gated.",
+			"Record the verdict of an independent review: of one item's result (pass item) or of the task as a whole (omit item). Only the reviewer the main session spawned for that task (a subagent named <owner agent>Review) can call it; the owner, its helpers and the main session cannot. The verdict is shown on the board and appended to the report; it does not gate closing the task.",
 		parameters: z.object({
 			task: z.string().describe("Task name, as on the task card."),
 			item: z.string().optional().describe("Item id inside the task (e.g. T6) when you reviewed one item's result; omit when you reviewed the task against its completion criteria."),

@@ -58,7 +58,7 @@ export const localDay = (date: string | Date) => (typeof date === "string" ? new
 export const today = () => localDay(new Date()); // YYYY-MM-DD，本地时区
 export const isDone = (s: string) => /^(完成|done|closed|已完成|取消|cancelled|merged|不归我们)/i.test(s.trim());
 // 记成这些状态要先有通过的审查；「取消」「不归我们」不用
-export const needsReview = (s: string) => isDone(s) && !/^(取消|cancelled|不归我们)/i.test(s.trim());
+export const isFinished = (s: string) => isDone(s) && !/^(取消|cancelled|不归我们)/i.test(s.trim());
 
 // 事项现在是哪个固定状态：结构化 state 优先；只有 status 的旧数据认开头的固定写法。认不出返回 undefined
 export function stateOf(status: string, state?: string): State | undefined {
@@ -380,30 +380,20 @@ export function taskOfReviewer(l: Table, id: string): Task | undefined {
 	return owner ? taskOfAgent(l, owner) : undefined;
 }
 
-const latest = (r?: Review) => (r ? `${r.verdict} by ${r.by}` : "none");
 
 export function taskAsks(l: Table, name: string): Ask[] {
 	return [...l.asks.values()].filter(a => a.line === name).sort((a, b) => a.n - b.n);
 }
 
+// 任务记完成的机械条件：提问关了、事项关了、有正式产出（PR 合并另查）。审查不再是条件，审过没审过只在看板上显示
 export function completionGate(l: Table, name: string) {
 	const t = l.tasks.get(name);
 	const asks = taskAsks(l, name).map(a => a.n);
 	const items: string[] = [];
-	let finished = 0, reviewed = 0;
-	for (const i of l.items.get(name)?.values() ?? []) {
-		if (!isDone(i.status)) items.push(i.id);
-		else if (needsReview(i.status)) {
-			finished++;
-			if (i.review?.verdict === "pass") reviewed++;
-		}
-	}
-	const reopened = t?.reopened ?? false;
-	const review: "" | "task" | "items" = t?.review?.verdict === "pass" ? "task" : !reopened && !items.length && finished > 0 && reviewed === finished ? "items" : "";
-	return { asks, items, outputs: t?.outputs.length ?? 0, review, reopened };
+	for (const i of l.items.get(name)?.values() ?? []) if (!isDone(i.status)) items.push(i.id);
+	return { asks, items, outputs: t?.outputs.length ?? 0 };
 }
 
-// 事项记成完成不拦：要不要审由主会话按事项大小定
 export function doneBlocker(l: Table, name: string, agent?: string, doneWhen?: string, change?: OutputChange): string | undefined {
 	const t = l.tasks.get(name);
 	const owner = agent || t?.agent;
@@ -414,8 +404,6 @@ export function doneBlocker(l: Table, name: string, agent?: string, doneWhen?: s
 	if (gate.items.length) missing.push(`open items: ${gate.items.join(", ")}`);
 	if (!(change ? changedOutputs(t?.outputs ?? [], change).length : gate.outputs)) missing.push("no formal output; register at least one with output_add");
 	if (missing.length) return `${name} cannot close as 完成: ${missing.join("; ")}.`;
-	if (gate.review) return undefined;
-	return `${name} has no passing review of the task as a whole (latest: ${latest(t?.review)}), and its items are not all closed with a passing review each${gate.reopened ? " (a reopened task needs a new review of the task as a whole)" : ""}. Spawn a reviewer with the task tool, name="${owner}Review" (add a number for a re-review, e.g. ${owner}Review2), and give it only where the result is. It records its verdict with tasktable_review.`;
 }
 
 export function closeBlocker(l: Table, name: string): string | undefined {

@@ -165,7 +165,7 @@ export interface BoardTask {
 	files: BoardFile[]; links: BoardLink[]; closed: boolean; daily: boolean; unrecorded?: { at: string; agent: string; handback: string };
 	live: boolean; ball: "you" | "us" | "them" | "none"; mine: { asks: number[]; items: string[]; n: number }; born: string; closedAt?: string; reopens: number; rounds: Rounds;
 	outputs: BoardOutput[]; lacksOutput: boolean; after: string[]; hold: string[]; idle: boolean; proc: ProcessArtifact[];
-	gate: { asks: number[]; items: string[]; outputs: number; review: "" | "task" | "items"; reopened: boolean };
+	gate: { asks: number[]; items: string[]; outputs: number };
 }
 // 事项的产物：artifacts 字段挂的，加上旧事项 source、next 里写到的数据目录文件（兼容旧写法，和挂的合成同一份，不另开入口）。
 // path 有值 = 看板能打开的任务材料；url = 外链；都没有 = 只显示原文（文件已不在或不在任务材料里）

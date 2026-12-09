@@ -376,14 +376,12 @@ function pageDone() {
 
 // ---------- 任务页 ----------
 function gate(t) {
-  const { asks, items, outputs, review, reopened } = t.gate;
-  const rv = review === "task" ? "整任务审查通过" : review === "items" ? "完成事项均已审过" : "";
+  const { asks, items, outputs } = t.gate;
   const c = (ok, yes, no) => `<span class="gi ${ok ? "ok" : "no"}">${ok ? g("done", "满足") : `<i class="g" title="还差">○</i>`}${ok ? yes : no}</span>`;
   return `<div class="gatebar"><span class="gl">完成条件</span>
     ${c(!asks.length, "提问已关", `${asks.length} 个提问未关`)}
     ${c(!items.length, "事项已关", `${items.length} 个事项未关`)}
-    ${c(outputs, `正式产出 ${outputs} 份`, "缺正式产出")}
-    ${c(!!rv, rv, reopened ? "重开后需重审" : "缺通过审查")}</div>`;
+    ${c(outputs, `正式产出 ${outputs} 份`, "缺正式产出")}</div>`;
 }
 
 const askLine = a => `<div data-scroll-ask="${a.n}" class="ask${a.state === "open" ? " open" : ""}"><b>${esc(a.text)}</b><span class="m">#${a.n}${a.item ? ` · ${esc(a.item)}` : ""} · ${a.state === "open" ? ago(a.opened) : hm(a.closed)}</span>${a.outcome ? `<div class="a">→ ${esc(a.outcome)}</div>` : ""}${a.state === "open" ? copyBtn(a) : ""}</div>`;

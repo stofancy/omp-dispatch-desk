@@ -164,9 +164,23 @@ export const isOutbound = (a: { type?: unknown; target?: unknown }) => {
 	return /^slack\.(postMessage|update|completeUploadExternal|scheduleMessage)$|^(pr|issue) (comment|review)$/.test(type);
 };
 
-// 登记的「发到哪」里的标识（频道 ID、链接、工单号、页面 ID）：至少 4 个字符的词，出现在回执或调用参数里才算发到了这里
-const idsOf = (to: string) => to.split(/[\s,，;；（）()<>「」]+/).map(s => s.replace(/^#/, "")).filter(s => s.length >= 4);
-export const sameTarget = (to: string, hay: string) => idsOf(to).some(id => hay.includes(id));
+// 发送目标的标识，只认标识不认普通词：Slack 频道/私信 ID（含 /archives/<ID>/ 链接里的）、Jira 键（整词）、
+// Confluence 页面、PR、工单的数字 ID（链接路径里的，或参数里的长数字）、去掉查询串的完整链接
+export function idsOf(s: string): Set<string> {
+	const out = new Set<string>();
+	for (const m of s.matchAll(/https?:\/\/[^\s"'<>)]+/g)) out.add(m[0].replace(/[?#].*$/, "").replace(/\/+$/, ""));
+	for (const m of s.matchAll(/(?<![A-Za-z0-9])[CDG](?=[A-Z0-9]*\d)[A-Z0-9]{6,}(?![A-Za-z0-9])/g)) out.add(m[0]);
+	for (const m of s.matchAll(/(?<![A-Za-z0-9-])[A-Z][A-Z0-9]+-\d+(?![\d-])/g)) out.add(m[0]);
+	for (const m of s.matchAll(/\/(?:pages|pull|pullrequest|pullrequests|issues|workitems|edit)\/(\d+)/g)) out.add(m[1]);
+	for (const m of s.matchAll(/(?<![\w.])\d{5,}(?![\w.])/g)) out.add(m[0]);
+	return out;
+}
+export function sameTarget(to: string, hay: string): boolean {
+	const want = idsOf(to);
+	if (!want.size) return false;
+	for (const id of idsOf(hay)) if (want.has(id)) return true;
+	return false;
+}
 
 // 外发回执对账：同一个任务（主会话的算「日常」）里放行了、还没发、发到同一处的那件
 export function matchRelease(l: Table, line: string, hay: string): number | undefined {

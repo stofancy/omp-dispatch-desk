@@ -31,7 +31,7 @@ import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
 import { type Hit, type PanelAction, type PanelState, type Painted, hitAt, keyAction, keyLabel, paintPanel } from "./panel";
-import { BLOCK_FORMAT, askFile, decisionVersion, pendingList, blockOf, classReleased, decidedError, dueNotices, isOutbound, matchRelease, readReport, writeAskFile } from "./pending";
+import { BLOCK_FORMAT, askFile, decisionVersion, idsOf, pendingList, blockOf, classReleased, decidedError, dueNotices, isOutbound, matchRelease, readReport, writeAskFile } from "./pending";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
 
@@ -806,7 +806,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			// 外发对账：放行过的那件记成已发；对不上任何放行的，记下来由程序马上报给用户（只报，不拦）
 			const l = readTable();
 			// 对账要对上发到哪：回执的目标、链接和这次调用的参数里要出现登记的 to 里的标识（频道 ID、链接、工单号）
-			const hay = `${action.target} ${action.link} ${JSON.stringify(call.args ?? {})}`;
+			// 只看目标、链接和参数里的标识字段，不看消息正文（正文里提到的频道、工单不算发到那里）
+			const { text: _t, body: _b, content: _c, comment: _m, markdown: _md, blocks: _bl, ...where } = (call.args ?? {}) as Record<string, unknown>;
+			const hay = `${action.target} ${action.link} ${JSON.stringify(where)}`;
 			const n = matchRelease(l, line ?? GENERAL, hay);
 			if (n !== undefined) record({ sid: s, kind: "sent", line, n, link: action.link });
 			else if (!classReleased(l, line ?? GENERAL, hay)) record({ sid: s, kind: "unreleased", line, ...action, by });
@@ -1013,6 +1015,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		const path = p.report?.trim();
 		const gaps = [!path && "report (the final draft file)", !p.to?.trim() && "to", !p.as?.trim() && "as", !p.check && "check"].filter(Boolean);
 		if (gaps.length) throw new Error(`send refused, missing: ${gaps.join(", ")}`);
+		if (!idsOf(p.to!).size) throw new Error("send refused: to has no identifier the program can match a receipt against. Give the Slack channel ID (C0123ABC) or thread link, the PR/page URL, or the ticket key (CNP-123)");
 		const draft = readReport(path as string);
 		if (!draft) throw new Error(`cannot read ${path}`);
 		if (p.check === "unfixed" && !(p.unfixed && p.unfixed > 0)) throw new Error("check=unfixed needs unfixed (how many defects are left)");

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classReleased, decidedError, decisionVersion, dueNotices, isOutbound, matchRelease, parseBlock, pendingList, writeAskFile } from "./pending";
+import { sameTarget, classReleased, decidedError, decisionVersion, dueNotices, isOutbound, matchRelease, parseBlock, pendingList, writeAskFile } from "./pending";
 import { foldEvents } from "./table";
 
 const at = (m: number) => new Date(Date.UTC(2026, 11, 10, 1, m)).toISOString();
@@ -135,4 +135,14 @@ test("汇报改了内容或重新登记，再报一次未核对；核对结果�
 	} finally {
 		rmSync(dir, { recursive: true });
 	}
+});
+
+test("发送目标按标识对：Slack 线程链接、Confluence 页面链接能对上；描述词和工单号前缀对不上", () => {
+	const hay = (target: string, link: string, args: Record<string, unknown>) => `${target} ${link} ${JSON.stringify(args)}`;
+	expect(sameTarget("https://serko.slack.com/archives/C0123ABC/p1700000000123456", hay("C0123ABC", "", { channel: "C0123ABC", thread_ts: "1700000000.123456" }))).toBe(true);
+	expect(sameTarget("https://serko.atlassian.net/wiki/spaces/CNP/pages/123456789/Title", hay("mcp__atlassian_updateconfluencecontent", "", { command: "mcp__atlassian_updateconfluencecontent c --pageId 123456789" }))).toBe(true);
+	expect(sameTarget("#init-b4b-tokenisation thread", hay("C0777XYZ", "", { channel: "C0777XYZ" }))).toBe(false);
+	expect(sameTarget("Andy 的私信", hay("D0999XYZ", "", { channel: "D0999XYZ" }))).toBe(false);
+	expect(sameTarget("CNP-116", hay("mcp__atlassian_addoreditjiraissuecomment", "", { command: "mcp__atlassian_addoreditjiraissuecomment c CNP-1165" }))).toBe(false);
+	expect(sameTarget("CNP-1165", hay("mcp__atlassian_addoreditjiraissuecomment", "", { command: "mcp__atlassian_addoreditjiraissuecomment c CNP-1165" }))).toBe(true);
 });

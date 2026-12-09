@@ -2,10 +2,10 @@
 // 三种：拍板（要你定：问题 + 选项 + 推荐）、动手（要你做：做什么 + 在哪 + 不做会怎样）、发件（发件箱：终稿 + 发到哪 + 事实核对，用户放行才发）。
 // 拍板和发件都登记成提问（有编号，「N 选项」就能答）；动手是记成「等你」的事项。
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { HOME } from "./paths";
-import { type AskOption, type Item, type Review, type Send, type Table, isDone, stateOf, writeAtomic } from "./table";
+import { type Ask, type AskOption, type Item, type Review, type Send, type Table, isDone, stateOf, writeAtomic } from "./table";
 
 export interface Block {
 	kind: "decide" | "do";
@@ -74,10 +74,12 @@ export function parseBlock(text: string): Block | { error: string } {
 		if (gaps.length) return { error: `「要你做」 block missing ${gaps.join(" and ")}` };
 		return { kind: "do", ...base, where: fields.在哪, ifNot: fields.不做会怎样 };
 	}
-	// 推荐：选项（理由）或「推荐：选项」+「理由：…」；也可以在选项前打 ★
-	const rec = /^(.+?)\s*[（(](.+)[）)]\s*$/.exec(fields.推荐 ?? "");
-	const recommend = (rec?.[1] ?? fields.推荐 ?? starred)?.trim();
-	const why = (rec?.[2] ?? fields.理由)?.trim();
+	// 推荐：「推荐：选项」+「理由：…」，或「推荐：选项（理由）」；也可以在选项前打 ★。
+	// 推荐整行本身就是一个选项（选项名带括号）时不拆
+	const named = fields.推荐?.trim();
+	const rec = named && !options.some(o => o.option === named) ? /^(.+?)\s*[（(]([^（）()]+)[）)]\s*$/.exec(named) : null;
+	const recommend = (rec?.[1] ?? named ?? starred)?.trim();
+	const why = (fields.理由 ?? rec?.[2])?.trim();
 	const gaps: string[] = [];
 	if (options.length < 2) gaps.push("at least two option lines 「- 选项 → 后果」");
 	if (!recommend) gaps.push("「推荐：选项（理由）」");
@@ -107,13 +109,13 @@ export function blockOf(path: string | undefined): { block?: Block; error?: stri
 	return "error" in b ? { error: b.error, text: r.text } : { block: b, text: r.text };
 }
 
-// 主会话用字段登记的提问：程序替它生成汇报文件（lines/<任务>/asks/<编号>.md）；负责 agent 事先写好了同名文件就用它的
+// 主会话用字段登记的提问：程序替它生成汇报文件（lines/<任务>/asks/<编号>.md），每次覆盖写（登记被拒后同一编号再登记，不会读到旧的）。
+// 负责 agent 自己写的汇报用 report 传，不放这里
 export function askFile(task: string, n: number): string {
 	return join("lines", task.replace(/[\\/:*?"<>|\s]+/g, "_"), "asks", `${n}.md`);
 }
 export function writeAskFile(path: string, p: { text: string; background?: string; options: AskOption[]; recommend?: string; why?: string; body?: string }): void {
-	if (existsSync(reportPath(path))) return;
-	const lines = [`要你定：${p.text}`, ...p.options.map(o => `- ${o.option} → ${o.consequence}`), `推荐：${p.recommend ?? ""}（${p.why ?? ""}）`, ""];
+	const lines = [`要你定：${p.text}`, ...p.options.map(o => `- ${o.option} → ${o.consequence}`), `推荐：${p.recommend ?? ""}`, `理由：${p.why ?? ""}`, ""];
 	if (p.background) lines.push(`背景：${p.background}`, "");
 	if (p.body) lines.push(p.body, "");
 	writeAtomic(reportPath(path), lines.join("\n"));
@@ -124,6 +126,23 @@ export function decidedError(l: Table, block: Block): string | undefined {
 	const d = l.decidedBlocks.get(block.hash);
 	if (!d) return undefined;
 	return `this exact 「要你定」 block was already decided${d.n ? ` as question ${d.n}` : ""} on ${d.ts.slice(0, 10)} (${d.text}). To ask something new, change the 「要你定」 block in the report.`;
+}
+
+// 拍板记下拍的是哪一版：「要你定」块的哈希和正文哈希；发件箱的「放行」记终稿哈希，「整类放行」记类别
+export function decisionVersion(ask: Ask, answer: string): Record<string, string> {
+	const out: Record<string, string> = {};
+	if (ask.report) {
+		const { block } = blockOf(ask.report);
+		if (block) Object.assign(out, { report: ask.report, block_hash: block.hash, body_hash: block.bodyHash });
+	}
+	const word = answer.trim();
+	// 只认整词：「不放行」「不同意」都不算放行
+	if (ask.send && (word === "放行" || word === "发" || (word === "整类放行" && ask.send.class))) {
+		const now = readReport(ask.send.path);
+		if (now) out.release_hash = now.hash;
+		if (word === "整类放行" && ask.send.class) Object.assign(out, { release_class: ask.send.class, release_to: ask.send.to });
+	}
+	return out;
 }
 
 // ---------- 发件箱 ----------
@@ -140,21 +159,26 @@ export function releaseState(l: Table, n: number, send: Send): "released" | "cha
 // 远端动作里算「外发」（给人看的文字）的：Slack 消息和文件、PR/工单评论、MCP 里的评论和页面。推送、开 PR、改字段由任务规则文件管，不在这里
 export const isOutbound = (a: { type?: unknown; target?: unknown }) => {
 	const type = String(a.type ?? "");
-	if (type === "mcp") return /comment|reply|send|post|message|page|blog/i.test(String(a.target ?? ""));
+	// MCP 写命令里给人看的文字：评论、回复、消息、Confluence 页面和博客、wiki 页、PR 讨论和评审
+	if (type === "mcp") return /comment|reply|send|post|message|page|blog|confluence|wiki|thread_write|review_write/i.test(String(a.target ?? ""));
 	return /^slack\.(postMessage|update|completeUploadExternal|scheduleMessage)$|^(pr|issue) (comment|review)$/.test(type);
 };
 
-// 外发回执对账：这个任务（主会话的不限任务）里放行了、还没发的那件就算它；一件都没有就是没放行就发了
-export function matchRelease(l: Table, line: string | undefined): number | undefined {
+// 登记的「发到哪」里的标识（频道 ID、链接、工单号、页面 ID）：至少 4 个字符的词，出现在回执或调用参数里才算发到了这里
+const idsOf = (to: string) => to.split(/[\s,，;；（）()<>「」]+/).map(s => s.replace(/^#/, "")).filter(s => s.length >= 4);
+export const sameTarget = (to: string, hay: string) => idsOf(to).some(id => hay.includes(id));
+
+// 外发回执对账：同一个任务（主会话的算「日常」）里放行了、还没发、发到同一处的那件
+export function matchRelease(l: Table, line: string, hay: string): number | undefined {
 	for (const [n, { line: at, send }] of l.sends) {
-		if (l.sent.has(n) || (line && at !== line)) continue;
+		if (l.sent.has(n) || at !== line || !sameTarget(send.to, hay)) continue;
 		if (releaseState(l, n, send) === "released") return n;
 	}
 	return undefined;
 }
 
-// 这个任务有整类预先放行的类别（定时简报这类）：它发出的外发不当成没放行
-export const classReleased = (l: Table, line: string) => [...l.classReleases.keys()].some(k => k.startsWith(`${line}\0`));
+// 整类预先放行（定时简报这类）只管那一类登记的发送目标
+export const classReleased = (l: Table, line: string, hay: string) => [...l.classReleases].some(([k, r]) => k.startsWith(`${line}\0`) && sameTarget(r.to, hay));
 
 // ---------- 程序在会话里报的一行：新登记的汇报（标未核对）、核对结果、没放行就发出的外发 ----------
 export interface Notice { key: string; hash: string; row: string; model: string; urgent?: boolean }
@@ -165,12 +189,16 @@ export function dueNotices(l: Table): Notice[] {
 	const report = (task: string, item: string | undefined, title: string, path: string | undefined, at: string | undefined, review: Review | undefined) => {
 		if (!path || !at || at < from) return;
 		const key = `report:${task}/${item ?? ""}`;
-		const reviewed = review && review.at >= at ? review : undefined;
-		const hash = `${path}\0${reviewed?.at ?? ""}`;
+		const now = readReport(path)?.hash;
+		// 审查只算它看过的那一版：审查后重新登记、或审查记下的内容哈希和现在对不上，都当没核对
+		const reviewed = review && review.at >= at && (!review.reportHash || review.reportHash === now) ? review : undefined;
+		// 这一版 = 登记时间 + 路径 + 内容：重新登记或改了内容都算新的一版，再报一次未核对
+		const version = `${at}\0${path}\0${now ?? ""}\0`;
+		const hash = `${version}${reviewed?.at ?? ""}`;
 		const before = l.notified.get(key);
 		if (before === hash) return;
 		const what = `${task}${item ? ` / ${item}` : ""}`;
-		const firstTime = !before || !before.startsWith(`${path}\0`);
+		const firstTime = !before?.startsWith(version) || !reviewed;
 		const row = firstTime
 			? `📄 ${what} 的汇报：${title} · ${reviewed ? (reviewed.verdict === "pass" ? "核对通过" : "核对没过") : "未核对"} · ${reportPath(path)}`
 			: `📄 ${what} 的汇报核对结果：${reviewed?.verdict === "pass" ? "通过" : "没过"}（${reviewed?.by ?? "?"}）`;

@@ -35,7 +35,7 @@ export interface Task {
 	closedAt?: string;
 	reopens?: number;
 	review?: Review; // 最近一次审查的结论：只显示，不拦记完成
-	report?: string; // 负责 agent 登记的汇报文件（整个任务的）：审查通过后程序把开头贴给用户
+	report?: string; // 负责 agent 登记的汇报文件（整个任务的）：登记后程序在会话里报一行，标未核对
 	reportAt?: string; // 登记汇报文件的时间
 }
 export interface Table {
@@ -54,7 +54,7 @@ export interface Table {
 	decidedBlocks: Map<string, { ts: string; n?: number; text: string }>; // 拍过板的「要你定」块哈希 → 那次决定
 	decidedBodies: Map<string, { blockHash: string; bodyHash: string }>; // 汇报文件 → 最近一次拍板时块和正文的哈希
 	releases: Map<number, { at: string; hash: string }>; // 发件箱编号 → 用户放行时终稿的哈希
-	classReleases: Map<string, string>; // 「任务\0类别」→ 用户整类预先放行的时间（定时简报、每日刷新）
+	classReleases: Map<string, { at: string; to: string }>; // 「任务\0类别」→ 用户整类预先放行的时间和那一类的发送目标（定时简报、每日刷新）
 	reportsRead: Map<string, string>; // 汇报文件 → 用户在面板里看过时内容的哈希
 	notified: Map<string, string>; // 待定或汇报的键 → 程序在会话里报过一行时的内容哈希：同一版只报一次
 	sent: Set<number>; // 发件箱里已经发出去的编号（对上了一次外发回执）
@@ -304,7 +304,7 @@ function fold(l: Table, ev: Ev): void {
 			if (typeof ev.block_hash === "string") l.decidedBlocks.set(ev.block_hash, { ts: ev.ts, ...(typeof ev.n === "number" ? { n: ev.n } : {}), text: String(ev.text ?? "") });
 			if (typeof ev.report === "string" && typeof ev.block_hash === "string" && typeof ev.body_hash === "string") l.decidedBodies.set(ev.report, { blockHash: ev.block_hash, bodyHash: ev.body_hash });
 			if (typeof ev.release_hash === "string" && typeof ev.n === "number") l.releases.set(ev.n, { at: ev.ts, hash: ev.release_hash });
-			if (typeof ev.release_class === "string") l.classReleases.set(`${line}\0${ev.release_class}`, ev.ts);
+			if (typeof ev.release_class === "string") l.classReleases.set(`${line}\0${ev.release_class}`, { at: ev.ts, to: String(ev.release_to ?? "") });
 			// 在面板里对「等你」事项拍板：算答掉了，事项要再更新一次才重新等你
 			if (ev.by === "operator" && typeof ev.item === "string") l.answered.set(`${line}/${ev.item}`, ev.ts);
 			break;

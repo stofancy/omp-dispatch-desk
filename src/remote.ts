@@ -127,42 +127,44 @@ export function receiptsOf(toolName: string, input: Record<string, unknown> | un
 		const pushes = pushReceipts(resultText);
 		if (pushes.length) return pushes;
 	}
+	const mcps = toolName === "bash" && !isError ? mcpBashReceipts(String(input?.command ?? ""), resultText) : [];
 	const a = receiptOf(toolName, input, resultText, isError);
-	return a ? [a] : [];
+	return [...mcps, ...(a ? [a] : [])];
 }
 
-// bash 里跑的 MCP 命令（omp 把每个 MCP 工具也装成同名命令，如 mcp__atlassian_addoreditjiraissuecomment KEY …）：
-// 按命令名认写操作；成立要看回执：退出码为 0（bash 结果里没有「exit code N」），输出里有解析得了的 JSON 且没有报错字段
-const MCP_COMMAND = /^[\s&]*(?:\w+=\S*\s+)*(?:\S*\/)?(mcp__[a-z0-9-]+_[A-Za-z0-9_]+)(?=\s|$)/i;
-function mcpBashReceipt(simple: string, out: string): Action | undefined {
-	const name = MCP_COMMAND.exec(simple)?.[1];
-	const op = name?.replace(/^mcp__[a-z0-9-]+?_/i, "");
-	if (!name || !op || MCP_READ.test(op) || !MCP_WRITE.test(op)) return undefined;
-	if (/\[exit code [1-9]\d*\]/.test(out)) return undefined;
+// bash 里跑的 MCP 命令（omp 把每个 MCP 工具也装成同名命令，如 mcp__atlassian_addoreditjiraissuecomment KEY …）。
+// 输出是整次调用合在一起的，分不清哪段回执是哪条命令的，所以按「拿不准就不记」：
+// 整次调用退出码为 0、输出里没有任何一条 MCP 命令的报错（「Error: …」「mcp__x: …」、error 字段），并且有解析得了的 JSON，才把其中每条写命令各记一次。
+// 循环里的同一条命令只记一次；-h/--help 不是写入
+const WRAPPER = /^(?:\s|&|!|\{|\(|(?:do|then|else|time|nohup|xargs|command|exec)\s|timeout\s+(?:-\S+\s+)*\S+\s|env\s+(?:-\S+\s+)*|\w+=\S*\s)+/;
+const MCP_COMMAND = /^(?:\S*\/)?(mcp__[a-z0-9-]+_[A-Za-z0-9_]+)(?=\s|$)(.*)$/is;
+const MCP_FAILED = /^Error:|^mcp__[\w-]+: |\[exit code [1-9]\d*\]/m;
+function mcpBashReceipts(cmd: string, out: string): Action[] {
+	const writes = new Set<string>();
+	for (const simple of commands(cmd)) {
+		const m = MCP_COMMAND.exec(simple.replace(WRAPPER, ""));
+		if (!m || /(?:^|\s)(?:-h|--help)(?=\s|$)/.test(m[2])) continue;
+		if (isMcpWrite(m[1])) writes.add(m[1]);
+	}
+	if (!writes.size || MCP_FAILED.test(out)) return [];
 	const replies = jsonObjects(out);
-	if (!replies.length || replies.some(o => o.error || o.isError === true || o.errors)) return undefined;
-	const link = /https:\/\/[\w.-]+\.(?:atlassian\.net|visualstudio\.com)\/\S+|https:\/\/dev\.azure\.com\/\S+/.exec(out)?.[0]?.replace(/["',)}\]]+$/, "") ?? "";
-	return { type: "mcp", target: name, link };
+	if (!replies.length || replies.some(o => o.error || o.isError === true || o.errors)) return [];
+	const link = writes.size === 1 ? (/https:\/\/[\w.-]+\.(?:atlassian\.net|visualstudio\.com)\/\S+|https:\/\/dev\.azure\.com\/\S+/.exec(out)?.[0]?.replace(/["',)}\]]+$/, "") ?? "") : "";
+	return [...writes].map(target => ({ type: "mcp", target, link }));
 }
 
 export function receiptOf(toolName: string, input: Record<string, unknown> | undefined, resultText: string, isError: boolean): Action | undefined {
 	if (toolName === "bash") {
 		const cmd = String(input?.command ?? "");
-		const simples = commands(cmd);
-		for (const c of simples) {
+		for (const c of commands(cmd)) {
 			const a = ghReceipt(c, resultText);
-			if (a) return a;
-		}
-		if (!isError) for (const c of simples) {
-			const a = mcpBashReceipt(c, resultText);
 			if (a) return a;
 		}
 		return slackReceipt(cmd, resultText);
 	}
 	const path = String(input?.path ?? "");
 	const mcp = toolName === "write" && path.startsWith("xd://mcp__") ? path.slice(5) : toolName.startsWith("mcp__") ? toolName : undefined;
-	const op = mcp?.replace(/^mcp__[a-z0-9-]+?_/i, "");
-	if (!mcp || !op || isError || MCP_READ.test(op) || !MCP_WRITE.test(op)) return undefined;
+	if (!mcp || isError || !isMcpWrite(mcp)) return undefined;
 	return { type: "mcp", target: mcp, link: "" };
 }
 
@@ -170,9 +172,13 @@ export function receiptOf(toolName: string, input: Record<string, unknown> | und
 export const worthKeeping = (toolName: string, input: Record<string, unknown> | undefined): boolean =>
 	toolName === "bash" ? /slack|push|\bgh\b|mcp__/.test(String(input?.command ?? "")) : toolName.startsWith("mcp__") || String(input?.path ?? "").startsWith("xd://mcp__");
 
-// MCP 工具名形如 mcp__<server>_<operation>；按操作名排除读操作，再认写操作
-const MCP_READ = /^(get|list|search|read|query|fetch|discover|executeread)|(^|_)(read|get|list|search)$/i;
-const MCP_WRITE = /(add|create|edit|update|delete|transition|merge|push|upsert|upload|link|write|destructive|send|post|reply)/i;
+// MCP 工具名形如 mcp__<server>_<operation>；操作名里有读的词（按 _ 分段，如 image_get_upload_url）就是读，再认写的词
+const MCP_READ = /(?:^|_)(?:get|list|search|read|query|fetch|discover|executeread|who)(?:_|$)|^(?:get|list|search|read|query|fetch)/i;
+const MCP_WRITE = /add|create|edit|update|delete|transition|merge|push|upsert|upload|link|write|destructive|send|post|reply|share|resolve|fork|restore|move|submit|assign|close|reopen|rename|^request_/i;
+function isMcpWrite(name: string): boolean {
+	const op = name.replace(/^mcp__[a-z0-9-]+?_/i, "");
+	return !!op && !MCP_READ.test(op) && MCP_WRITE.test(op);
+}
 
 export function resultText(result: unknown): string {
 	const c = (result as { content?: unknown } | undefined)?.content;

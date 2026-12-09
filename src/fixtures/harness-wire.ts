@@ -24,10 +24,11 @@ lines.on("line", line => {
 	mark(e);
 	if (kind === "claude") {
 		const prompt = e.message.content[0].text;
-		send({ type: "system", subtype: "init", session_id: thread });
+		const sid = scenario === "session-drift" && args.includes("--resume") ? "other-session" : thread;
+		send({ type: "system", subtype: "init", session_id: sid });
 		send({ type: "stream_event", event: { delta: { type: "text_delta", text: prompt + "…" } } });
 		setTimeout(() => {
-			send({ type: "result", subtype: "success", is_error: false, session_id: thread, result: "Claude: " + prompt });
+			send({ type: "result", subtype: "success", is_error: false, session_id: sid, result: "Claude: " + prompt });
 			lines.close();
 		}, 125);
 		return;
@@ -69,11 +70,17 @@ lines.on("line", line => {
 		case "session/prompt": {
 			pending = e;
 			if (scenario === "cancel") return;
-			send({ jsonrpc: "2.0", id: "ask", method: "session/request_permission", params: { sessionId: thread } });
+			const options = scenario === "perm-no-options"
+				? []
+				: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
+			send({ jsonrpc: "2.0", id: "ask", method: "session/request_permission", params: { sessionId: thread, options } });
 			break;
 		}
 		case "session/cancel": break;
 		default:
-			if (e.id === "ask") setTimeout(() => agyDone("AGY: " + pending.params.prompt[0].text), 125);
+			if (e.id === "ask") {
+				if (scenario === "perm-empty" || scenario === "perm-no-options") rpc(pending.id, { stopReason: "end_turn" });
+				else setTimeout(() => agyDone("AGY: " + pending.params.prompt[0].text), 125);
+			}
 	}
 });

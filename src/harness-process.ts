@@ -23,12 +23,19 @@ export function harnessProcess(command: readonly string[], cwd: string, receive:
 	void invalid.catch(() => {});
 	lines.on("line", line => {
 		if (!line.trim()) return;
+		let entry: Wire;
 		try {
-			const entry = JSON.parse(line);
-			if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("协议帧不是对象");
-			receive(entry);
+			const parsed = JSON.parse(line);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("协议帧不是对象");
+			entry = parsed;
 		} catch {
 			fail(new Error(command[0] + " 返回了无效的协议数据"));
+			return;
+		}
+		try {
+			receive(entry);
+		} catch (error) {
+			fail(error instanceof Error ? error : new Error(String(error)));
 		}
 	});
 

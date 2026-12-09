@@ -3,7 +3,7 @@ import { harnessProcess, harnessRpc, type HarnessProcess, type Wire } from "./ha
 export const HARNESSES = ["claude", "codex", "agy"] as const;
 export type Harness = (typeof HARNESSES)[number];
 export const COMMANDS = {
-	claude: ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "dontAsk", "--permission-prompts", "none"],
+	claude: ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "dontAsk"],
 	codex: ["codex", "app-server", "--listen", "stdio://"],
 	agy: ["agy", "acp"],
 } as const;
@@ -116,10 +116,17 @@ async function runVendor(kind: Harness, state: Vendor, cwd: string, prompt: stri
 			out.flush(typeof result.result === "string" ? result.result : undefined);
 		} else if (kind === "agy") {
 			let prompting = false;
+			let permissionDenied = false;
 			receive = e => {
 				if (rpc.receive(e)) return;
 				if (e.method === "session/request_permission") {
-					rpc.reply(e.id, { outcome: { outcome: "cancelled" } });
+					permissionDenied = true;
+					const options: Wire[] = Array.isArray(e.params?.options) ? e.params.options : [];
+					const deny = options.find(o => o?.kind === "reject_once" && typeof o.optionId === "string")
+						?? options.find(o => o?.kind === "reject_always" && typeof o.optionId === "string");
+					rpc.reply(e.id, deny
+						? { outcome: { outcome: "selected", optionId: deny.optionId } }
+						: { outcome: { outcome: "cancelled" } });
 					out.activity("权限请求未批准");
 				} else if (e.id != null) rpc.reject(e.id);
 				else if (prompting && e.method === "session/update" && e.params?.sessionId === state.id) {
@@ -150,6 +157,7 @@ async function runVendor(kind: Harness, state: Vendor, cwd: string, prompt: stri
 			turn.signal.throwIfAborted();
 			if (result.stopReason !== "end_turn") throw new Error("AGY 未成功完成（" + result.stopReason + "）");
 			out.flush();
+			if (permissionDenied && !out.answer()) throw new Error("AGY 权限请求未批准，本轮未产出结果");
 		} else {
 			let active: string | undefined;
 			let accepting = false;
@@ -225,15 +233,15 @@ export async function startHarness(
 	const run = async (prompt: string, turn: Turn) => {
 		current = turn;
 		try {
-			let report = await runVendor(kind, state, cwd, prompt, turn, launch);
+			const reports = [await runVendor(kind, state, cwd, prompt, turn, launch)];
 			while (queue.length) {
 				turn.signal.throwIfAborted();
 				if (!state.id) throw new Error(kind + " 未返回会话 ID，排队消息没有送达");
 				const next = queue.splice(0).join("\n\n");
 				turn.append(user(next));
-				report = await runVendor(kind, state, cwd, next, turn, launch);
+				reports.push(await runVendor(kind, state, cwd, next, turn, launch));
 			}
-			return report;
+			return reports.join("\n\n").slice(-MAX_TEXT);
 		} catch (error) {
 			if (queue.length && !turn.signal.aborted) throw new Error(String(error) + "；有排队消息未送达");
 			throw error;

@@ -17,7 +17,7 @@
 | Antigravity | [原厂 `agy acp`](https://antigravity.google/docs/cli/acp/)，`session/prompt` 的 `end_turn` | 排队，当前轮结束后送 | 启动时确认声明 `loadSession`，再用 `session/load`；不支持就明示失败，不另开新会话 |
 
 - 主会话的 `agent://all` 广播发给运行中的外部子代理，按上表介入或排队；不会叫醒空闲的外部子代理。要叫醒空闲子代理，直接发给对应的 `agent://<id>`。
-- 等到原厂终态才回交，流式输出只是进度。已有权限之外的新批准请求不自动放行：Codex 使用 workspace-write / never；Claude 用 dontAsk；AGY 按自己的已有规则运行，需要客户端新授权时取消该请求。Agent Hub 暂不替代原厂的授权界面。
+- 等到原厂终态才回交，流式输出只是进度。已有权限之外的新批准请求不自动放行：Codex 使用 workspace-write / never；Claude 用 dontAsk；AGY 按自己的已有规则运行，需要客户端新授权时拒绝该次请求（无拒绝选项时取消）。Agent Hub 暂不替代原厂的授权界面。
 - Codex 与 AGY 会先收到协议取消，再停止本轮 CLI 进程组；Claude 直接停止进程组。已经完成的写入由原厂工具负责，取消不会回滚文件。
 - OMP 重启后可读已保存的外部 transcript；这个实现不会自动重连外部 worker。重新派单前核对上一轮的产物。当前 OMP 面板展示的是适配器收到的文本和活动，外部 token、模型费用及权限明细不能用它做账。实际用量按各原厂入口和账号计费；尤其不要把 Claude 的程序化调用默认算进交互式 Claude Code 的订阅池。
 - 子代理不给自己记任务完成。保留 OMP 负责人的独立验证、登记和审查。外部工具进程可见的工作区和权限由原厂、系统及 CLI 配置决定；仅在信任的项目中启用，brief 只交工作必需的信息。

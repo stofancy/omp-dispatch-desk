@@ -49,14 +49,16 @@ for (const kind of ["claude", "agy"] as const) {
 			await until((e: Wire) => e.method === "session/prompt" || e.type === "user");
 			await spec.onMessage({ from: "user", text: "追加任务", operator: true });
 			await spec.onMessage({ from: "Main", text: "广播：停写文件", broadcast: true });
-			expect(await report).toEndWith("追加任务\n\n[Main] 广播：停写文件");
+			const finalReport = await report;
+			expect(finalReport).toContain("初始任务");
+			expect(finalReport).toEndWith("追加任务\n\n[Main] 广播：停写文件");
 			expect(await spec.onFollowUp({ from: "Parent", text: "空闲追问" }, turn)).toEndWith("[Parent] 空闲追问");
 			expect(transcript.filter((m: Wire) => m.role === "user").map((m: Wire) => m.content)).toEqual(["追加任务\n\n[Main] 广播：停写文件", "[Parent] 空闲追问"]);
 			expect(activity.some((s: string) => s.includes("已排队"))).toBe(true);
 			expect(JSON.stringify(transcript)).not.toContain("旧历史重放");
 			if (kind === "agy") {
 				expect(frames().filter((e: Wire) => e.method === "session/load").map((e: Wire) => e.params.sessionId)).toEqual(["agy-session", "agy-session"]);
-				expect(frames().filter((e: Wire) => e.id === "ask").every((e: Wire) => e.result.outcome.outcome === "cancelled")).toBe(true);
+				expect(frames().filter((e: Wire) => e.id === "ask").every((e: Wire) => e.result.outcome.outcome === "selected" && e.result.outcome.optionId === "deny")).toBe(true);
 			} else {
 				expect(frames().filter((e: Wire) => e.kind).slice(1).every((e: Wire) => e.args.slice(-2).join(" ") === "--resume claude-session")).toBe(true);
 			}
@@ -114,6 +116,26 @@ for (const kind of ["agy", "codex", "claude"] as const) test(kind + " 取消后�
 		if (kind !== "claude") expect(frames().some((e: Wire) => e.method === (kind === "agy" ? "session/cancel" : "turn/interrupt"))).toBe(true);
 		const childPid = frames().find((e: Wire) => e.pid).pid;
 		expect(() => process.kill(childPid, 0)).toThrow();
+	});
+});
+
+test("AGY 权限请求无拒绝选项时回退 cancelled，且无文字产出时拒绝成功交回", async () => {
+	await exercise("agy", "perm-no-options", async ({ report, frames }) => {
+		await expect(report).rejects.toThrow("权限请求未批准");
+		expect(frames().filter((e: Wire) => e.id === "ask").every((e: Wire) => e.result.outcome.outcome === "cancelled")).toBe(true);
+	});
+});
+
+test("AGY 权限请求被拒后若未产出文字，不以空结果成功交回", async () => {
+	await exercise("agy", "perm-empty", async ({ report }) => {
+		await expect(report).rejects.toThrow("权限请求未批准");
+	});
+});
+
+test("Claude 会话 ID 漂移透传真实错误，不被覆盖为无效协议数据", async () => {
+	await exercise("claude", "session-drift", async ({ spec, report, turn }) => {
+		expect(await report).toContain("初始任务");
+		await expect(spec.onFollowUp({ from: "Parent", text: "追问" }, turn)).rejects.toThrow("Claude 改变了会话 ID");
 	});
 });
 

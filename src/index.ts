@@ -31,7 +31,7 @@ import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
 import { type Hit, type PanelAction, type PanelState, type Painted, hitAt, keyAction, keyLabel, paintPanel } from "./panel";
-import { BLOCK_FORMAT, askFile, pendingList, blockOf, classReleased, decidedError, dueNotices, isOutbound, matchRelease, readReport, writeAskFile } from "./pending";
+import { BLOCK_FORMAT, askFile, decisionVersion, pendingList, blockOf, classReleased, decidedError, dueNotices, isOutbound, matchRelease, readReport, writeAskFile } from "./pending";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
 
@@ -523,20 +523,6 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		record({ sid, kind: "ask_close", line: ask.line, n: ask.n, outcome: answer, by: "operator" });
 		applyWatchApproval(ask, answer, sid);
 	};
-	// 拍板记下拍的是哪一版：「要你定」块的哈希和正文哈希；发件箱的「放行」记终稿哈希，「整类放行」记类别
-	const decisionVersion = (ask: Ask, answer: string): Record<string, string> => {
-		const out: Record<string, string> = {};
-		if (ask.report) {
-			const { block } = blockOf(ask.report);
-			if (block) Object.assign(out, { report: ask.report, block_hash: block.hash, body_hash: block.bodyHash });
-		}
-		if (ask.send && /放行|^发$|可以|同意|ok|yes/i.test(answer.trim())) {
-			const now = readReport(ask.send.path);
-			if (now) out.release_hash = now.hash;
-			if (/整类/.test(answer) && ask.send.class) out.release_class = ask.send.class;
-		}
-		return out;
-	};
 	// ---------- 待定面板：Alt+J 或 /待定；主会话在跑也能开 ----------
 	const openPanel = async (ctx: Ctx) => {
 		if (!isMain(ctx) || !on(ctx)) return ctx.ui.notify("调度器模式没开：先 /调度", "warning");
@@ -819,9 +805,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!isOutbound(action)) continue;
 			// 外发对账：放行过的那件记成已发；对不上任何放行的，记下来由程序马上报给用户（只报，不拦）
 			const l = readTable();
-			const n = matchRelease(l, line);
+			// 对账要对上发到哪：回执的目标、链接和这次调用的参数里要出现登记的 to 里的标识（频道 ID、链接、工单号）
+			const hay = `${action.target} ${action.link} ${JSON.stringify(call.args ?? {})}`;
+			const n = matchRelease(l, line ?? GENERAL, hay);
 			if (n !== undefined) record({ sid: s, kind: "sent", line, n, link: action.link });
-			else if (!(line && classReleased(l, line))) record({ sid: s, kind: "unreleased", line, ...action, by });
+			else if (!classReleased(l, line ?? GENERAL, hay)) record({ sid: s, kind: "unreleased", line, ...action, by });
 		}
 	});
 
@@ -1062,7 +1050,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			n: z.number().optional().describe("close or move: number of an open question. decide: the question this decision answers, if any."),
 			outcome: z.string().optional().describe("close: answer or why it is moot."),
 			report: z.string().optional().describe("open: a report file that already opens with the 「要你定」 block (then options/recommend/why come from the block). send: the final draft file, exactly what will be sent."),
-			to: z.string().optional().describe("send: where it goes (channel, thread link, PR, ticket, person)."),
+			to: z.string().optional().describe("send: where it goes, with its exact identifier: Slack channel ID (e.g. C0123ABC) or thread link, PR URL, ticket key, page ID. The program matches the send's receipt against it; a send to anything else is reported as unreleased."),
 			as: z.string().optional().describe("send: whose name it goes out under (the operator, a bot, ...)."),
 			check: z.enum(["pass", "unfixed", "none", "dictated"]).optional().describe("send: the one cold-read fact check of the final draft: pass = no defects left; unfixed = defects you did not fix (give unfixed); none = not done; dictated = the operator dictated the text himself, no check needed."),
 			unfixed: z.number().optional().describe("send with check=unfixed: how many defects are left unfixed (list them in the draft file's notes)."),

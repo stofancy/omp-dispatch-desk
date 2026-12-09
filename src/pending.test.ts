@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decidedError, dueNotices, matchRelease, parseBlock, pendingList } from "./pending";
+import { classReleased, decidedError, decisionVersion, dueNotices, isOutbound, matchRelease, parseBlock, pendingList, writeAskFile } from "./pending";
 import { foldEvents } from "./table";
 
 const at = (m: number) => new Date(Date.UTC(2026, 11, 10, 1, m)).toISOString();
@@ -42,14 +42,19 @@ test("发件箱：放行绑终稿哈希，改了终稿放行失效；没放行�
 	try {
 		const file = join(dir, "draft.md");
 		writeFileSync(file, "终稿");
-		const send = { to: "#c", as: "Parker", path: file, hash: "h", check: "pass" };
+		const send = { to: "C0123ABC", as: "Parker", path: file, hash: "h", check: "pass" };
 		const base = [ev(0, "notice", "A", { key: "start" }), ev(1, "ask", "A", { n: 1, text: "发给 #c", report: file, send })];
-		expect(matchRelease(foldEvents(base), "A")).toBeUndefined();
+		expect(matchRelease(foldEvents(base), "A", "C0123ABC")).toBeUndefined();
 		const { createHash } = require("node:crypto");
 		const released = [...base, ev(2, "decision", "A", { n: 1, text: "放行", release_hash: createHash("sha256").update("终稿").digest("hex") })];
-		expect(matchRelease(foldEvents(released), "A")).toBe(1);
+		expect(matchRelease(foldEvents(released), "A", "C0123ABC")).toBe(1);
+		// 发到别处、别的任务、主会话（日常）都对不上
+		expect(matchRelease(foldEvents(released), "A", "D0999XYZ")).toBeUndefined();
+		expect(matchRelease(foldEvents(released), "B", "C0123ABC")).toBeUndefined();
+		expect(matchRelease(foldEvents(released), "日常", "C0123ABC")).toBeUndefined();
 		writeFileSync(file, "终稿改过");
-		expect(matchRelease(foldEvents(released), "A")).toBeUndefined();
+		expect(matchRelease(foldEvents(released), "A", "C0123ABC")).toBeUndefined();
+		writeFileSync(file, "终稿");
 		const un = foldEvents([...base, ev(3, "unreleased", "A", { type: "slack.postMessage", target: "C1" })]);
 		expect(dueNotices(un).filter(n => n.urgent).map(n => n.row)).toEqual([expect.stringContaining("没经你放行")]);
 		const rep = [...base, ev(4, "item", "A", { id: "T1", title: "结论", report: file })];
@@ -59,6 +64,74 @@ test("发件箱：放行绑终稿哈希，改了终稿放行失效；没放行�
 		expect(dueNotices(foldEvents(shown))).toEqual([]);
 		const checked = dueNotices(foldEvents([...shown, ev(6, "review", "A", { item: "T1", verdict: "pass", by: "R", evidence: "e" })]));
 		expect(checked.map(n => n.row)).toEqual([expect.stringContaining("核对结果：通过")]);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test("只有整词放行才算放行：不放行、不同意、不可以都不记放行哈希；整类放行只管那一类的目标", () => {
+	const dir = mkdtempSync(join(tmpdir(), "release-"));
+	try {
+		const file = join(dir, "d.md");
+		writeFileSync(file, "终稿");
+		const ask = { n: 1, line: "A", text: "发", opened: "", send: { to: "C0123ABC", as: "Parker", path: file, hash: "h", check: "pass" as const, class: "日报" } };
+		for (const no of ["不放行", "不同意", "不可以", "不发", "可以", "ok"]) expect(decisionVersion(ask, no).release_hash).toBeUndefined();
+		expect(decisionVersion(ask, "放行").release_hash).toBeDefined();
+		const cls = decisionVersion(ask, "整类放行");
+		expect([cls.release_class, cls.release_to]).toEqual(["日报", "C0123ABC"]);
+		const l = foldEvents([ev(0, "decision", "A", { n: 1, text: "整类放行", ...cls })]);
+		expect(classReleased(l, "A", "C0123ABC")).toBe(true);
+		expect(classReleased(l, "A", "D0999XYZ")).toBe(false);
+		expect(classReleased(l, "B", "C0123ABC")).toBe(false);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test("程序写的提问文件每次覆盖；选项名带括号时推荐行不被拆错", () => {
+	const dir = mkdtempSync(join(tmpdir(), "askfile-"));
+	try {
+		const file = join(dir, "1.md");
+		const opts = [{ option: "方案A（快）", consequence: "今天" }, { option: "方案B", consequence: "下周" }];
+		writeAskFile(file, { text: "旧问题", options: opts, recommend: "方案A（快）", why: "赶时间" });
+		writeAskFile(file, { text: "新问题", options: opts, recommend: "方案A（快）", why: "赶时间" });
+		const { readFileSync } = require("node:fs");
+		const b = parseBlock(readFileSync(file, "utf8"));
+		expect("error" in b ? b.error : [b.question, b.recommend, b.why]).toEqual(["新问题", "方案A（快）", "赶时间"]);
+		const inline = parseBlock("要你定：选哪个\n- 方案A（快） → a\n- 方案B → b\n推荐：方案A（快）（赶时间）");
+		expect("error" in inline ? inline.error : [inline.recommend, inline.why]).toEqual(["方案A（快）", "赶时间"]);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test("外发判定覆盖 Confluence 页面、ADO PR 评论、GitHub PR 评审；改字段、建分支不算", () => {
+	for (const t of ["mcp__atlassian_createconfluencecontent", "mcp__atlassian_updateconfluencecontent", "mcp__ado_repo_pull_request_thread_write", "mcp__github_pull_request_review_write", "mcp__atlassian_addoreditjiraissuecomment", "mcp__ado_wiki_upsert_page"])
+		expect([t, isOutbound({ type: "mcp", target: t })]).toEqual([t, true]);
+	for (const t of ["mcp__atlassian_editjiraissue", "mcp__atlassian_transitionjiraissue", "mcp__ado_repo_create_branch"]) expect([t, isOutbound({ type: "mcp", target: t })]).toEqual([t, false]);
+	expect(isOutbound({ type: "slack.postMessage" })).toBe(true);
+	expect(isOutbound({ type: "git push" })).toBe(false);
+});
+
+test("汇报改了内容或重新登记，再报一次未核对；核对结果只在有结论时补报", () => {
+	const dir = mkdtempSync(join(tmpdir(), "notice-"));
+	try {
+		const file = join(dir, "r.md");
+		writeFileSync(file, "第一版");
+		const reg = [ev(0, "notice", "A", { key: "start" }), ev(1, "item", "A", { id: "T1", title: "结论", report: file })];
+		const n1 = dueNotices(foldEvents(reg))[0];
+		const shown = [...reg, ev(2, "notice", "A", { key: n1.key, hash: n1.hash })];
+		const { createHash } = require("node:crypto");
+		const reviewed = [...shown, ev(3, "review", "A", { item: "T1", verdict: "pass", by: "R", evidence: "e", report: file, report_hash: createHash("sha256").update("第一版").digest("hex") })];
+		expect(dueNotices(foldEvents(reviewed)).map(n => n.row)).toEqual([expect.stringContaining("核对结果：通过")]);
+		const n2 = dueNotices(foldEvents(reviewed))[0];
+		const after = [...reviewed, ev(4, "notice", "A", { key: n2.key, hash: n2.hash })];
+		// 审查过后同路径再登记：新的一版，报未核对，不报「核对结果：没过（?）」
+		const again = dueNotices(foldEvents([...after, ev(5, "item", "A", { id: "T1", report: file })]));
+		expect(again.map(n => n.row)).toEqual([expect.stringContaining("未核对")]);
+		// 同路径改了内容：再报
+		writeFileSync(file, "第二版");
+		expect(dueNotices(foldEvents(after)).map(n => n.row)).toEqual([expect.stringContaining("未核对")]);
 	} finally {
 		rmSync(dir, { recursive: true });
 	}

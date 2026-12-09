@@ -99,3 +99,19 @@ test("bash 里跑的 MCP 写命令：成功回执才记；读命令、报错、�
 	expect(run("mcp__atlassian_editjiraissue CNP-1 -j x", ok, true)).toBeUndefined();
 	expect(run("echo mcp__atlassian_editjiraissue", ok)).toBeUndefined();
 });
+
+test("bash 里的 MCP 写命令：--help、循环、包装、几条连写、一成一败、各家命名", () => {
+	const ok = '{"data":{"id":"1"}}';
+	const targets = (command: string, out: string) => receiptsOf("bash", { command }, out, false).map(a => a.target);
+	const help = 'Usage:\n  mcp__atlassian_editjiraissue <cloudId> <key>\nExample: -j \'{"Story Points": 8}\'';
+	expect(targets("mcp__atlassian_editjiraissue --help", help)).toEqual([]);
+	expect(targets("mcp__atlassian_editjiraissue -h", help)).toEqual([]);
+	expect(targets("for k in A B; do mcp__atlassian_editjiraissue c $k -j x; done", ok + ok)).toEqual(["mcp__atlassian_editjiraissue"]);
+	expect(targets("timeout 60 mcp__atlassian_transitionjiraissue c A -j x", ok)).toEqual(["mcp__atlassian_transitionjiraissue"]);
+	expect(targets("mcp__atlassian_editjiraissue c A -j x && mcp__ado_wiki_upsert_page -j y", ok + ok)).toEqual(["mcp__atlassian_editjiraissue", "mcp__ado_wiki_upsert_page"]);
+	// 一条写失败（纯文本报错）、后面的读命令打出 JSON：整次不记
+	expect(targets("mcp__atlassian_editjiraissue c A -j x; mcp__atlassian_getjiraissue c A", 'Error: {"error":true,"statusCode":403}\n' + ok)).toEqual([]);
+	expect(targets("mcp__atlassian_editjiraissue A; mcp__atlassian_getjiraissue c A", "mcp__atlassian_editjiraissue: missing required argument `cloudId`\n" + ok)).toEqual([]);
+	for (const read of ["mcp__miro_image_get_upload_url", "mcp__miro_canvas_get_html_upload_url", "mcp__miro_table_get_latest_update_history", "mcp__miro_user_who_am_i"]) expect(targets(`${read} x`, ok)).toEqual([]);
+	for (const write of ["mcp__miro_board_share", "mcp__miro_comment_resolve", "mcp__github_fork_repository", "mcp__github_request_copilot_review"]) expect(targets(`${write} x`, ok)).toEqual([write]);
+});

@@ -1,10 +1,11 @@
 // 待定面板（Alt+J 或 /待定）：左边是等你的每一件，右边是它的汇报原文，下面是可点的选项。
 // 画成 pi-tui 的 canvas 节点并以 mouse:"click" 打开：面板自己收鼠标，不依赖 tui.mouse 设置；主会话在跑也能打开。
 // 这里只管画和把按键、点击翻成动作；记账由 index.ts 做
-import { type Pending, checkLabel, readReport } from "./pending";
+import { type Pending, checkLabel, pendingList, readReport } from "./pending";
+import type { Ask, Table } from "./table";
 import { clipTo, width, wrap } from "./screen";
 
-export type PanelAction = { t: "pick"; option: string } | { t: "done" } | { t: "text" } | { t: "open" } | { t: "close" };
+export type PanelAction = { t: "pick"; option: string } | { t: "done" } | { t: "text" } | { t: "open" } | { t: "close" } | { t: "full" };
 export type Hit = { row: number; from: number; to: number; act: PanelAction | { t: "sel"; i: number } | { t: "full" } };
 export interface PanelState { sel: number; scroll: number; full: boolean }
 export interface Painted { lines: string[]; hits: Hit[]; maxScroll: number }
@@ -84,6 +85,14 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	return { lines, hits, maxScroll };
 }
 
+// 动作要落到的那件，按现在的任务表确认：已经不在待定里、或带编号的提问已关，返回 undefined（不记账）
+export function actionTarget(l: Table, p: Pending): { ask?: Ask } | undefined {
+	if (!pendingList(l).some(x => x.key === p.key)) return undefined;
+	if (p.n === undefined) return {};
+	const ask = l.asks.get(p.n);
+	return ask ? { ask } : undefined;
+}
+
 // 点击落在哪个区域；行列按面板左上角从 0 算
 export function hitAt(p: Painted, row: number, col: number): Hit["act"] | undefined {
 	return p.hits.find(h => h.row === row && col >= h.from && col < h.to)?.act;
@@ -97,7 +106,7 @@ export function keyAction(id: string, items: Pending[], st: PanelState, page: nu
 	if (id === "down" || id === "j") return { sel: Math.min(items.length - 1, st.sel + 1), scroll: 0 };
 	if (id === "pageDown" || id === "space") return { scroll: st.scroll + page };
 	if (id === "pageUp") return { scroll: Math.max(0, st.scroll - page) };
-	if (id === "f") return { full: !st.full };
+	if (id === "f") return { t: "full" };
 	if (!p) return undefined;
 	if (id === "e") return { t: "text" };
 	if (id === "o") return { t: "open" };

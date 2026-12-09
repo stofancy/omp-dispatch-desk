@@ -30,8 +30,8 @@ import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutput
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
-import { type Hit, type PanelAction, type PanelState, type Painted, hitAt, keyAction, keyLabel, paintPanel } from "./panel";
-import { BLOCK_FORMAT, askFile, decisionVersion, idsOf, pendingList, blockOf, classReleased, decidedError, dueNotices, isOutbound, matchRelease, readReport, writeAskFile } from "./pending";
+import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, hitAt, keyAction, keyLabel, paintPanel } from "./panel";
+import { BLOCK_FORMAT, askFile, decisionVersion, idsOf, receiptIds, pendingList, blockOf, classReleased, decidedError, dueNotices, isOutbound, matchRelease, readReport, writeAskFile } from "./pending";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
 
@@ -532,25 +532,27 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		let painted: Painted | undefined;
 		let items = pendingList(readTable());
 		const seenAt = Date.now();
+		// 只在用户自己选到某件（打开时的第一件、按键或点击换到它）时记已读；拍完板自动落到下一件不算看过
 		const markRead = () => {
 			const p = items[st.sel];
 			const r = p?.path ? readReport(p.path) : undefined;
 			if (p?.path && r && readTable().reportsRead.get(p.path) !== r.hash) record({ sid: session ?? "", kind: "report_read", line: p.task, path: p.path, hash: r.hash });
 		};
+		markRead();
 		for (;;) {
-			markRead();
-			const act = (await ctx.ui.custom((_tui, _theme, _keys, done) => {
+			const act = (await ctx.ui.custom((tui, _theme, _keys, done) => {
+				const redraw = () => (tui as { requestRender?(): void } | undefined)?.requestRender?.();
 				const height = () => (st.full ? (process.stdout.rows ?? 40) - 1 : Math.min(24, Math.max(12, Math.floor((process.stdout.rows ?? 40) * 0.6))));
 				const apply = (r: ReturnType<typeof keyAction> | Hit) => {
 					if (!r) return false;
+					const before = st.sel;
 					if ("t" in r) {
 						if (r.t === "sel") st = { ...st, sel: r.i, scroll: 0 };
-						else if (r.t === "full") st = { ...st, full: !st.full };
-						else done(r);
-						return true;
-					}
-					st = { ...st, ...r };
+						else return done(r), true; // 全屏切换和各种动作都交给外层：全屏要换打开方式重开
+					} else st = { ...st, ...r };
 					if (painted) st.scroll = Math.min(st.scroll, painted.maxScroll);
+					if (st.sel !== before) markRead();
+					redraw();
 					return true;
 				};
 				return jsx("canvas", {
@@ -570,17 +572,30 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				});
 			}, st.full ? { fullscreen: true, mouse: "click" } : { overlay: true, mouse: "click" })) as PanelAction | undefined;
 			if (!act || act.t === "close") return;
+			if (act.t === "full") {
+				st = { ...st, full: !st.full };
+				continue;
+			}
 			const p = items[st.sel];
 			if (!p) return;
 			const l = readTable();
-			const ask = p.n !== undefined ? l.asks.get(p.n) : undefined;
+			// 面板开着时这件可能已被答掉或撤回：按现在的任务表再确认一次，不在了就不记账
+			const target = actionTarget(l, p);
+			if (!target) {
+				ctx.ui.notify(`${keyLabel(p)} 已经处理或撤回了，这次没记`, "warning");
+				items = pendingList(l);
+				st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+				if (!items.length) return;
+				continue;
+			}
+			const ask = target.ask;
 			if (act.t === "open") {
 				const text = p.path ? readReport(p.path)?.text : undefined;
 				if (text !== undefined) await ctx.ui.editor?.(`${p.task} 的汇报（只读，改了不保存）`, text);
 			} else if (act.t === "pick" && ask) {
 				decideAsk(ask, act.option);
 				tellMain(`${keyLabel(p)} ${p.task} · ${p.title} → ${act.option}`);
-			} else if (act.t === "pick" || act.t === "done") {
+			} else if ((act.t === "pick" || act.t === "done") && p.n === undefined) {
 				// 事项上的「要你定」或「要你做」：没有提问编号，记成对这个事项的决定
 				const answer = act.t === "done" ? "做完了" : act.option;
 				const { block } = blockOf(p.path);
@@ -806,9 +821,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			// 外发对账：放行过的那件记成已发；对不上任何放行的，记下来由程序马上报给用户（只报，不拦）
 			const l = readTable();
 			// 对账要对上发到哪：回执的目标、链接和这次调用的参数里要出现登记的 to 里的标识（频道 ID、链接、工单号）
-			// 只看目标、链接和参数里的标识字段，不看消息正文（正文里提到的频道、工单不算发到那里）
-			const { text: _t, body: _b, content: _c, comment: _m, markdown: _md, blocks: _bl, ...where } = (call.args ?? {}) as Record<string, unknown>;
-			const hay = `${action.target} ${action.link} ${JSON.stringify(where)}`;
+			const hay = receiptIds(action, call.args);
 			const n = matchRelease(l, line ?? GENERAL, hay);
 			if (n !== undefined) record({ sid: s, kind: "sent", line, n, link: action.link });
 			else if (!classReleased(l, line ?? GENERAL, hay)) record({ sid: s, kind: "unreleased", line, ...action, by });

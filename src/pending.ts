@@ -164,26 +164,78 @@ export const isOutbound = (a: { type?: unknown; target?: unknown }) => {
 	return /^slack\.(postMessage|update|completeUploadExternal|scheduleMessage)$|^(pr|issue) (comment|review)$/.test(type);
 };
 
-// 发送目标的标识，只认标识不认普通词：Slack 频道/私信 ID（含 /archives/<ID>/ 链接里的）、Jira 键（整词）、
-// Confluence 页面、PR、工单的数字 ID（链接路径里的，或参数里的长数字）、去掉查询串的完整链接
+// 发送目标的标识，统一写成可比的键，只认标识不认普通词：
+// slack:<频道>（线程再加 slack:<频道>@<ts>）、jira:<键>、page:<页面 ID>、pr:<仓库>#<号>（ADO 和 GitHub 的 PR、issue 同一种写法）
+const slackTs = (p: string) => `${p.slice(0, -6)}.${p.slice(-6)}`;
 export function idsOf(s: string): Set<string> {
 	const out = new Set<string>();
-	for (const m of s.matchAll(/https?:\/\/[^\s"'<>)]+/g)) out.add(m[0].replace(/[?#].*$/, "").replace(/\/+$/, ""));
-	for (const m of s.matchAll(/(?<![A-Za-z0-9])[CDG](?=[A-Z0-9]*\d)[A-Z0-9]{6,}(?![A-Za-z0-9])/g)) out.add(m[0]);
-	for (const m of s.matchAll(/(?<![A-Za-z0-9-])[A-Z][A-Z0-9]+-\d+(?![\d-])/g)) out.add(m[0]);
-	for (const m of s.matchAll(/\/(?:pages|pull|pullrequest|pullrequests|issues|workitems|edit)\/(\d+)/g)) out.add(m[1]);
-	for (const m of s.matchAll(/(?<![\w.])\d{5,}(?![\w.])/g)) out.add(m[0]);
+	for (const m of s.matchAll(/https?:\/\/[^\s"'<>)]+/g)) {
+		const u = m[0];
+		const slack = /\/archives\/([CDG][A-Z0-9]{6,})(?:\/p(\d{10,}))?/.exec(u);
+		if (slack) {
+			out.add(`slack:${slack[1]}`);
+			const thread = /[?&]thread_ts=([\d.]+)/.exec(u)?.[1] ?? (slack[2] ? slackTs(slack[2]) : undefined);
+			if (thread) out.add(`slack:${slack[1]}@${thread}`);
+		}
+		const page = /\/pages\/(\d+)/.exec(u);
+		if (page) out.add(`page:${page[1]}`);
+		const pr = /\/_git\/([^/?#]+)\/pullrequest\/(\d+)/i.exec(u) ?? /github\.com\/[^/]+\/([^/?#]+)\/(?:pull|issues)\/(\d+)/i.exec(u);
+		if (pr) out.add(`pr:${decodeURIComponent(pr[1]).toLowerCase()}#${pr[2]}`);
+	}
+	const bare = s.replace(/https?:\/\/[^\s"'<>)]+/g, " ");
+	for (const m of bare.matchAll(/(?<![A-Za-z0-9])[CDG](?=[A-Z0-9]*\d)[A-Z0-9]{6,}(?![A-Za-z0-9])/g)) out.add(`slack:${m[0]}`);
+	for (const m of s.matchAll(/(?<![A-Za-z0-9-])[A-Z][A-Z0-9]+-\d+(?![\d-])/g)) out.add(`jira:${m[0]}`);
 	return out;
 }
-export function sameTarget(to: string, hay: string): boolean {
+
+// 回执这边的标识：工具结果的目标和链接，加上调用里的标识参数；消息正文一律不看（正文里提到的频道、工单、PR 不算发到那里）
+const BODY_FLAGS = /(?:^|\s)--?(?:text|body|commentBody|content|blocks|markdown|comment|message|description|title|summary)(?:=|\s+)(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+)/g;
+const pick = (o: Record<string, unknown>, ...keys: string[]) => keys.map(k => o[k]).find(v => typeof v === "string" || typeof v === "number");
+function structured(o: Record<string, unknown>, out: Set<string>) {
+	const channel = pick(o, "channel", "channel_id", "channelId");
+	const thread = pick(o, "thread_ts", "threadTs");
+	if (channel) {
+		out.add(`slack:${channel}`);
+		if (thread) out.add(`slack:${channel}@${thread}`);
+	}
+	const key = pick(o, "issueIdOrKey", "issueKey");
+	if (typeof key === "string" && /^[A-Z][A-Z0-9]+-\d+$/.test(key)) out.add(`jira:${key}`);
+	const page = pick(o, "pageId", "contentId", "page_id", "id");
+	if (page !== undefined && /^\d+$/.test(String(page))) out.add(`page:${page}`);
+	const repo = pick(o, "repositoryId", "repository", "repo");
+	const n = pick(o, "pullRequestId", "pullNumber", "pull_number", "issue_number", "issueNumber");
+	if (repo !== undefined && n !== undefined) out.add(`pr:${String(repo).toLowerCase()}#${n}`);
+}
+export function receiptIds(action: { target?: unknown; link?: unknown }, args: Record<string, unknown> | undefined): Set<string> {
+	const out = idsOf(`${String(action.target ?? "")} ${String(action.link ?? "")}`);
+	const a = args ?? {};
+	if (typeof a.command === "string") {
+		// bash：剥掉正文开关和它的值；-j/--json 里的 JSON 只取标识字段；其余开关按同名字段取
+		const cmd = a.command.replace(BODY_FLAGS, " ");
+		for (const m of cmd.matchAll(/(?:^|\s)(?:-j|--json)(?:=|\s+)'([^']*)'/g)) {
+			try {
+				structured(JSON.parse(m[1]) as Record<string, unknown>, out);
+			} catch {}
+		}
+		const flags: Record<string, string> = {};
+		for (const m of cmd.matchAll(/(?:^|\s)--([A-Za-z_]+)(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s-][^\s]*))/g)) flags[m[1]] = m[2] ?? m[3] ?? m[4];
+		structured(flags, out);
+		for (const id of idsOf(cmd.replace(/(?:^|\s)(?:-j|--json)(?:=|\s+)'[^']*'/g, " "))) out.add(id);
+	} else structured(a, out);
+	return out;
+}
+
+// 登记的目标里写了线程的，要对上线程；只写了频道、工单、页面、PR 的，对上它就算
+export function sameTarget(to: string, got: Set<string>): boolean {
 	const want = idsOf(to);
-	if (!want.size) return false;
-	for (const id of idsOf(hay)) if (want.has(id)) return true;
+	const threads = [...want].filter(id => id.includes("@"));
+	if (threads.length) return threads.some(id => got.has(id));
+	for (const id of want) if (got.has(id)) return true;
 	return false;
 }
 
 // 外发回执对账：同一个任务（主会话的算「日常」）里放行了、还没发、发到同一处的那件
-export function matchRelease(l: Table, line: string, hay: string): number | undefined {
+export function matchRelease(l: Table, line: string, hay: Set<string>): number | undefined {
 	for (const [n, { line: at, send }] of l.sends) {
 		if (l.sent.has(n) || at !== line || !sameTarget(send.to, hay)) continue;
 		if (releaseState(l, n, send) === "released") return n;
@@ -192,7 +244,7 @@ export function matchRelease(l: Table, line: string, hay: string): number | unde
 }
 
 // 整类预先放行（定时简报这类）只管那一类登记的发送目标
-export const classReleased = (l: Table, line: string, hay: string) => [...l.classReleases].some(([k, r]) => k.startsWith(`${line}\0`) && sameTarget(r.to, hay));
+export const classReleased = (l: Table, line: string, hay: Set<string>) => [...l.classReleases].some(([k, r]) => k.startsWith(`${line}\0`) && sameTarget(r.to, hay));
 
 // ---------- 程序在会话里报的一行：新登记的汇报（标未核对）、核对结果、没放行就发出的外发 ----------
 export interface Notice { key: string; hash: string; row: string; model: string; urgent?: boolean }

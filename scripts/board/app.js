@@ -162,8 +162,9 @@ function costChip({ model, tokens, usd, genSec, href }) {
 const ledgerRow = (t, b) => {
   const tc = taskCostOf(t.name);
   const m = tc?.byModel?.[0]?.model;
+  const duePrs = data.stats.chase.filter(r => r.task === t.name && r.url);
   return `<div class="row" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
-  <span class="st">${stepOf(t, b)}${t.outputs.length ? `<span class="outs">正式产出　${t.outputs.map(o => outLink(o)).join("　")}</span>` : ""}</span><span class="pgc">${bar(t)}<small>${t.items.length ? `已关 ${shutN(t)}/${t.items.length}` : "没有事项"}</small></span><span class="age">${ago(t.updated)}${tc?.total.calls ? `<span class="cost-tag">${m ? `${esc(shortModel(m))} · ` : ""}${fmtUsd(tc.total.usd)}</span>` : ""}</span></div>`;
+  <span class="st">${stepOf(t, b)}${duePrs.length ? `<span class="outs">催办到期 PR　${duePrs.map(r => `<a class="lk" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.id)}</a>`).join("　")}</span>` : ""}${t.outputs.length ? `<span class="outs">正式产出　${t.outputs.map(o => outLink(o)).join("　")}</span>` : ""}</span><span class="pgc">${bar(t)}<small>${t.items.length ? `已关 ${shutN(t)}/${t.items.length}` : "没有事项"}</small></span><span class="age">${ago(t.updated)}${tc?.total.calls ? `<span class="cost-tag">${m ? `${esc(shortModel(m))} · ` : ""}${fmtUsd(tc.total.usd)}</span>` : ""}</span></div>`;
 };
 const shipRow = t => {
   const tc = taskCostOf(t.name);

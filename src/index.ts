@@ -797,12 +797,29 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					: closeBlocker(l, task);
 				if (blocker) throw new Error(blocker);
 				// PR 没合并也没关：完成、取消、不归我们都不收。这次调用撤下/登记的 watch 和产出按改完的算；缓存不是终态的现查一次
-				const t = l.tasks.get(task);
-				const removed = new Set(p.watch_remove ?? []);
-				const watch = [...new Set([...(t?.watch ?? []), ...(p.watch_add ?? [])])].filter(w => !removed.has(w));
-				const outputs = changedOutputs(t?.outputs ?? [], { add: p.output_add, remove: p.output_remove });
-				const prBlock = prBlocker(task, p.status.trim(), await pendingPrs(taskPrs(l, task, { watch, outputs }), readPrStatus(), liveState));
+				const nextPrs = (table: Table) => {
+					const t = table.tasks.get(task);
+					const removed = new Set(p.watch_remove ?? []);
+					const watch = [...new Set([...(t?.watch ?? []), ...(p.watch_add ?? [])])].filter(w => !removed.has(w));
+					const outputs = changedOutputs(t?.outputs ?? [], { add: p.output_add, remove: p.output_remove });
+					return taskPrs(table, task, { watch, outputs });
+				};
+				const initialPrs = nextPrs(l);
+				const prStatus = readPrStatus();
+				const prBlock = prBlocker(task, p.status.trim(), await pendingPrs(initialPrs, prStatus, liveState));
 				if (prBlock) throw new Error(prBlock);
+				// 等待 gh / az 期间另一会话可能追加了事项、提问或新 PR：写入前重读任务表再核一次
+				const l2 = readTable();
+				const recheck = needsReview(p.status)
+					? doneBlocker(l2, task, p.agent ?? l2.tasks.get(task)?.agent, p.done_when, { add: p.output_add, remove: p.output_remove })
+					: closeBlocker(l2, task);
+				if (recheck) throw new Error(recheck);
+				const checked = new Set(initialPrs.map(pr => pr.key));
+				const addedPrs = nextPrs(l2).filter(pr => !checked.has(pr.key));
+				if (addedPrs.length) {
+					const addedBlock = prBlocker(task, p.status.trim(), await pendingPrs(addedPrs, readPrStatus(), liveState));
+					if (addedBlock) throw new Error(addedBlock);
+				}
 			}
 			if (p.after_add?.length) {
 				const error = afterError(l, task, undefined, p.after_add);

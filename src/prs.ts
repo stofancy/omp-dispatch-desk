@@ -116,9 +116,9 @@ export const liveState: Lookup = async p => {
 
 // state 为空：缓存里没有、现查也读不到；asOf：现查没结果、按缓存判断时，缓存最后读到的时间
 export interface Pending { pr: TaskPr; state?: PrState; asOf?: string }
-// 还没合并也没关的：缓存里已是合并/关闭的直接放过；其余并发现查（总时限 totalMs），读不到按缓存
+// 还没合并也没关的：只永久信任缓存里的 merged；closed（可能被重开）、open 和无缓存的都并发现查（总时限 totalMs），读不到不能放过
 export async function pendingPrs(prs: TaskPr[], status: Map<string, PrStatus>, lookup?: Lookup, totalMs = LIVE_TOTAL_MS): Promise<Pending[]> {
-	const todo = prs.filter(pr => !isFinal(status.get(pr.key)));
+	const todo = prs.filter(pr => status.get(pr.key)?.state !== "merged");
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<undefined>(resolve => (timer = setTimeout(() => resolve(undefined), totalMs)));
 	const live = await Promise.all(todo.map(pr => (lookup ? Promise.race([lookup(pr), deadline]) : undefined)));
@@ -126,18 +126,26 @@ export async function pendingPrs(prs: TaskPr[], status: Map<string, PrStatus>, l
 	const out: Pending[] = [];
 	todo.forEach((pr, n) => {
 		const cached = status.get(pr.key);
+		if (live[n] === "merged" || live[n] === "closed") return;
 		const state = live[n] ?? cached?.state;
-		if (state === "merged" || state === "closed") return;
 		out.push({ pr, state, ...(!live[n] && cached?.seen ? { asOf: cached.seen } : {}) });
 	});
 	return out;
 }
 
-const ago = (ts: string, now: number) => Math.max(0, Math.round((now - Date.parse(ts)) / 60_000));
+const ago = (ts: string, now: number) => {
+	const at = Date.parse(ts);
+	return Number.isFinite(at) ? Math.max(0, Math.round((now - at) / 60_000)) : undefined;
+};
 export function prBlocker(name: string, status: string, pending: Pending[], now = Date.now()): string | undefined {
 	if (!pending.length) return undefined;
 	const list = pending.map(({ pr, state, asOf }) => {
-		const what = state === "open" ? (asOf ? `open as of ${ago(asOf, now)} min ago; live check failed` : "open") : "state unreadable";
+		const mins = asOf ? ago(asOf, now) : undefined;
+		const what = state === "open"
+			? (mins !== undefined ? `open as of ${mins} min ago; live check failed` : "open")
+			: state === "closed"
+				? (mins !== undefined ? `closed as of ${mins} min ago; live check failed` : "closed in cache; live check failed")
+				: "state unreadable";
 		return `${pr.url} (${what}; attached via ${pr.from.join(", ")})`;
 	}).join("; ");
 	return `${name} cannot close as ${status}: these PRs are not merged or closed yet: ${list}. A task stays open until its PRs are merged or closed, including PRs deliberately left unmerged; keep chasing them (an item in state 等别人 with waiting_who and chase). If a PR is not this task's to wait on, remove its link from the item's pr/source/artifacts, the watch list or the outputs, or mark that item 不归我们.`;

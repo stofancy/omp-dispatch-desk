@@ -56,21 +56,46 @@ test("planWatching：未完成任务照旧；已关闭任务挂着、缓存不�
 	expect(plan).toEqual([...open, { name: "Shut", watch: ["https://github.com/o/r/pull/8"] }]);
 });
 
+test("pendingPrs：缓存 closed 可能被重开，仍会现查；重开或查不到都拦截，现查仍 closed 放过", async () => {
+	const l = fixture(["task", "A", { agent: "A", done_when: "x", watch_add: ["https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2", "https://github.com/o/r/pull/3"] }]);
+	const st = status({
+		[githubKey("o/r", 1)]: { state: "closed", seen: "2026-12-03T11:50:00Z" },
+		[githubKey("o/r", 2)]: { state: "closed", seen: "2026-12-03T11:50:00Z" },
+		[githubKey("o/r", 3)]: { state: "closed", seen: "2026-12-03T11:50:00Z" },
+	});
+	const asked: number[] = [];
+	const pending = await pendingPrs(taskPrs(l, "A"), st, async p => {
+		asked.push(p.number);
+		return p.number === 1 ? "open" : p.number === 2 ? undefined : "closed";
+	});
+	expect(asked).toEqual([1, 2, 3]);
+	expect(pending.map(p => [p.pr.number, p.state])).toEqual([[1, "open"], [2, "closed"]]);
+	const msg = prBlocker("A", "完成", pending, Date.parse("2026-12-03T12:00:00Z"))!;
+	expect(msg).toContain("pull/1 (open;");
+	expect(msg).toContain("pull/2 (closed as of 10 min ago; live check failed;");
+});
+
 test("看板：已关任务的未合并 PR、只在 watch 里没人追的 PR、没挂任务的自己的 PR 进需要整理；只在 watch 里且两天没动静的算催办到期", () => {
 	const l = fixture(
 		["task", "A", { agent: "A", done_when: "x", watch_add: [GH] }],
 		["task", "B", { agent: "B", done_when: "x" }], ["item", "B", { id: "T1", state: "完成", pr: "https://github.com/o/r/pull/8" }], ["task", "B", { status: "取消" }],
+		["task", "C", { agent: "C", done_when: "x", watch_add: ["https://github.com/o/r/pull/9"] }], ["task", "C", { status: "取消" }],
 	);
 	const st = status({
 		[githubKey("o/r", 7)]: { state: "open", updated: "2026-12-01T00:00:00Z" },
 		[githubKey("o/r", 8)]: { state: "open", updated: "2026-12-03T00:00:00Z" },
+		[githubKey("o/r", 9)]: { state: "open", updated: "2026-12-01T00:00:00Z" },
 		[githubKey("o/r", 10)]: { state: "open", mine: true, url: "https://github.com/o/r/pull/10" },
 		[githubKey("o/r", 11)]: { state: "open", mine: false, url: "https://github.com/o/r/pull/11" },
 	});
-	expect(openPrs(l, st, "2026-12-03").map(p => [p.task, p.url, p.closed, p.due])).toEqual([["A", GH, false, true], ["B", "https://github.com/o/r/pull/8", true, false]]);
+	expect(openPrs(l, st, "2026-12-03").map(p => [p.task, p.url, p.closed, p.due])).toEqual([
+		["A", GH, false, true],
+		["B", "https://github.com/o/r/pull/8", true, false],
+		["C", "https://github.com/o/r/pull/9", true, false],
+	]);
 	expect(unattachedPrs(l, st)).toEqual(["https://github.com/o/r/pull/10"]);
 	const s = stats(l, "2026-12-03", "", st);
-	expect(s.chase).toContainEqual({ task: "A", id: "o/r#7", url: GH });
+	expect(s.chase).toEqual([{ task: "A", id: "o/r#7", url: GH }]);
 	const odd = s.odd.map(o => `${o.task}:${o.text}`);
 	expect(odd.some(t => t.startsWith("B:任务已关闭，但挂着的 PR 还没合并"))).toBe(true);
 	expect(odd.some(t => t.startsWith("A:PR 只登记在 watch"))).toBe(true);

@@ -200,14 +200,14 @@ def github(state, watched, failed):
             continue
         if p.get("state") != "open":
             repo, n = m.group(1), m.group(2)
-            try:  # 两轮之间收到的评论（比如「合并后记得回填工单」）关闭前沿同一游标补读一次；读不了就不清状态，下一轮再来
+            merged_at = p.get("merged_at") or ""
+            mark(state, gh_key(repo, n), "merged" if merged_at else "closed", url)
+            try:  # 两轮之间收到的评论（比如「合并后记得回填工单」）关闭前沿同一游标补读一次；读不了就不清游标，下一轮再来
                 since = max(seen[url], iso_ago(2 * 86400))  # 老版本不清已关闭 PR 的游标，存着的可能是几周前的：只补读最近两天，不把旧评论全翻出来
                 emit(collect(repo, n, since), since, me, url, f"{repo}#{n} {p['title'][:60]}", line_of(p["title"]), repo, n, {}, {})
             except Exception as exc:
                 failed.append(f"github {repo}#{n} final read: {exc}")
                 continue
-            merged_at = p.get("merged_at") or ""
-            mark(state, gh_key(repo, n), "merged" if merged_at else "closed", url)
             if merged_at and merged_at > seen[url] and (p.get("merged_by") or {}).get("login") != me and merged_at >= iso_ago(2 * 86400):
                 gh_event((p.get("merged_by") or {}).get("login", "?"), f"{m.group(1)}#{m.group(2)} {p['title'][:60]}", p["html_url"], line=line_of(p["title"]), note="merged")
             seen.pop(url)

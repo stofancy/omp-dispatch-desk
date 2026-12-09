@@ -131,12 +131,30 @@ export function receiptsOf(toolName: string, input: Record<string, unknown> | un
 	return a ? [a] : [];
 }
 
+// bash 里跑的 MCP 命令（omp 把每个 MCP 工具也装成同名命令，如 mcp__atlassian_addoreditjiraissuecomment KEY …）：
+// 按命令名认写操作；成立要看回执：退出码为 0（bash 结果里没有「exit code N」），输出里有解析得了的 JSON 且没有报错字段
+const MCP_COMMAND = /^[\s&]*(?:\w+=\S*\s+)*(?:\S*\/)?(mcp__[a-z0-9-]+_[A-Za-z0-9_]+)(?=\s|$)/i;
+function mcpBashReceipt(simple: string, out: string): Action | undefined {
+	const name = MCP_COMMAND.exec(simple)?.[1];
+	const op = name?.replace(/^mcp__[a-z0-9-]+?_/i, "");
+	if (!name || !op || MCP_READ.test(op) || !MCP_WRITE.test(op)) return undefined;
+	if (/\[exit code [1-9]\d*\]/.test(out)) return undefined;
+	const replies = jsonObjects(out);
+	if (!replies.length || replies.some(o => o.error || o.isError === true || o.errors)) return undefined;
+	const link = /https:\/\/[\w.-]+\.(?:atlassian\.net|visualstudio\.com)\/\S+|https:\/\/dev\.azure\.com\/\S+/.exec(out)?.[0]?.replace(/["',)}\]]+$/, "") ?? "";
+	return { type: "mcp", target: name, link };
+}
+
 export function receiptOf(toolName: string, input: Record<string, unknown> | undefined, resultText: string, isError: boolean): Action | undefined {
 	if (toolName === "bash") {
 		const cmd = String(input?.command ?? "");
 		const simples = commands(cmd);
 		for (const c of simples) {
 			const a = ghReceipt(c, resultText);
+			if (a) return a;
+		}
+		if (!isError) for (const c of simples) {
+			const a = mcpBashReceipt(c, resultText);
 			if (a) return a;
 		}
 		return slackReceipt(cmd, resultText);
@@ -150,7 +168,7 @@ export function receiptOf(toolName: string, input: Record<string, unknown> | und
 
 // 要不要在调用开始时先留着参数：只是省得对每个调用都存，不做判断
 export const worthKeeping = (toolName: string, input: Record<string, unknown> | undefined): boolean =>
-	toolName === "bash" ? /slack|push|\bgh\b/.test(String(input?.command ?? "")) : toolName.startsWith("mcp__") || String(input?.path ?? "").startsWith("xd://mcp__");
+	toolName === "bash" ? /slack|push|\bgh\b|mcp__/.test(String(input?.command ?? "")) : toolName.startsWith("mcp__") || String(input?.path ?? "").startsWith("xd://mcp__");
 
 // MCP 工具名形如 mcp__<server>_<operation>；按操作名排除读操作，再认写操作
 const MCP_READ = /^(get|list|search|read|query|fetch|discover|executeread)|(^|_)(read|get|list|search)$/i;

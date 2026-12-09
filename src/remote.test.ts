@@ -88,3 +88,14 @@ test("拆简单命令：引号、$( )、( ) 里面的分隔符不算；引号没
 	expect(commands(`echo "it's fine" | wc -l`).map(s => s.trim())).toEqual([`echo "it's fine"`, "wc -l"]);
 	expect(commands("echo don't | wc; ls")).toEqual(["echo don't | wc; ls"]);
 });
+
+test("bash 里跑的 MCP 写命令：成功回执才记；读命令、报错、非零退出不记", () => {
+	const ok = '{"data":{"commentId":"123","self":"https://serko.atlassian.net/rest/api/3/issue/1/comment/123"}}';
+	expect(run("mcp__atlassian_addoreditjiraissuecomment CNP-1 -j @c.json", ok)).toEqual({ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "https://serko.atlassian.net/rest/api/3/issue/1/comment/123" });
+	expect(run("cat x | mcp__ado_repo_pull_request_thread_write --action create", '{"id":7}')?.target).toBe("mcp__ado_repo_pull_request_thread_write");
+	expect(run("mcp__atlassian_getjiraissue CNP-1", ok)).toBeUndefined();
+	expect(run("mcp__atlassian_editjiraissue CNP-1 -j x", '{"error":"forbidden"}')).toBeUndefined();
+	expect(run("mcp__atlassian_editjiraissue CNP-1 -j x", "unknown flag\n[exit code 2]")).toBeUndefined();
+	expect(run("mcp__atlassian_editjiraissue CNP-1 -j x", ok, true)).toBeUndefined();
+	expect(run("echo mcp__atlassian_editjiraissue", ok)).toBeUndefined();
+});

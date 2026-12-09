@@ -1,6 +1,7 @@
 """定时轮询（建议每 5 分钟）：PR 有别人的新评论、改动请求或合并，就写成外部消息；approve 只在凑齐可合并时推一次。ADO 的投票照旧。只读。
 
-看哪些 PR：你自己开着的，加上未完成任务登记要盯的（别人开的也算；插件写在 state/watch.json）。
+看哪些 PR：你自己开着的，加上任务挂着、还没合并或关闭的（别人开的也算；任务已关闭也照看；插件写在 state/watch.json）。
+每个 PR 现在的状态（open / merged / closed）记进 state/pr.json 的 status：插件据此不让挂着未合并 PR 的任务结束。
 GitHub 走 gh CLI；Azure DevOps 走 az CLI，只有 config.json 里配了 ado.org 才查。
 一个 PR 第一次看到只记下当前位置。按 PR 标题开头的卡号归到一条线（config.json 的 line_pattern），没有卡号的用登记它的任务。
 """
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import hashlib
 
@@ -117,6 +118,29 @@ def emit(hits, since, me, url, where, line, repo, n, waiting, pushed):
     return newest
 
 
+def gh_key(repo, n):
+    """和插件 src/prs.ts 的 githubKey 同一种写法：任务结束时按它查 PR 现在的状态。"""
+    return f"github:{repo}#{n}".lower()
+
+
+def ado_key(org, project, repo, n):
+    """和插件 src/prs.ts 的 adoKey 同一种写法（名字解码后小写）。"""
+    return f"ado:{unquote(org)}/{unquote(project)}/{unquote(repo)}#{n}".lower()
+
+
+def mark(state, key, pr_state, url, updated=None, mine=None, **extra):
+    """记下 PR 现在的状态：open / merged / closed。since 是进入这个状态的时间，状态没变就不动。"""
+    status = state.setdefault("status", {})
+    prev = status.get(key) or {}
+    now = iso_now()
+    entry = {**prev, **extra, "state": pr_state, "url": url, "seen": now, "since": prev.get("since") if prev.get("state") == pr_state else now}
+    if updated:
+        entry["updated"] = updated
+    if mine is not None:
+        entry["mine"] = mine
+    status[key] = entry
+
+
 def github(state, watched, failed):
     me = state.get("gh_me") or state.setdefault("gh_me", run_json(["gh", "api", "user"])["login"])
     seen = state.setdefault("gh", {})
@@ -133,8 +157,11 @@ def github(state, watched, failed):
             failed.append(f"github {w['repo']}#{w['number']}: {exc}")
             continue
         if p.get("state") == "open":
-            prs.append({"url": p["html_url"], "number": p["number"], "repository": {"nameWithOwner": w["repo"]}, "title": p["title"], "updatedAt": p["updated_at"], "task": w["task"]})
+            prs.append({"url": p["html_url"], "number": p["number"], "repository": {"nameWithOwner": w["repo"]}, "title": p["title"], "updatedAt": p["updated_at"], "task": w["task"], "mine": (p.get("user") or {}).get("login") == me})
+        else:  # 任务挂着的 PR 已合并或关闭：记下终态，任务才能结束
+            mark(state, gh_key(w["repo"], w["number"]), "merged" if p.get("merged_at") else "closed", p.get("html_url") or f"https://github.com/{w['repo']}/pull/{w['number']}")
     for pr in prs:
+        mark(state, gh_key(pr["repository"]["nameWithOwner"], pr["number"]), "open", pr["url"], updated=pr["updatedAt"], mine=pr.get("mine", True))
         url, since = pr["url"], seen.get(pr["url"])
         line = line_of(pr["title"]) or pr.get("task")
         if since is None:
@@ -173,13 +200,14 @@ def github(state, watched, failed):
             continue
         if p.get("state") != "open":
             repo, n = m.group(1), m.group(2)
-            try:  # 两轮之间收到的评论（比如「合并后记得回填工单」）关闭前沿同一游标补读一次；读不了就不清状态，下一轮再来
+            merged_at = p.get("merged_at") or ""
+            mark(state, gh_key(repo, n), "merged" if merged_at else "closed", url)
+            try:  # 两轮之间收到的评论（比如「合并后记得回填工单」）关闭前沿同一游标补读一次；读不了就不清游标，下一轮再来
                 since = max(seen[url], iso_ago(2 * 86400))  # 老版本不清已关闭 PR 的游标，存着的可能是几周前的：只补读最近两天，不把旧评论全翻出来
                 emit(collect(repo, n, since), since, me, url, f"{repo}#{n} {p['title'][:60]}", line_of(p["title"]), repo, n, {}, {})
             except Exception as exc:
                 failed.append(f"github {repo}#{n} final read: {exc}")
                 continue
-            merged_at = p.get("merged_at") or ""
             if merged_at and merged_at > seen[url] and (p.get("merged_by") or {}).get("login") != me and merged_at >= iso_ago(2 * 86400):
                 gh_event((p.get("merged_by") or {}).get("login", "?"), f"{m.group(1)}#{m.group(2)} {p['title'][:60]}", p["html_url"], line=line_of(p["title"]), note="merged")
             seen.pop(url)
@@ -203,9 +231,16 @@ def ado(state, org, watched, failed):
             failed.append(f"ado {w['repo']}!{w['id']}: {exc}")
             continue
         if p.get("status") == "active":
-            prs.append({**p, "task": w["task"]})
+            prs.append({**p, "task": w["task"], "mine": False})
+        else:  # completed = 合并了；abandoned = 放弃
+            mark(state, ado_key(org, w["project"], w["repo"], w["id"]), "merged" if p.get("status") == "completed" else "closed",
+                 f"{base}/{quote(w['project'])}/_git/{quote(w['repo'])}/pullrequest/{w['id']}")
+    live = set()
     for pr in prs:
         proj, repo, pid = pr["repository"]["project"]["name"], pr["repository"], pr["pullRequestId"]
+        key = ado_key(org, proj, repo["name"], pid)
+        live.add(key)
+        mark(state, key, "open", f"{base}/{quote(proj)}/_git/{quote(repo['name'])}/pullrequest/{pid}", mine=pr.get("mine", True), ado={"project": proj, "repo": repo["name"], "id": pid})
         line = line_of(pr["title"]) or pr.get("task")
         key = f"{proj}/{repo['name']}/{pid}"
         link = f"{base}/{quote(proj)}/_git/{quote(repo['name'])}/pullrequest/{pid}"  # 项目名带空格时也是一个合法链接，才能和登记的盯办项对上
@@ -229,6 +264,17 @@ def ado(state, org, watched, failed):
                 if c.get("author", {}).get("id") != me:
                     write_event("ado", c["author"].get("displayName", "?"), where, f"{link}?discussionId={t['id']}", line=line, note="comment", text=c.get("content"))
         seen[key] = {"since": newest, "votes": votes}
+    for key, st in list(state.get("status", {}).items()):  # 上轮还开着、这轮不在 active 里也没人登记的（自己开的被合并或放弃了）：单独读一次终态
+        if not key.startswith(f"ado:{org.lower()}/") or st.get("state") != "open" or key in live or not st.get("ado"):
+            continue
+        a = st["ado"]
+        try:
+            p = run_json([*rest, f"{base}/{quote(a['project'])}/_apis/git/repositories/{quote(a['repo'])}/pullrequests/{a['id']}?api-version=7.1"])
+        except Exception as exc:
+            failed.append(f"ado {a['repo']}!{a['id']} final state: {exc}")
+            continue
+        if p.get("status") != "active":
+            mark(state, key, "merged" if p.get("status") == "completed" else "closed", st["url"])
 
 
 def main():

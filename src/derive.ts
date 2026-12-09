@@ -1,3 +1,4 @@
+import { type PrStatus, prLabel, taskPrs } from "./prs";
 import { type Ask, type Item, type State, type Table, type Task, GENERAL, TIDY_KINDS, blankTask, isDone, itemRef, localDay, needsReview, openTasks, stateOf, taskAsks, tidyItems } from "./table";
 
 // 认不出的旧写法按字面粗分，分不出的算进行中，账面仍会提醒整理。
@@ -195,8 +196,34 @@ export function holdStats(l: Table) {
 }
 
 export const lacksOutput = (t: Task, outputsSince = "") => !t.outputs.length && needsReview(t.status) && (!outputsSince || !!t.closedAt && localDay(t.closedAt) >= outputsSince);
-export interface Ref { task: string; id: string }
-export function stats(l: Table, day: string, outputsSince = "") {
+export interface Ref { task: string; id: string; url?: string }
+// 在途 PR：任务挂着、轮询记下的状态还是 open 的（没读到状态的不算在途，结束时会现查）。
+// items 为空 = 只在 watch / 产出里，没有事项在追：最后动静超过 PR_CHASE_DAYS 天就算催办到期
+export const PR_CHASE_DAYS = 2;
+export interface OpenPr { task: string; url: string; label: string; items: string[]; closed: boolean; due: boolean }
+export function openPrs(l: Table, prStatus: Map<string, PrStatus>, day: string): OpenPr[] {
+	const out: OpenPr[] = [];
+	const cutoff = Date.parse(`${day}T23:59:59`) - PR_CHASE_DAYS * 864e5;
+	for (const t of l.tasks.values()) {
+		for (const pr of taskPrs(l, t.name)) {
+			const st = prStatus.get(pr.key);
+			if (st?.state !== "open") continue;
+			const items = pr.from.filter(f => f !== "watch" && f !== "产出");
+			const closed = isDone(t.status);
+			const last = Date.parse(st.updated ?? st.since ?? "");
+			out.push({ task: t.name, url: pr.url, label: prLabel(pr), items, closed, due: !closed && !items.length && !Number.isNaN(last) && last <= cutoff });
+		}
+	}
+	return out;
+}
+// 用户自己开着、哪个任务都没挂的 PR
+export function unattachedPrs(l: Table, prStatus: Map<string, PrStatus>): string[] {
+	const attached = new Set<string>();
+	for (const t of l.tasks.values()) for (const pr of taskPrs(l, t.name)) attached.add(pr.key);
+	return [...prStatus.entries()].filter(([k, s]) => s.state === "open" && s.mine && !attached.has(k)).map(([k, s]) => s.url ?? k);
+}
+
+export function stats(l: Table, day: string, outputsSince = "", prStatus: Map<string, PrStatus> = new Map()) {
 	const live = liveTasks(l), groups = pendingByTask(l);
 	const you = {
 		n: 0, asks: 0, items: 0, oldest: groups.length ? oldestOf(groups[0]) : undefined,
@@ -221,6 +248,13 @@ export function stats(l: Table, day: string, outputsSince = "") {
 		}
 	}
 	const odd: Array<{ task: string; text: string }> = [], closedToday: Task[] = [];
+	const prs = openPrs(l, prStatus, day);
+	for (const p of prs) {
+		if (p.closed) odd.push({ task: p.task, text: `任务已关闭，但挂着的 PR 还没合并：${p.url}（处理办法等你定）` });
+		else if (!p.items.length) odd.push({ task: p.task, text: `PR 只登记在 watch 或产出里，没有事项在追：${p.url}；建一个事项记等别人、等谁和催办日期` });
+		if (p.due) chase.push({ task: p.task, id: p.label, url: p.url }); // 没有事项：id 是 PR 短名，看板按 url 显示
+	}
+	for (const url of unattachedPrs(l, prStatus)) odd.push({ task: GENERAL, text: `PR 没挂任何任务：${url}；挂到对应任务的事项 pr 字段` });
 	let shut = 0;
 	const liveNames = new Set(live.map(t => t.name));
 	for (const t of l.tasks.values()) {
@@ -241,7 +275,7 @@ export function stats(l: Table, day: string, outputsSince = "") {
 		for (const { item, kind, reasons } of tidyItems(l, task, day)) odd.push({ task, text: `${item.id} ${item.title}：${TIDY_KINDS[kind]}（${reasons.join("；")}）` });
 	}
 	return {
-		you, blocked, chase, review, balls,
+		you, blocked, chase, review, balls, prs,
 		open: balls.you.length + balls.us.length + balls.them.length + balls.none.length,
 		shut, today: closedToday.sort((a, b) => Date.parse(b.closedAt!) - Date.parse(a.closedAt!)).map(t => t.name),
 		odd, holds: countHolds(l, live, you.n),

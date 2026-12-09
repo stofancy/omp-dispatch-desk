@@ -146,3 +146,28 @@ print(json.dumps([a, b, c, d, len(glob.glob(os.environ["DISPATCH_DESK_HOME"] + "
 	if (r.exitCode) throw new Error(r.stderr.toString());
 	expect(JSON.parse(r.stdout.toString())).toEqual([true, true, true, true, 4]);
 });
+
+test("记下 PR 状态：登记的 PR 开着记 open；合并后记 merged、关掉没合记 closed，键和插件一致", () => {
+	const r = py(`
+import pr_poll
+pr_poll.gh_event = lambda *a, **k: None
+S = {"gh_me": "me", "gh": {}}
+P = {"state": "open", "merged_at": None}
+def fake(args):
+    a = " ".join(args)
+    if "search prs" in a: return []
+    if args[:2] == ["gh", "api"] and "/pulls/" in args[2] and args[2].count("/") == 4:
+        n = int(args[2].rsplit("/", 1)[1])
+        return {"state": P["state"] if n == 7 else "closed", "merged_at": P["merged_at"] if n == 7 else None, "html_url": f"https://github.com/O/r/pull/{n}", "number": n, "title": "t", "updated_at": "2026-01-01T00:00:00Z", "user": {"login": "bob"}}
+    return []
+pr_poll.run_json = fake
+PLAN = [{"repo": "O/r", "number": 7, "task": "T"}, {"repo": "O/r", "number": 9, "task": "T"}]
+out = []
+pr_poll.github(S, PLAN, [])
+out.append({k: (v["state"], v.get("mine")) for k, v in S["status"].items()})
+P.update(state="closed", merged_at="2026-01-02T00:00:00Z")
+pr_poll.github(S, PLAN, [])
+out.append({k: v["state"] for k, v in S["status"].items()})
+print(json.dumps(out))`);
+	expect(r).toEqual([{ "github:o/r#7": ["open", false], "github:o/r#9": ["closed", null] }, { "github:o/r#7": "merged", "github:o/r#9": "closed" }]);
+});

@@ -16,6 +16,7 @@ import { pendingByTask, type PendingGroup } from "./derive";
 import { type Table, logError, openItems, openTasks, ownerOfReviewer, readTable, taskOfReviewer, writeAtomic } from "./table";
 import type { Monitoring } from "./views";
 import { observed, watchPlan } from "./watch";
+import { planWatching, readPrStatus } from "./prs";
 
 const WIDGET_KEY = "dispatch-desk";
 const HELD_GRACE_MS = 15_000; // 子代理写完交回后这么久 omp 还没送，就由程序送
@@ -324,7 +325,7 @@ export function createScreen(deps: ScreenDeps) {
 				const open = openTasks(l);
 				const items = openItems(l).sort((a, b) => b.updated.localeCompare(a.updated)); // 最近动过的在前
 				const tasks = open.map(t => ({ name: t.name, title: t.title, goal: t.goal, items: items.filter(i => i.line === t.name).slice(0, 6).map(i => i.title) }));
-				const plan = { ...watchPlan(open.map(t => ({ name: t.name, watch: t.watch })), sources()), tasks };
+				const plan = { ...watchPlan(planWatching(l, open, readPrStatus()), sources()), tasks }; // 挂着没合并的 PR 任务关了也照样轮询
 				mkdirSync(join(WATCH_PLAN, ".."), { recursive: true });
 				writeAtomic(WATCH_PLAN, JSON.stringify(plan, null, 1));
 			} catch (err) {

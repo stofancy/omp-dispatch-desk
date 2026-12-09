@@ -145,7 +145,7 @@ function mcpBashReceipts(cmd: string, out: string): Action[] {
 		const m = MCP_COMMAND.exec(simple.replace(WRAPPER, ""));
 		if (!m || /(?:^|\s)(?:-h|--help)(?=\s|$)/.test(m[2])) continue;
 		// 上传附件的第一步只领一个上传地址，Jira 上什么都没变
-		if (/uploadAttachment/i.test(m[2])) continue;
+		if (/executewrite$/i.test(m[1]) && /["']?name["']?\s*[:=]\s*\\?["']?uploadAttachment/i.test(m[2])) continue;
 		if (isMcpWrite(m[1])) writes.add(m[1]);
 	}
 	if (!writes.size || MCP_FAILED.test(out)) return [];

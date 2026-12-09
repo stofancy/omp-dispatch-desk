@@ -114,6 +114,7 @@ test("bash 里的 MCP 写命令：--help、循环、包装、几条连写、一�
 	expect(targets("mcp__atlassian_editjiraissue A; mcp__atlassian_getjiraissue c A", "mcp__atlassian_editjiraissue: missing required argument `cloudId`\n" + ok)).toEqual([]);
 	expect(targets("timeout -k 5 60 mcp__atlassian_editjiraissue c A -j x", ok)).toEqual(["mcp__atlassian_editjiraissue"]);
 	expect(targets("mcp__atlassian_executewrite c -j '{\"name\":\"uploadAttachmentToJiraIssue\"}'", ok)).toEqual([]);
+	expect(targets(`mcp__atlassian_addoreditjiraissuecomment c CNP-1 --commentBody "use uploadAttachmentToJiraIssue first"`, ok)).toEqual(["mcp__atlassian_addoreditjiraissuecomment"]);
 	for (const read of ["mcp__miro_image_get_upload_url", "mcp__miro_canvas_get_html_upload_url", "mcp__miro_table_get_latest_update_history", "mcp__miro_user_who_am_i"]) expect(targets(`${read} x`, ok)).toEqual([]);
 	for (const write of ["mcp__miro_board_share", "mcp__miro_comment_resolve", "mcp__github_fork_repository", "mcp__github_request_copilot_review"]) expect(targets(`${write} x`, ok)).toEqual([write]);
 });

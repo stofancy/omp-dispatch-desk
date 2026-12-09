@@ -140,7 +140,10 @@ export function prBlocker(name: string, status: string, pending: Pending[], now 
 		const what = state === "open" ? (asOf ? `open as of ${ago(asOf, now)} min ago; live check failed` : "open") : "state unreadable";
 		return `${pr.url} (${what}; attached via ${pr.from.join(", ")})`;
 	}).join("; ");
-	return `${name} cannot close as ${status}: these PRs are not merged or closed yet: ${list}. A task stays open until its PRs are merged or closed, including PRs deliberately left unmerged; keep chasing them (an item in state 等别人 with waiting_who and chase). If a PR is not this task's to wait on, remove its link from the item's pr/source/artifacts, the watch list or the outputs, or mark that item 不归我们.`;
+	const next = status.startsWith("完成")
+		? "Keep chasing them until they are merged or closed: an item in state 等别人 with waiting_who and chase."
+		: "Do not decide yourself what happens to these PRs. Register a question for the operator with tasktable_ask, one per PR, naming this task and the PR, with concrete options for that PR, for example: close it; move it to another open task (name the task and the item); move it to 日常 as an item in state 等别人 with a chase date. Act on the operator's answer, then close the task.";
+	return `${name} cannot close as ${status}: these PRs are not merged or closed yet: ${list}. A task stays open until its PRs are merged or closed, including PRs deliberately left unmerged. ${next}`;
 }
 
 // PR 链接的短名：看板的催办到期里显示用

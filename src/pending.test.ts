@@ -170,3 +170,34 @@ test("对账只看对方回来的标识：线程回复、Confluence 页面、PR 
 	// 描述词当不了目标
 	expect(sameTarget("#init-b4b-tokenisation thread", new Set(["slack:C0777XYZ"]))).toBe(false);
 });
+
+test("Review9 探针：回执原样带 message.text、body、fields 时，正文和嵌套字段里的目标都不算", async () => {
+	const { receiptsOf } = await import("./remote");
+	const ids = (tool: string, args: Record<string, unknown>, out: string) => receiptsOf(tool, args, out, false).map(a => receiptIds(a, out));
+	// P1：发到 C0777XYZ，正文链接到 C0123ABC
+	const p1 = JSON.stringify({ ok: true, channel: "C0777XYZ", ts: "1700000001.000100", message: { text: "follow-up of <https://serko.slack.com/archives/C0123ABC/p1700000000123456>", ts: "1700000001.000100" } });
+	const [g1] = ids("bash", { command: "slack-api.sh chat.postMessage channel=C0777XYZ text=..." }, p1);
+	expect([sameTarget("C0123ABC", g1), sameTarget("C0777XYZ", g1)]).toEqual([false, true]);
+	// P3：线程回复，thread_ts 在 message 里
+	const p3 = JSON.stringify({ ok: true, channel: "C0777XYZ", ts: "1700000002.000200", message: { text: "x", thread_ts: "1700000000.123456" } });
+	const [g3] = ids("bash", { command: "slack-api.sh chat.postMessage channel=C0777XYZ thread_ts=1700000000.123456 text=x" }, p3);
+	expect([sameTarget("https://serko.slack.com/archives/C0777XYZ/p1700000000123456", g3), sameTarget("https://serko.slack.com/archives/C0777XYZ/p1700000009999999", g3)]).toEqual([true, false]);
+	// P9：同一次调用先读历史（带别的 permalink）再发
+	const p9 = `${JSON.stringify({ ok: true, messages: [{ text: "x", permalink: "https://serko.slack.com/archives/C0123ABC/p1700000000123456" }] })}\n${JSON.stringify({ ok: true, channel: "C0777XYZ", ts: "1700000003.000300" })}`;
+	const [g9] = ids("bash", { command: "slack-api.sh conversations.replies channel=C0777XYZ ts=1; slack-api.sh chat.postMessage channel=C0777XYZ text=x" }, p9);
+	expect([sameTarget("C0123ABC", g9), sameTarget("C0777XYZ", g9)]).toEqual([false, true]);
+	// P5：gh 单独成行的链接；命令正文里写的 #33 不算
+	const [g5] = ids("bash", { command: "gh pr comment 32 --body 'see https://github.com/stofancy/omp-dispatch-desk/pull/33'" }, "https://github.com/stofancy/omp-dispatch-desk/pull/32#issuecomment-1\n");
+	expect([sameTarget("https://github.com/stofancy/omp-dispatch-desk/pull/32", g5), sameTarget("https://github.com/stofancy/omp-dispatch-desk/pull/33", g5)]).toEqual([true, false]);
+	// P6 / CNP-1266 真实形状：Jira 评论回执只有 data.message、commentId、body，正文里的工单和 PR 都不算 → 没有标识
+	const p6 = JSON.stringify({ data: { message: "Comment added to CNP-1266 successfully", commentId: "363520", body: "PR: [x](https://dev.azure.com/serko/serko-enterprise/_git/serko-enterprise-b4b/pullrequest/77329) see https://serko.atlassian.net/browse/CNP-1166", appliedContentFormat: "markdown" } });
+	expect([...receiptIds({ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "" }, p6)]).toEqual([]);
+	// P7：data 层的 _links.webui 算；renderedBody、version.by.self 不算
+	const p7 = JSON.stringify({ data: { id: "1", renderedBody: "<a href='https://serko.atlassian.net/wiki/spaces/X/pages/222/T'>", version: { message: "edit", by: { self: "https://serko.atlassian.net/wiki/spaces/X/pages/333/U" } }, _links: { webui: "/spaces/X/pages/111/T" } } });
+	const g7 = receiptIds({ type: "mcp", target: "mcp__atlassian_updateconfluencecontent", link: "" }, p7);
+	expect([sameTarget("https://serko.atlassian.net/wiki/spaces/X/pages/111/T", g7), sameTarget("https://serko.atlassian.net/wiki/spaces/X/pages/222/T", g7), sameTarget("https://serko.atlassian.net/wiki/spaces/X/pages/333/U", g7)]).toEqual([true, false, false]);
+	// P8：editjiraissue 回执的 fields（parent、issuelinks）不算目标
+	const p8 = JSON.stringify({ key: "CNP-1165", self: "https://serko.atlassian.net/rest/api/3/issue/1", fields: { issuelinks: [{ outwardIssue: { key: "CNP-1166" } }], parent: { key: "CNP-1000" } } });
+	const g8 = receiptIds({ type: "mcp", target: "mcp__atlassian_editjiraissue", link: "" }, p8);
+	expect(["CNP-1165", "CNP-1166", "CNP-1000"].map(k => sameTarget(k, g8))).toEqual([true, false, false]);
+});

@@ -1071,7 +1071,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			n: z.number().optional().describe("close or move: number of an open question. decide: the question this decision answers, if any."),
 			outcome: z.string().optional().describe("close: answer or why it is moot."),
 			report: z.string().optional().describe("open: a report file that already opens with the 「要你定」 block (then options/recommend/why come from the block). send: the final draft file, exactly what will be sent."),
-			to: z.string().optional().describe("send: where it goes, with its exact identifier: Slack channel ID (e.g. C0123ABC) or thread link, PR URL, ticket key, page ID. The program matches the send's receipt against it; a send to anything else is reported as unreleased."),
+			to: z.string().optional().describe("send: where it goes, with its exact identifier: Slack channel ID (e.g. C0123ABC) or thread link, PR URL, ticket key, page ID. The program matches the identifiers the remote system returns (Slack channel/thread, returned links, ticket key) against it: a send matching this item before release is reported as unreleased; a receipt with no matching identifier is listed as 「没法自动对账」 for the operator to check."),
 			as: z.string().optional().describe("send: whose name it goes out under (the operator, a bot, ...)."),
 			check: z.enum(["pass", "unfixed", "none", "dictated"]).optional().describe("send: the one cold-read fact check of the final draft: pass = no defects left; unfixed = defects you did not fix (give unfixed); none = not done; dictated = the operator dictated the text himself, no check needed."),
 			unfixed: z.number().optional().describe("send with check=unfixed: how many defects are left unfixed (list them in the draft file's notes)."),

@@ -191,34 +191,32 @@ export function idsOf(s: string): Set<string> {
 // 回执这边的标识：只取对方系统成功后回给我们的标识，不解析命令文字（bash 的传参写法没有边界）。
 // 工具输出里的 JSON 逐层找标识字段，跳过正文字段：Slack 的 channel / ts / thread_ts / permalink，GitHub 的 html_url，
 // Jira、Confluence、ADO 返回的 self / url / href / webui 链接和 Jira 键。gh 的回执目标本身就是返回的链接
-const BODY_KEYS = new Set(["text", "blocks", "attachments", "body", "content", "commentBody", "description", "title", "summary", "markdown", "comment", "files", "file"]);
-const LINK_KEYS = /^(html_url|url|self|href|webui|tinyui|web|permalink|link)$/i;
-function walk(v: unknown, out: Set<string>, depth: number) {
-	if (depth > 6 || !v || typeof v !== "object") return;
-	if (Array.isArray(v)) {
-		for (const x of v.slice(0, 50)) walk(x, out, depth + 1);
-		return;
-	}
-	const o = v as Record<string, unknown>;
-	const channel = typeof o.channel === "string" ? o.channel : undefined;
-	const thread = typeof o.thread_ts === "string" ? o.thread_ts : (o.message as { thread_ts?: unknown } | undefined)?.thread_ts;
-	if (channel && /^[CDG][A-Z0-9]{6,}$/.test(channel)) {
-		out.add(`slack:${channel}`);
-		if (typeof thread === "string") out.add(`slack:${channel}@${thread}`);
-	}
-	if (typeof o.key === "string" && /^[A-Z][A-Z0-9]+-\d+$/.test(o.key)) out.add(`jira:${o.key}`);
-	for (const [k, x] of Object.entries(o)) {
-		if (BODY_KEYS.has(k)) continue;
-		if (typeof x === "string") {
-			if (LINK_KEYS.test(k)) for (const id of idsOf(x.startsWith("/") ? `https://relative${x}` : x)) out.add(id); // Confluence 的 webui 是相对路径
-		} else walk(x, out, depth + 1);
+const LINK_KEYS = /^(html_url|url|self|href|webui|tinyui|permalink|link)$/i;
+// 只看回复的顶层和 data 层（MCP 常把结果包在 data 里），不往下钻：正文、Jira 的 fields（parent、issuelinks）、历史消息都在更深处
+function topIds(v: unknown, out: Set<string>) {
+	if (!v || typeof v !== "object" || Array.isArray(v)) return;
+	const root = v as Record<string, unknown>;
+	for (const o of [root, root.data].filter((x): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x))) {
+		// Slack：channel、ts 在顶层；线程回复的 thread_ts 在 message 里（只取这一个字段，message.text 不看）
+		const channel = typeof o.channel === "string" ? o.channel : undefined;
+		const thread = typeof o.thread_ts === "string" ? o.thread_ts : (o.message as { thread_ts?: unknown } | undefined)?.thread_ts;
+		if (channel && /^[CDG][A-Z0-9]{6,}$/.test(channel)) {
+			out.add(`slack:${channel}`);
+			if (typeof thread === "string") out.add(`slack:${channel}@${thread}`);
+		}
+		if (typeof o.key === "string" && /^[A-Z][A-Z0-9]+-\d+$/.test(o.key)) out.add(`jira:${o.key}`);
+		const links = o._links && typeof o._links === "object" ? (o._links as Record<string, unknown>) : {};
+		for (const [k, x] of [...Object.entries(o), ...Object.entries(links)]) {
+			const u = typeof x === "string" ? x : typeof (x as { href?: unknown })?.href === "string" ? (x as { href: string }).href : undefined;
+			if (u && LINK_KEYS.test(k)) for (const id of idsOf(u.startsWith("/") ? `https://relative${u}` : u)) out.add(id); // Confluence 的 webui 是相对路径
+		}
 	}
 }
 export function receiptIds(action: { type?: unknown; target?: unknown; link?: unknown }, output: string): Set<string> {
 	const out = new Set<string>();
-	// 回执记下的目标和链接本身就取自对方的回复（Slack 的 channel 和 permalink、gh 返回的链接）
+	// 回执记下的目标和链接只取自回复的结构化字段或 gh 单独成行的链接（remote.ts 不再对原文跑链接正则）
 	for (const id of idsOf(`${String(action.target ?? "")} ${String(action.link ?? "")}`)) out.add(id);
-	for (const o of jsonObjects(output)) walk(o, out, 0);
+	for (const o of jsonObjects(output)) topIds(o, out);
 	return out;
 }
 // 输出里能解析的 JSON 对象（逐行或整段）

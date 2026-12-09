@@ -136,7 +136,7 @@ export function receiptsOf(toolName: string, input: Record<string, unknown> | un
 // 输出是整次调用合在一起的，分不清哪段回执是哪条命令的，所以按「拿不准就不记」：
 // 整次调用退出码为 0、输出里没有任何一条 MCP 命令的报错（「Error: …」「mcp__x: …」、error 字段），并且有解析得了的 JSON，才把其中每条写命令各记一次。
 // 循环里的同一条命令只记一次；-h/--help 不是写入
-const WRAPPER = /^(?:\s|&|!|\{|\(|(?:do|then|else|time|nohup|xargs|command|exec)\s|timeout\s+(?:-\S+\s+)*\S+\s|env\s+(?:-\S+\s+)*|\w+=\S*\s)+/;
+const WRAPPER = /^(?:\s|&|!|\{|\(|(?:do|then|else|time|nohup|xargs|command|exec)\s|timeout\s+(?:-[ks]\s+\S+\s+|-\S+\s+)*\S+\s|env\s+(?:-\S+\s+)*|\w+=\S*\s)+/;
 const MCP_COMMAND = /^(?:\S*\/)?(mcp__[a-z0-9-]+_[A-Za-z0-9_]+)(?=\s|$)(.*)$/is;
 const MCP_FAILED = /^Error:|^mcp__[\w-]+: |\[exit code [1-9]\d*\]/m;
 function mcpBashReceipts(cmd: string, out: string): Action[] {
@@ -144,6 +144,8 @@ function mcpBashReceipts(cmd: string, out: string): Action[] {
 	for (const simple of commands(cmd)) {
 		const m = MCP_COMMAND.exec(simple.replace(WRAPPER, ""));
 		if (!m || /(?:^|\s)(?:-h|--help)(?=\s|$)/.test(m[2])) continue;
+		// 上传附件的第一步只领一个上传地址，Jira 上什么都没变
+		if (/uploadAttachment/i.test(m[2])) continue;
 		if (isMcpWrite(m[1])) writes.add(m[1]);
 	}
 	if (!writes.size || MCP_FAILED.test(out)) return [];

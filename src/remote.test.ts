@@ -118,3 +118,14 @@ test("bash 里的 MCP 写命令：--help、循环、包装、几条连写、一�
 	for (const read of ["mcp__miro_image_get_upload_url", "mcp__miro_canvas_get_html_upload_url", "mcp__miro_table_get_latest_update_history", "mcp__miro_user_who_am_i"]) expect(targets(`${read} x`, ok)).toEqual([]);
 	for (const write of ["mcp__miro_board_share", "mcp__miro_comment_resolve", "mcp__github_fork_repository", "mcp__github_request_copilot_review"]) expect(targets(`${write} x`, ok)).toEqual([write]);
 });
+
+test("回执链接只取结构化字段或单独成行的链接：正文里的链接不算", () => {
+	const jira = JSON.stringify({ data: { message: "Comment added to CNP-1266 successfully", commentId: "363520", body: "PR: [x](https://dev.azure.com/serko/serko-enterprise/_git/serko-enterprise-b4b/pullrequest/77329)" } });
+	expect(receiptsOf("bash", { command: "mcp__atlassian_addoreditjiraissuecomment c CNP-1266 --commentBody x" }, jira, false).map(a => a.link)).toEqual([""]);
+	const page = JSON.stringify({ data: { id: "1", body: "see https://serko.atlassian.net/browse/CNP-1", url: "https://serko.atlassian.net/wiki/spaces/X/pages/111" } });
+	expect(receiptsOf("bash", { command: "mcp__atlassian_updateconfluencecontent c 111" }, page, false).map(a => a.link)).toEqual(["https://serko.atlassian.net/wiki/spaces/X/pages/111"]);
+	const slack = JSON.stringify({ ok: true, channel: "C0777XYZ", ts: "1700000001.000100", message: { text: "see https://serko.slack.com/archives/C0123ABC/p1700000000123456" } });
+	expect(receiptsOf("bash", { command: "slack-api.sh chat.postMessage channel=C0777XYZ text=x" }, slack, false).map(a => [a.target, a.link])).toEqual([["C0777XYZ", "slack:C0777XYZ/1700000001.000100"]]);
+	// gh：只认单独成行的链接；输出里夹在句子中的不算
+	expect(receiptsOf("bash", { command: "gh pr comment 32 -b x" }, "posted, see https://github.com/o/r/pull/33 for context\n", false)).toEqual([]);
+});

@@ -44,8 +44,9 @@ const SLACK_METHOD = /\b(chat\.(?:postMessage|update|delete|scheduleMessage)|rea
 const DRY_RUN = /\bgit\b[^\n]*?\bpush\b[^\n;&|]*(?:--dry-run|\s-[a-zA-Z]*n\b)/;
 const GH_WRITE = /^[\s&]*(?:\w+=\S*\s+)*(?:\S*\/)?gh\s+(pr|issue|release)\s+(create|edit|comment|merge|close|reopen|review|ready)\b/;
 const GH_API = /^[\s&]*(?:\w+=\S*\s+)*(?:\S*\/)?gh\s+api\b.*(?:\s-X\s*(?:POST|PATCH|PUT|DELETE)\b|--method[\s=](?:POST|PATCH|PUT|DELETE)\b|\s(?:-f|-F|--field|--raw-field|--input)\s)/i;
-const GH_URL = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+(?:#(?:issuecomment|pullrequestreview|discussion_r)-?\d+)?/;
-const GH_COMMENT_URL = /"html_url"\s*:\s*"(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+#(?:issuecomment|pullrequestreview|discussion_r)-?\d+)"/;
+// gh 成功后把链接单独打一行；只认单独成行的，正文里写的链接不算
+const GH_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+(?:#(?:issuecomment|pullrequestreview|discussion_r)-?\d+)?$/m;
+const GH_COMMENT_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+#(?:issuecomment|pullrequestreview|discussion_r)-?\d+$/;
 
 const noUserinfo = (u: string) => u.replace(/^(\w+:\/\/)[^/@\s]+@/, "$1");
 
@@ -83,8 +84,8 @@ function slackReceipt(cmd: string, out: string): Action | undefined {
 	const ok = replies.findLast(o => typeof o.ts === "string") ?? replies.at(-1) ?? {};
 	const channel = typeof ok.channel === "string" ? ok.channel : String(ok.channel && (ok.channel as { id?: string }).id ? (ok.channel as { id: string }).id : "");
 	const ts = typeof ok.ts === "string" ? ok.ts : typeof ok.message_ts === "string" ? ok.message_ts : "";
-	const permalink = /https:\/\/[\w.-]+\.slack\.com\/archives\/\w+\/p\d+\S*/.exec(out)?.[0] ?? "";
-	return { type: `slack.${method.split(".")[1]}`, target: channel, link: permalink || (channel && ts ? `slack:${channel}/${ts}` : "") };
+	// 只用回复里的 channel 和 ts；不在输出里搜 permalink（正文和同一次调用里读出来的历史都会带别的链接）
+	return { type: `slack.${method.split(".")[1]}`, target: channel, link: channel && ts ? `slack:${channel}/${ts}` : "" };
 }
 
 // 本地路径正向识别：/、./、../、file://、~ 开头；其余（host:path、ssh://、https://）都当远端
@@ -115,7 +116,9 @@ function ghReceipt(simple: string, out: string): Action | undefined {
 		return undefined;
 	}
 	if (GH_API.test(simple)) {
-		const url = GH_COMMENT_URL.exec(out)?.[1];
+		// gh api 回的 JSON：只取顶层 html_url
+		const top = jsonObjects(out).find(o => typeof o.html_url === "string")?.html_url as string | undefined;
+		const url = top && GH_COMMENT_URL.test(top) ? top : undefined;
 		if (url) return { type: "gh api", target: url.replace(/#.*/, ""), link: url };
 	}
 	return undefined;
@@ -151,8 +154,18 @@ function mcpBashReceipts(cmd: string, out: string): Action[] {
 	if (!writes.size || MCP_FAILED.test(out)) return [];
 	const replies = jsonObjects(out);
 	if (!replies.length || replies.some(o => o.error || o.isError === true || o.errors)) return [];
-	const link = writes.size === 1 ? (/https:\/\/[\w.-]+\.(?:atlassian\.net|visualstudio\.com)\/\S+|https:\/\/dev\.azure\.com\/\S+/.exec(out)?.[0]?.replace(/["',)}\]]+$/, "") ?? "") : "";
+	// 链接只取回复 JSON 顶层或 data 层的链接字段，不在原文里搜（正文里常带别的工单、PR 链接）
+	const link = writes.size === 1 ? (replies.map(topLink).find(Boolean) ?? "") : "";
 	return [...writes].map(target => ({ type: "mcp", target, link }));
+}
+
+const LINK_FIELD = /^(html_url|url|self|href|permalink|link)$/i;
+function topLink(o: Record<string, unknown>): string | undefined {
+	for (const layer of [o, o.data]) {
+		if (!layer || typeof layer !== "object" || Array.isArray(layer)) continue;
+		for (const [k, v] of Object.entries(layer as Record<string, unknown>)) if (LINK_FIELD.test(k) && typeof v === "string" && /^https:\/\//.test(v)) return v;
+	}
+	return undefined;
 }
 
 export function receiptOf(toolName: string, input: Record<string, unknown> | undefined, resultText: string, isError: boolean): Action | undefined {

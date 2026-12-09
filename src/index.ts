@@ -26,11 +26,12 @@ import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow, readReviewing } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, logError, needsReview, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
+import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, logError, needsReview, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, dueReports, handoff, readReport, renderViews, reportMessage, since, snapshot, taskCard } from "./views";
 import { isChannelWatch, matchTask } from "./watch";
+import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
 
 const TICK_MS = 5_000;
 const STATUS_KEY = "dispatch-desk";
@@ -795,6 +796,13 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					? doneBlocker(l, task, agent, p.done_when, { add: p.output_add, remove: p.output_remove })
 					: closeBlocker(l, task);
 				if (blocker) throw new Error(blocker);
+				// PR 没合并也没关：完成、取消、不归我们都不收。这次调用撤下/登记的 watch 和产出按改完的算；缓存不是终态的现查一次
+				const t = l.tasks.get(task);
+				const removed = new Set(p.watch_remove ?? []);
+				const watch = [...new Set([...(t?.watch ?? []), ...(p.watch_add ?? [])])].filter(w => !removed.has(w));
+				const outputs = changedOutputs(t?.outputs ?? [], { add: p.output_add, remove: p.output_remove });
+				const prBlock = prBlocker(task, p.status.trim(), pendingPrs(taskPrs(l, task, { watch, outputs }), readPrStatus(), liveState));
+				if (prBlock) throw new Error(prBlock);
 			}
 			if (p.after_add?.length) {
 				const error = afterError(l, task, undefined, p.after_add);

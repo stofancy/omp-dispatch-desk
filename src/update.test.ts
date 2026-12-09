@@ -128,6 +128,29 @@ toolTest("挂着未合并 PR 的任务记不成完成、取消、不归我们；
 	assert.equal(readTable().tasks.get("B").status, "取消");
 `);
 
+toolTest("等待 gh 现查期间另一调用挂上新未合并 PR，写入前重读并拦截关闭", `
+	const { mkdirSync, writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const home = process.env.DISPATCH_DESK_HOME;
+	const bin = join(home, "bin");
+	mkdirSync(bin, { recursive: true });
+	writeFileSync(join(bin, "gh"), [
+		"#!/bin/sh",
+		"case \\"$2\\" in",
+		"  *pulls/1) sleep 0.15; printf '{\\"state\\":\\"closed\\",\\"merged_at\\":\\"2026-12-01T00:00:00Z\\"}' ;;",
+		"  *) printf '{\\"state\\":\\"open\\",\\"merged_at\\":null}' ;;",
+		"esac",
+	].join("\\n") + "\\n", { mode: 0o755 });
+	process.env.PATH = bin + ":" + process.env.PATH;
+	await create("C");
+	await task({ task: "C", watch_add: ["https://github.com/o/r/pull/1"] });
+	const closing = task({ task: "C", status: "取消" });
+	await new Promise(r => setTimeout(r, 30));
+	await task({ task: "C", watch_add: ["https://github.com/o/r/pull/2"] });
+	await assert.rejects(closing, /pull\\/2 .*open/);
+	assert.notEqual(readTable().tasks.get("C").status, "取消");
+`);
+
 toolTest("取消任务前必须关掉或改挂没答的提问", `
 	await create();
 	await open();

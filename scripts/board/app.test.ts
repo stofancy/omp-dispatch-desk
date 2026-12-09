@@ -56,6 +56,35 @@ test("总览分布按任务数画色带，不把同一任务的多个提问算�
 	expect(filtered).not.toContain('class="band b-you"');
 });
 
+test("没有等你事项、只有到期 watch PR 的任务，在催办到期筛选下直接显示 PR 链接", () => {
+	const render = loadApp(`(snapshot, filter) => {
+		data = snapshot;
+		tasks = new Map(snapshot.tasks.map(t => [t.name, t]));
+		flt = filter;
+		return pageNow();
+	}`);
+	const prUrl = "https://github.com/o/r/pull/7";
+	const snapshot = {
+		today: "2026-12-03", generated: "2026-12-03T00:00:00Z", answered: [], actions: [],
+		monitors: { tasks: {} },
+		tasks: [{
+			name: "P", ball: "none", updated: "", born: "2026-12-01T00:00:00Z",
+			items: [], outputs: [], counts: {}, progress: { closed: 0 },
+			mine: { n: 0, asks: [], items: [] },
+		}],
+		stats: {
+			open: 1, shut: 0, today: [], blocked: [], review: [], odd: [],
+			chase: [{ task: "P", id: "o/r#7", url: prUrl }],
+			balls: { you: [], us: [], them: [], none: ["P"] },
+			you: { n: 0, asks: 0, items: 0, tasks: [] },
+			holds: { you: { d: 0, v: 0 }, others: [], idle: 0 },
+		},
+	};
+	const html = render(snapshot, "chase");
+	expect(html).toContain(`href="${prUrl}"`);
+	expect(html).toContain(">o/r#7</a>");
+});
+
 type Card = { open?: string; scrollAsk?: string; y: number; hidden?: boolean };
 function scrollBody(scrollTop: number, cards: Card[]) {
 	const body = {

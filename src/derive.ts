@@ -209,8 +209,9 @@ export function openPrs(l: Table, prStatus: Map<string, PrStatus>, day: string):
 			const st = prStatus.get(pr.key);
 			if (st?.state !== "open") continue;
 			const items = pr.from.filter(f => f !== "watch" && f !== "产出");
+			const closed = isDone(t.status);
 			const last = Date.parse(st.updated ?? st.since ?? "");
-			out.push({ task: t.name, url: pr.url, label: prLabel(pr), items, closed: isDone(t.status), due: !items.length && !Number.isNaN(last) && last <= cutoff });
+			out.push({ task: t.name, url: pr.url, label: prLabel(pr), items, closed, due: !closed && !items.length && !Number.isNaN(last) && last <= cutoff });
 		}
 	}
 	return out;
@@ -249,7 +250,7 @@ export function stats(l: Table, day: string, outputsSince = "", prStatus: Map<st
 	const odd: Array<{ task: string; text: string }> = [], closedToday: Task[] = [];
 	const prs = openPrs(l, prStatus, day);
 	for (const p of prs) {
-		if (p.closed) odd.push({ task: p.task, text: `任务已关闭，但挂着的 PR 还没合并：${p.url}（处理办法等 Parker 定）` });
+		if (p.closed) odd.push({ task: p.task, text: `任务已关闭，但挂着的 PR 还没合并：${p.url}（处理办法等你定）` });
 		else if (!p.items.length) odd.push({ task: p.task, text: `PR 只登记在 watch 或产出里，没有事项在追：${p.url}；建一个事项记等别人、等谁和催办日期` });
 		if (p.due) chase.push({ task: p.task, id: p.label, url: p.url }); // 没有事项：id 是 PR 短名，看板按 url 显示
 	}

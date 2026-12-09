@@ -42,6 +42,11 @@ test("pendingPrs：缓存已是合并/关闭的放过；其余现查，读不到
 	expect(prBlocker("A", "取消", pending, Date.parse("2026-12-03T12:00:00Z"))).toContain("open as of 10 min ago; live check failed");
 	const msg = prBlocker("A", "取消", pending)!;
 	expect(msg).toContain("cannot close as 取消");
+	expect(msg).toContain("Register a question for the operator with tasktable_ask, one per PR");
+	for (const doneStatus of ["完成", "已完成", "done"]) {
+		expect(prBlocker("A", doneStatus, pending)).toContain("Keep chasing them");
+		expect(prBlocker("A", doneStatus, pending)).not.toContain("tasktable_ask");
+	}
 	expect(msg).toContain("https://github.com/o/r/pull/4 (state unreadable");
 	expect(prBlocker("A", "完成", [])).toBeUndefined();
 });

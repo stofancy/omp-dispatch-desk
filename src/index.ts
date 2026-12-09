@@ -30,7 +30,8 @@ import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutput
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
-import { BLOCK_FORMAT, askFile, blockOf, classReleased, decidedError, dueNotices, isOutbound, matchRelease, readReport, writeAskFile } from "./pending";
+import { type Hit, type PanelAction, type PanelState, type Painted, hitAt, keyAction, keyLabel, paintPanel } from "./panel";
+import { BLOCK_FORMAT, askFile, pendingList, blockOf, classReleased, decidedError, dueNotices, isOutbound, matchRelease, readReport, writeAskFile } from "./pending";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
 
@@ -57,6 +58,9 @@ interface Ctx extends HarnessHost {
 		setStatus?(key: string, text: string | undefined): void;
 		setWidget?(key: string, lines: string[] | undefined, options?: { placement: "aboveEditor" | "belowEditor" }): void;
 		rerenderMessage?(timestamp: number): void;
+		custom?(factory: (tui: unknown, theme: unknown, keys: unknown, done: (v: unknown) => void) => unknown, options?: Record<string, unknown>): Promise<unknown>;
+		input?(title: string, placeholder?: string): Promise<string | undefined>;
+		editor?(title: string, prefill?: string): Promise<string | undefined>;
 	};
 }
 interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[] }
@@ -509,11 +513,15 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		if (!answers.length || leftover || new Set(numbers).size !== numbers.length || numbers.some(n => !l.asks.has(n))) return;
 		for (const m of answers) {
 			const ask = l.asks.get(Number(m[1]));
-			if (!ask) continue;
-			record({ sid: session ?? "", kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${m[2]}`, n: ask.n, ...decisionVersion(ask, m[2]) });
-			record({ sid: session ?? "", kind: "ask_close", line: ask.line, n: ask.n, outcome: m[2], by: "operator" });
-			applyWatchApproval(ask, m[2], session ?? "");
+			if (ask) decideAsk(ask, m[2]);
 		}
+	};
+	// 用户拍板（编号短答或面板里点选项）：记决定和拍的是哪一版，关掉提问
+	const decideAsk = (ask: Ask, answer: string) => {
+		const sid = session ?? "";
+		record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer) });
+		record({ sid, kind: "ask_close", line: ask.line, n: ask.n, outcome: answer, by: "operator" });
+		applyWatchApproval(ask, answer, sid);
 	};
 	// 拍板记下拍的是哪一版：「要你定」块的哈希和正文哈希；发件箱的「放行」记终稿哈希，「整类放行」记类别
 	const decisionVersion = (ask: Ask, answer: string): Record<string, string> => {
@@ -529,6 +537,84 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		}
 		return out;
 	};
+	// ---------- 待定面板：Alt+J 或 /待定；主会话在跑也能开 ----------
+	const openPanel = async (ctx: Ctx) => {
+		if (!isMain(ctx) || !on(ctx)) return ctx.ui.notify("调度器模式没开：先 /调度", "warning");
+		if (!ctx.ui.custom) return ctx.ui.notify("这个 omp 版本不支持自定义面板", "warning");
+		const { jsx } = (await import("@oh-my-pi/pi-tui")) as unknown as { jsx(type: string, props: Record<string, unknown>): unknown };
+		let st: PanelState = { sel: 0, scroll: 0, full: false };
+		let painted: Painted | undefined;
+		let items = pendingList(readTable());
+		const seenAt = Date.now();
+		const markRead = () => {
+			const p = items[st.sel];
+			const r = p?.path ? readReport(p.path) : undefined;
+			if (p?.path && r && readTable().reportsRead.get(p.path) !== r.hash) record({ sid: session ?? "", kind: "report_read", line: p.task, path: p.path, hash: r.hash });
+		};
+		for (;;) {
+			markRead();
+			const act = (await ctx.ui.custom((_tui, _theme, _keys, done) => {
+				const height = () => (st.full ? (process.stdout.rows ?? 40) - 1 : Math.min(24, Math.max(12, Math.floor((process.stdout.rows ?? 40) * 0.6))));
+				const apply = (r: ReturnType<typeof keyAction> | Hit) => {
+					if (!r) return false;
+					if ("t" in r) {
+						if (r.t === "sel") st = { ...st, sel: r.i, scroll: 0 };
+						else if (r.t === "full") st = { ...st, full: !st.full };
+						else done(r);
+						return true;
+					}
+					st = { ...st, ...r };
+					if (painted) st.scroll = Math.min(st.scroll, painted.maxScroll);
+					return true;
+				};
+				return jsx("canvas", {
+					paint: (w: number) => {
+						const fresh = readTable().lastReply;
+						const extra = fresh && Date.parse(fresh) > seenAt ? "会话有新回复" : "";
+						painted = paintPanel(items, st, w, height(), extra);
+						return painted.lines;
+					},
+					onKey: (k: { id?: string } | string) => apply(keyAction(typeof k === "string" ? k : (k?.id ?? ""), items, st, Math.max(1, height() - 6))),
+					onMouse: (e: { row: number; col: number; button?: string; action?: string }) => {
+						if (e.button === "wheel-down") return apply({ scroll: st.scroll + 3 });
+						if (e.button === "wheel-up") return apply({ scroll: Math.max(0, st.scroll - 3) });
+						if (e.action !== "press" || !painted) return false;
+						return apply(hitAt(painted, e.row, e.col) as Hit);
+					},
+				});
+			}, st.full ? { fullscreen: true, mouse: "click" } : { overlay: true, mouse: "click" })) as PanelAction | undefined;
+			if (!act || act.t === "close") return;
+			const p = items[st.sel];
+			if (!p) return;
+			const l = readTable();
+			const ask = p.n !== undefined ? l.asks.get(p.n) : undefined;
+			if (act.t === "open") {
+				const text = p.path ? readReport(p.path)?.text : undefined;
+				if (text !== undefined) await ctx.ui.editor?.(`${p.task} 的汇报（只读，改了不保存）`, text);
+			} else if (act.t === "pick" && ask) {
+				decideAsk(ask, act.option);
+				tellMain(`${keyLabel(p)} ${p.task} · ${p.title} → ${act.option}`);
+			} else if (act.t === "pick" || act.t === "done") {
+				// 事项上的「要你定」或「要你做」：没有提问编号，记成对这个事项的决定
+				const answer = act.t === "done" ? "做完了" : act.option;
+				const { block } = blockOf(p.path);
+				record({ sid: session ?? "", kind: "decision", line: p.task, date: today(), text: `${p.title} → ${answer}`, item: p.item, by: "operator", ...(block && p.path ? { report: p.path, block_hash: block.hash, body_hash: block.bodyHash } : {}) });
+				tellMain(`${keyLabel(p)} ${p.task} · ${p.title} → ${answer}`);
+			} else if (act.t === "text") {
+				const text = (await ctx.ui.input?.(`回 ${keyLabel(p)} ${p.title}`, "你的话原样转给主会话"))?.trim();
+				if (text) pi.sendUserMessage(`${p.n !== undefined ? `${p.n} ` : `${p.task}/${p.item} `}${text}`, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+			}
+			items = pendingList(readTable());
+			st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+			if (!items.length) return ctx.ui.notify("等你的事都处理完了", "info");
+		}
+	};
+	// 面板里拍了板：主会话下一轮知道，由它转告负责 agent
+	const tellMain = (line: string) =>
+		pi.sendMessage({ customType: "dispatch-desk-report", content: `✅ 你在面板里拍了板：${line}\n[PANEL DECISION] The operator decided this in the pending panel; it is already recorded. Pass it to the task's owner agent (write agent://<owner>) and do not ask again.`, display: true, attribution: "agent" }, { deliverAs: "nextTurn", triggerTurn: true });
+	(pi as unknown as { registerShortcut?(key: string, o: { description: string; handler(ctx: Ctx): unknown }): void }).registerShortcut?.("alt+j", { description: "打开待定面板（等你定、等你做、待放行的外发）", handler: ctx => openPanel(ctx) });
+	pi.registerCommand("待定", { description: "打开待定面板（同 Alt+J）", handler: async (_a: string, ctx: Ctx) => openPanel(ctx) });
+
 	pi.on("input", async (e: { text?: string }, ctx: Ctx) => {
 		if (isMain(ctx) && on(ctx)) await recordInput(String(e.text ?? ""), ctx);
 	});

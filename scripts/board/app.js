@@ -511,7 +511,7 @@ function healthRow(h, late) {
 }
 
 // 分拣类别：拦下的只记在分拣记录里；其余三类照样送达，理由作为 note 带进主会话
-const TCAT = [["irrelevant", "拦下", "parked"], ["unsure", "存疑 · 已送", "you"], ["task", "可能归任务 · 已送", "active"], ["relevant", "相关 · 已送", "waiting"], ["unsorted", "未分拣 · 已送", "blocked"]];
+const TCAT = [["drop", "丢掉", "parked"], ["task", "记进任务 · 没叫醒", "active"], ["wake", "叫醒主会话", "you"], ["irrelevant", "拦下", "parked"], ["unsure", "存疑 · 已送", "you"], ["relevant", "相关 · 已送", "waiting"], ["unsorted", "未分拣 · 已送", "blocked"]];
 const TCAT_OF = Object.fromEntries(TCAT.map(([c, n, k]) => [c, { n, k }]));
 let tcat = "all";
 let triageMore = { rows: [], more: true, loading: false, head: "" };

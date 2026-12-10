@@ -264,16 +264,26 @@ test("PR 评论修复：发件箱面板有放行／不发按钮；放行绑登�
 	}
 });
 
-test("汇报通知行带结论首段：跳过标题，最多 3 行；改过再登记前不重复带", () => {
+test("汇报通知行带结论段原文：跳过标题和开头的要你定块，整段照抄，不截成 3 行", () => {
 	const dir = mkdtempSync(join(tmpdir(), "gist-"));
 	try {
 		const file = join(dir, "r.md");
-		writeFileSync(file, "# 标题\n\n结论一行\n第二行\n第三行\n第四行不要\n\n后面的段落");
+		writeFileSync(file, "# 标题\n\n要你定：上线吗\n- 上 → 今天发\n- 不上 → 下周\n推荐：上（风险小）\n\n结论一行\n第二行\n第三行\n第四行也要\n\n后面的段落");
 		const l = foldEvents([ev(0, "notice", "A", { key: "start" }), ev(1, "item", "A", { id: "T1", title: "结论", report: file })]);
 		const [n] = dueNotices(l);
-		expect(n.row.split("\n")).toEqual([expect.stringContaining("未核对"), "  结论一行", "  第二行", "  第三行"]);
+		expect(n.row.split("\n")).toEqual([expect.stringContaining("未核对"), "  结论一行", "  第二行", "  第三行", "  第四行也要"]);
 		expect(n.model.split("\n")[0]).toContain("[REPORT");
 	} finally {
 		rmSync(dir, { recursive: true });
 	}
+});
+
+test("要你定块和提问字段拒绝指向正文，允许自带说明的术语", async () => {
+	const { opaqueRefs } = await import("./pending");
+	expect(opaqueRefs("先做 M1 和 H2，见正文")).toEqual(["见正文"]);
+	expect(opaqueRefs("CNP-1359 的 PR #32 和 !77710、sha 3df45b1、v19.4")).toEqual([]);
+	const bad = parseBlock("要你定：先做哪一项见正文\n- 做 → 修掉掉档\n- 不做 → 留着\n推荐：做（影响大）\n");
+	expect("error" in bad && bad.error).toContain("「见正文」");
+	const ok = parseBlock("要你定：S3 对象存储继续使用现有桶吗\n- 做 → 修掉掉档\n- 不做 → 留着\n推荐：做（影响大）\n");
+	expect("error" in ok).toBe(false);
 });

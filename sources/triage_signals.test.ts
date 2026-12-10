@@ -1,7 +1,7 @@
-// 分拣的代码直判（slack_hook）、同 thread 前几条（earlier_in_thread）、任务清单带盯办链接（task_list），和直判的不送模型（triage）。
-// 用临时数据目录和一个假的 omp（只回「irrelevant」并记下收到的消息和提示词）跑 sources/inbox.py。
+// 分拣：同 thread 前几条（earlier_in_thread）、三种去向（drain：丢掉 / 记进任务 / 叫醒）、模型答坏了宁可叫醒（parse_triage）。
+// 用临时数据目录和一个假的 omp（按消息里的 want 字段回答，并记下收到的消息和提示词）跑 sources/inbox.py。
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, chmodSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -12,7 +12,7 @@ import json, sys
 args = sys.argv[1:]
 msgs = [json.loads(l) for l in open(next(a[1:] for a in args if a.startswith("@")))]
 open(${JSON.stringify(join(home, "seen.json"))}, "w").write(json.dumps({"prompt": args[args.index("--system-prompt") + 1], "msgs": msgs}))
-print(json.dumps({"results": [{"i": m["i"], "who": m["who"], "category": "irrelevant", "summary": "s", "reason": "r"} for m in msgs]}))
+print(json.dumps({"results": [{"i": m["i"], "who": m["who"], "category": m.get("want", "drop"), "task": m.get("want_task", ""), "summary": "s", "reason": "r"} for m in msgs]}))
 `);
 chmodSync(fakeOmp, 0o755);
 writeFileSync(join(home, "config.json"), JSON.stringify({ triage: { about: "Parker", command: fakeOmp } }));
@@ -24,7 +24,7 @@ writeFileSync(join(home, "state", "triage.jsonl"), [
 	{ category: "unsure", link: `${L}/p1700000000000300?thread_ts=1700000000.000100`, summary: "b" },
 	{ category: "irrelevant", link: `${L}/p1700000000000400?thread_ts=1700000000.000100`, summary: "c" },
 	{ category: "relevant", link: `${L}/p1700000000000500?thread_ts=1700000009.000100`, summary: "other thread" },
-].map(r => JSON.stringify(r)).join("\n"));
+].map(r => `${JSON.stringify(r)}\n`).join(""));
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 
 function py(code: string): unknown {
@@ -32,27 +32,6 @@ function py(code: string): unknown {
 	if (r.exitCode) throw new Error(r.stderr.toString());
 	return JSON.parse(r.stdout.toString());
 }
-
-test("slack_hook: 你发起的 thread、你说话后紧跟的 2 条直判（@组/@channel 只带 broadcast 标记交给模型）；再往后带你说的话给模型；别的组和别人的 thread 不算", () => {
-	expect(py(`R = [{"ts": "1.0", "user": "U2"}, {"ts": "2.0", "user": "ME", "text": "my q"}, {"ts": "3.0", "user": "U3"}, {"ts": "4.0", "user": "U4"}, {"ts": "5.0", "user": "U5"}]
-other = {"user": "U2", "reply_users": ["U3", "ME"]}
-print(json.dumps([
-  slack_hook({"text": "Hi team (<!channel>)"}, None, "ME"),
-  slack_hook({"text": "<!here> look"}, None, "ME"),
-  slack_hook({"text": "<!subteam^G1> 各位"}, None, "ME", ["G1"]),
-  slack_hook({"text": "<!subteam^G2> 各位"}, None, "ME", ["G1"]),
-  slack_hook({"text": "x", "ts": "3.0"}, {"user": "ME"}, "ME"),
-  slack_hook({"text": "x", "ts": "3.0"}, other, "ME", (), R),
-  slack_hook({"text": "x", "ts": "4.0"}, other, "ME", (), R),
-  slack_hook({"text": "x", "ts": "5.0"}, other, "ME", (), R),
-  slack_hook({"text": "x", "ts": "1.5"}, other, "ME", (), R),
-  slack_hook({"text": "x", "ts": "3.0"}, other, "ME"),
-  slack_hook({"text": "x", "ts": "3.0"}, {"user": "U2", "reply_users": ["U3"]}, "ME"),
-  slack_hook({"text": "x"}, None, "ME"),
-]))`)).toEqual([[null, { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, {}],
-		["thread the operator started", {}], ["reply right after the operator in this thread", {}], ["reply right after the operator in this thread", {}],
-		[null, { operator_said: "my q", replies_since_operator: 2 }], [null, {}], ["thread the operator replied in", {}], [null, {}], [null, {}]]);
-});
 
 test("slack_thread_key: 父帖和它的回复同一个键", () => {
 	expect(py(`print(json.dumps([slack_thread_key("${L}/p1700000000000100"), slack_thread_key("${L}/p1700000000000200?thread_ts=1700000000.000100"), slack_thread_key("nope")]))`))
@@ -64,29 +43,9 @@ test("earlier_in_thread: 只取要的 thread，留最近 keep 条", () => {
 		.toEqual({ "C1/1700000000.000100": ["relevant: a", "unsure: b", "irrelevant: c"] });
 });
 
-test("triage: 直判的不送模型、判相关并带理由；其余按原顺序回填；任务清单带盯办链接", () => {
-	const out = py(`print(json.dumps(triage([
-  {"who": "A", "where": "#t", "text": "one"},
-  {"who": "B", "where": "#t", "text": "two", "hook": "thread the operator started or replied in"},
-  {"who": "C", "where": "#t", "text": "three", "earlier": ["relevant: a"]},
-], [{"name": "T1", "title": "t", "goal": "g", "items": ["i1"]}], {"slack": [{"task": "T1", "channel": "C9", "thread": "1.2"}], "github": [{"task": "T1", "repo": "o/r", "number": 3}]})))`);
-	expect(out).toEqual([["irrelevant", null, "s", "r"], ["relevant", null, "two", "thread the operator started or replied in"], ["irrelevant", null, "s", "r"]]);
-	const seen = JSON.parse(readFileSync(join(home, "seen.json"), "utf8"));
-	expect(seen.msgs.map((m: { who: string }) => m.who)).toEqual(["A", "C"]);
-	expect(seen.msgs.some((m: object) => "hook" in m)).toBe(false);
-	expect(seen.msgs[1].earlier).toEqual(["relevant: a"]);
-	expect(seen.prompt).toContain("watches: slack C9 thread 1.2, PR o/r#3");
-});
-
 test("pure_ack: 只有致谢和应答的直接判无关；带事实或请求的不命中", () => {
-	expect(py(`print(json.dumps([pure_ack(t) for t in ["Thanks!", "嗯", "是的", "可以", "对", "行", "ok", "好的，我看下", "Booking.com recovered", "谢谢 Joy.  Hi team (<!channel>), 大家一起给Joy 一些建议哈", "排队中", ""]]))`))
-		.toEqual([true, true, false, false, false, false, true, false, false, false, false, false]);
-});
-
-test("triage: 纯致谢不送模型、记为 irrelevant；有内容的照常问模型", () => {
-	const out = py(`print(json.dumps(triage([{"who": "A", "where": "#t", "text": "thanks"}, {"who": "B", "where": "#t", "text": "Booking.com recovered"}], [])))`);
-	expect(out).toEqual([["irrelevant", null, "thanks", "pure thanks or acknowledgement"], ["irrelevant", null, "s", "r"]]);
-	expect(JSON.parse(readFileSync(join(home, "seen.json"), "utf8")).msgs.map((m: { who: string }) => m.who)).toEqual(["B"]);
+	expect(py(`print(json.dumps([pure_ack(t) for t in ["Thanks!", "嗯", "是的", "可以", "对", "行", "ok", "好的，我看下", "Booking.com recovered", "谢谢 Joy.  Hi team (<!channel>), 大家一起给Joy 一些建议哈", "排队中", "", "没意见，多谢", "没意见，但 77738 还要改"]]))`))
+		.toEqual([true, true, false, false, false, false, true, false, false, false, false, false, true, false]);
 });
 
 test("muted: 配置里列的讨论串静音，同频道别的讨论串不受影响", () => {
@@ -105,27 +64,121 @@ test("bind_channels: 整频道必须绑定未完成的任务；任务关了自�
 	expect(out[1]).toEqual(["#c"]);
 });
 
-test("slack_hook: @组/@channel 不再直判，只给模型一个 broadcast 标记；你发起的 thread 等直判不变并带上标记", () => {
-	expect(py(`print(json.dumps([
-  slack_hook({"text": "Hi <!subteam^G1> 可选参加"}, None, "ME", ["G1"]),
-  slack_hook({"text": "<!channel> x"}, None, "ME"),
-  slack_hook({"text": "plain"}, None, "ME", ["G1"]),
-  slack_hook({"text": "<!subteam^G1> x", "ts": "3.0"}, {"user": "ME"}, "ME", ["G1"]),
-  slack_hook({"text": "<!subteam^G2> x"}, None, "ME", ["G1"]),
-]))`)).toEqual([[null, { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, {}],
-		["thread the operator started", { broadcast: "mentions @channel/@here or a group the operator belongs to" }], [null, {}]]);
-});
-
-test("triage: 带 broadcast 标记的消息送给模型（不直判相关）；提示词写明广播不等于相关", () => {
-	const out = py(`print(json.dumps(triage([{"who": "A", "where": "#t", "text": "<!subteam^G1> 可选参加", "broadcast": "x"}], [])))`);
-	expect(out).toEqual([["irrelevant", null, "s", "r"]]);
-	const seen = JSON.parse(readFileSync(join(home, "seen.json"), "utf8"));
-	expect(seen.msgs[0].broadcast).toBe("x");
-	expect(seen.prompt).toContain("optional");
-});
-
 test("mention_only_channels: 没开分拣或没配组时不补扫；开了才补扫没绑任务的配置频道", () => {
 	expect(py(`c = {"C1": {"name": "a"}, "C2": {"name": "b"}}
 print(json.dumps([sorted(mention_only_channels(c, {"C1": {}}, True, ["G"])), mention_only_channels(c, {"C1": {}}, False, ["G"]), mention_only_channels(c, {"C1": {}}, True, [])]))`))
 		.toEqual([["C2"], {}, {}]);
+});
+
+test("pure_ack: 纯致谢不问模型直接丢；有内容的照常问模型", () => {
+	const out = py(`print(json.dumps(triage([{"who": "A", "where": "#t", "text": "thanks"}, {"who": "B", "where": "#t", "text": "Booking.com recovered"}], [])))`);
+	expect(out).toEqual([["drop", null, "thanks", "pure thanks or acknowledgement"], ["drop", null, "s", "r"]]);
+	expect(JSON.parse(readFileSync(join(home, "seen.json"), "utf8")).msgs.map((m: { who: string }) => m.who)).toEqual(["B"]);
+});
+
+test("同一句没问题：闲聊直接过滤，待确认任务线程交给分拣", () => {
+	const out = py(`print(json.dumps(triage([
+	  {"who": "A", "where": "#chat", "text": "没问题"},
+	  {"who": "B", "where": "#work", "text": "没问题", "task_hint": "发布", "thread": "可以按现版合入吗？", "want": "wake"}
+	], [{"name": "发布"}])))`);
+	expect((out as unknown[][]).map(r => r[0])).toEqual(["drop", "wake"]);
+	expect(JSON.parse(readFileSync(join(home, "seen.json"), "utf8")).msgs.map((m: { who: string }) => m.who)).toEqual(["B"]);
+});
+
+test("parse_triage: 答缺、人对不上、不认识的类别、记进任务却没给表里的任务名，都算叫醒（宁可多打扰也不漏）", () => {
+	const out = py(`print(json.dumps(parse_triage(json.dumps({"results": [
+  {"i": 0, "who": "A", "category": "drop"},
+  {"i": 1, "who": "X", "category": "drop"},
+  {"i": 2, "who": "C", "category": "irrelevant"},
+  {"i": 3, "who": "D", "category": "task", "task": "NOPE"},
+  {"i": 4, "who": "E", "category": "task", "task": "T1"},
+]}), [{"who": w} for w in "ABCDEF"], {"T1"})))`) as unknown[][];
+	expect(out.map(r => [r[0], r[1]])).toEqual([["drop", null], ["wake", null], ["wake", null], ["wake", null], ["task", "T1"], ["wake", null]]);
+});
+
+// drain：写 raw → 三种去向。事件的 ctx（只给模型看）里放 want 指挥假模型
+function drainRun(events: Array<Record<string, unknown>>, setup = "", ctx = "None"): { counts: Record<string, number>; woke: string[]; task: Array<Record<string, string>>; raw: number; log: string[] } {
+	return py(`import os, glob, time
+${setup}
+INBOX_RAW.mkdir(parents=True, exist_ok=True)
+for n, e in enumerate(${JSON.stringify(JSON.stringify(events))} and json.loads(${JSON.stringify(JSON.stringify(events))})):
+    p = INBOX_RAW / f"{n:019d}-slack-k{n}.json"
+    p.write_text(json.dumps(e))
+    os.utime(p, (time.time() - 600, time.time() - 600))
+young = INBOX_RAW / "9999999999999999999-slack-young.json"
+young.write_text(json.dumps({"who": "Y", "where": "#t", "text": "still waiting"}))
+counts = drain(${ctx})
+woke = [json.loads(open(f).read()) for f in sorted(glob.glob(str(INBOX_NEW / "*.json")))]
+tf = HOME / "lines" / "T_1" / "inbox.jsonl"
+task = [json.loads(l) for l in tf.read_text().splitlines()] if tf.exists() else []
+print(json.dumps({"counts": counts, "woke": [w["who"] + "|" + w.get("triage", "") for w in woke], "task": task, "raw": len(list(INBOX_RAW.glob("*.json"))), "log": [json.loads(l)["category"] for l in TRIAGE_LOG.read_text().splitlines()[-len(woke) - len(task) - 5:]]}))`) as never;
+}
+
+test("drain: 每条一个去向——丢掉只记日志、记进任务写 lines/<任务>/inbox.jsonl 不叫醒、叫醒写进 inbox/new 带理由；没放够时间的留着下一轮", () => {
+	writeFileSync(join(home, "state", "watch.json"), JSON.stringify({ tasks: [{ name: "T 1", title: "t", goal: "g", items: [] }] }));
+	const out = drainRun([
+		{ source: "slack", who: "Kyle", where: "DM Kyle", link: "https://x.slack.com/archives/D1/p1700000000000100", text: "啥会 我没有会议", ctx: { want: "drop" }, urgent: true },
+		{ source: "slack", who: "Leo", where: "#team (thread reply)", link: "https://x.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100", text: "11 点还行", ctx: { want: "task", want_task: "T 1" }, line: "T 1" },
+		{ source: "slack", who: "Cherry", where: "#team (thread reply)", link: "https://x.slack.com/archives/C1/p1700000000000300?thread_ts=1700000000.000100", text: "77700 还需要吗？", ctx: { want: "wake", want_task: "T 1" } },
+	]);
+	expect(out.counts).toEqual({ drop: 1, task: 1, wake: 1 });
+	expect(out.woke).toEqual(["Cherry|about T 1: r"]);
+	expect(out.task.map(r => [r.who, r.text])).toEqual([["Leo", "11 点还行"]]);
+	expect(out.raw).toBe(1); // 刚到的那条还没分拣
+	const woke = JSON.parse(readFileSync(join(home, "inbox", "new", readdirSync(join(home, "inbox", "new"))[0]), "utf8"));
+	expect("ctx" in woke).toBe(false); // 只给模型的上下文不送进主会话
+	// 同一条（推送和补读都读到）不会再进收件箱
+	expect(py(`print(json.dumps(seen("slack", "k0")))`)).toBe(true);
+	rmSync(join(home, "inbox"), { recursive: true, force: true });
+	rmSync(join(home, "lines"), { recursive: true, force: true });
+});
+
+test("drain: 分拣调用失败时这一批全部叫醒并报错，不丢消息", () => {
+	writeFileSync(join(home, "config.json"), JSON.stringify({ triage: { about: "Parker", command: "/bin/false" } }));
+	const r = Bun.spawnSync(["python3", "-c", `import sys, json, os, time\nsys.path.insert(0, ${JSON.stringify(import.meta.dir)})\nfrom inbox import *\nINBOX_RAW.mkdir(parents=True, exist_ok=True)\np = INBOX_RAW / "0000000000000000001-slack-a.json"\np.write_text(json.dumps({"who": "A", "where": "#t", "text": "hi there, need you"}))\nos.utime(p, (time.time() - 600, time.time() - 600))\ntry:\n    drain()\nexcept RuntimeError as e:\n    print(json.dumps([str(e)[:42], len(list(INBOX_NEW.glob("*.json")))]))`], { env: { ...process.env, DISPATCH_DESK_HOME: home } });
+	writeFileSync(join(home, "config.json"), JSON.stringify({ triage: { about: "Parker", command: fakeOmp } }));
+	expect(JSON.parse(r.stdout.toString())).toEqual(["triage failed, woke the operator for all 1", 1]);
+	rmSync(join(home, "inbox"), { recursive: true, force: true });
+});
+
+test("write_event: 配了分拣时默认进 inbox/raw；wake=True（提醒、PR 可合并）直接进 inbox/new", () => {
+	expect(py(`a = write_event("slack", "A", "DM A", "l1", urgent=True, key="a")
+b = write_event("reminder", "f", "r", "l2", urgent=True, wake=True, key="b")
+print(json.dumps([a, b, [p.name.split("-", 1)[1] for p in INBOX_RAW.glob("*.json")], [p.name.split("-", 1)[1] for p in INBOX_NEW.glob("*.json")]]))`)).toEqual([true, true, ["slack-a.json"], ["reminder-b.json"]]);
+	rmSync(join(home, "inbox"), { recursive: true, force: true });
+});
+
+test("asked_in_channel: 频道里点名你还带问号的不丢（改成叫醒）；私信里的、没问号的、模型本来就没丢的照旧", () => {
+	expect(py(`r = ("drop", None, "s", "r")
+print(json.dumps([asked_in_channel({"urgent": True, "where": "#team (thread reply)", "text": "@Parker 除了Comment 的， 其他都还好吗？"}, r)[0],
+  asked_in_channel({"urgent": True, "where": "DM Kyle", "text": "啥会？"}, r)[0],
+  asked_in_channel({"urgent": True, "where": "#fun (thread reply)", "text": "@Parker added"}, r)[0],
+  asked_in_channel({"where": "#team", "text": "anyone?"}, r)[0],
+  asked_in_channel({"urgent": True, "where": "#team", "text": "ok?"}, ("task", "T", "s", "r"))[0]]))`)).toEqual(["wake", "drop", "drop", "drop", "task"]);
+});
+
+test("drain: 配了 Slack 但令牌文件读不到、批次里没有 Slack 消息时照常分拣出队；Slack 上下文取不到也不挡整批", () => {
+	const h = mkdtempSync(join(tmpdir(), "cxf-notoken-"));
+	try {
+		writeFileSync(join(h, "config.json"), JSON.stringify({ triage: { about: "Parker", command: fakeOmp }, slack: { me: "U1", user_token: { file: join(h, "missing-token") } } }));
+		mkdirSync(join(h, "state"));
+		const r = Bun.spawnSync(["python3", "-c", `import sys, json, os, time
+sys.path.insert(0, ${JSON.stringify(import.meta.dir)})
+from inbox import *
+import triage_poll
+INBOX_RAW.mkdir(parents=True, exist_ok=True)
+def put(name, ev):
+    p = INBOX_RAW / name
+    p.write_text(json.dumps(ev))
+    os.utime(p, (time.time() - 600, time.time() - 600))
+put("0000000000000000001-feishu-a.json", {"source": "feishu", "who": "A", "where": "飞书群", "text": "需要你看一下", "ctx": {"want": "wake"}})
+first = drain(context=triage_poll.slack_context)
+put("0000000000000000002-slack-b.json", {"source": "slack", "who": "B", "where": "DM B", "link": "https://x.slack.com/archives/D1/p1700000000000100", "text": "在吗", "ctx": {"want": "drop"}})
+second = drain(context=triage_poll.slack_context)
+print(json.dumps([first, second, len(list(INBOX_RAW.glob("*.json"))), len(list(INBOX_NEW.glob("*.json")))]))`], { env: { ...process.env, DISPATCH_DESK_HOME: h } });
+		if (r.exitCode) throw new Error(r.stderr.toString());
+		expect(JSON.parse(r.stdout.toString())).toEqual([{ wake: 1 }, { drop: 1 }, 0, 1]);
+	} finally {
+		rmSync(h, { recursive: true, force: true });
+	}
 });

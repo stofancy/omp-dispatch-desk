@@ -31,7 +31,7 @@ import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
 import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, mouseAction, keyAction, keyLabel, paintPanel } from "./panel";
-import { BLOCK_FORMAT, askFile, decisionVersion, idsOf, receiptIds, pendingList, blockOf, decidedError, dueNotices, isOutbound, reconcile, readReport, writeAskFile } from "./pending";
+import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, idsOf, receiptIds, pendingList, blockOf, decidedError, dueNotices, isOutbound, reconcile, readReport, writeAskFile } from "./pending";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
 import { drift, hasLocalModelChange, spawnedModel } from "./revive";
@@ -70,7 +70,7 @@ interface UpdateParams { task?: string; id: string; title?: string; state?: (typ
 const NEXT_MAX = 120; // 下一步只写一步；历史和证据放 source
 interface AskParams { action: "open" | "close" | "decide" | "move" | "send"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string; report?: string; to?: string; as?: string; check?: "pass" | "unfixed" | "none" | "dictated"; unfixed?: number; changes?: string; class?: string }
 // 登记提问缺了结构化字段：返回拒收原因（给模型看，英文），齐了返回 undefined
-export function askMissing(p: { background?: string; options?: AskOption[]; recommend?: string; why?: string }): string | undefined {
+export function askMissing(p: { text?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }): string | undefined {
 	const gaps: string[] = [];
 	if (!p.background?.trim()) gaps.push("background (what this is about and why it needs a decision now, readable without this conversation)");
 	const options = p.options ?? [];
@@ -79,6 +79,8 @@ export function askMissing(p: { background?: string; options?: AskOption[]; reco
 	if (!p.recommend?.trim()) gaps.push("recommend (which option you recommend)");
 	else if (options.length >= 2 && !options.some(o => o.option?.trim() === p.recommend?.trim())) gaps.push(`recommend must be one of the options (${options.map(o => o.option).join(" / ")})`);
 	if (!p.why?.trim()) gaps.push("why (the reason for your recommendation)");
+	const opaque = opaqueRefs([p.text ?? "", p.background ?? "", ...options.flatMap(o => [o?.option ?? "", o?.consequence ?? ""]), p.recommend ?? "", p.why ?? ""].join("\n"));
+	if (opaque.length) gaps.push(`plain words instead of ${opaque.map(c => `「${c}」`).join(", ")}: ${OPAQUE_HINT}`);
 	return gaps.length ? `question refused, missing: ${gaps.join("; ")}. The program renders open questions as cards on the operator's screen from these fields, so each card must stand on its own.` : undefined;
 }
 // 不是用户发话引起的回合附在末尾：要用户定的事由程序画成卡片，模型不用在回复里复述
@@ -230,7 +232,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		for (const raw of read(TRIAGE_LOG).split("\n")) {
 			try {
 				const r = JSON.parse(raw) as { at?: string; category?: string };
-				if (r.category === "irrelevant" && (!since || String(r.at ?? "") > since)) n++;
+				if ((r.category === "drop" || r.category === "irrelevant") && (!since || String(r.at ?? "") > since)) n++;
 			} catch {}
 		}
 		dropped = { key, n };

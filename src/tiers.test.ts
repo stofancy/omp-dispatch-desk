@@ -48,3 +48,8 @@ test("送的时机：马上送的停 1 分钟或最早等满 5 分钟就送；�
 	expect(due([{ tier: "held", at: 0 }, { tier: "dm", at: 100_000 }], 200_000, t)).toBe(false);
 	expect(due([{ tier: "dm", at: 0 }, { tier: "high", at: 50_000 }], 110_000, t)).toBe(true);
 });
+
+test("分拣器判过要叫醒的（带 triage）马上送，不再按私信或攒着二次扣押", () => {
+	expect(tierOf(l, { where: "DM Yuan Zhang", text: "有空看下", triage: "asks the operator" })).toBe("high");
+	expect(tierOf(l, { where: "#general", triage: "needs a decision" })).toBe("high");
+});

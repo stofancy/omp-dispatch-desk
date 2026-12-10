@@ -14,7 +14,7 @@ import { settings } from "./rules";
 import { sources } from "./setup";
 import { pendingCards } from "./panel";
 import { pendingList } from "./pending";
-import { type Table, logError, openItems, openTasks, ownerOfReviewer, readTable, taskOfReviewer, writeAtomic } from "./table";
+import { type Table, liveWatch, logError, openItems, openTasks, ownerOfReviewer, readTable, taskOfReviewer, writeAtomic } from "./table";
 import type { Monitoring } from "./views";
 import { observed, watchPlan } from "./watch";
 import { planWatching, readPrStatus } from "./prs";
@@ -103,19 +103,17 @@ export function messageRow(message: { customType?: string; content?: unknown }, 
 	const row = rowFor(readTable(), message.customType ?? "", content) ?? content.split("\n")[0];
 	return {
 		render(max: number): string[] {
-			const room = Math.max(20, max - 2);
+			const room = Math.max(2, max - 1);
+			if (message.customType === "dispatch-desk-report") {
+				const rows = row.split("\n").flatMap(r => wrap(r, room));
+				const limit = 6;
+				return (options?.expanded || rows.length <= limit
+					? rows
+					: [...rows.slice(0, limit - 1), clipTo("… Ctrl+O 展开结论", room)]).map(r => ` ${r}`);
+			}
 			const lines = row.split("\n").map(r => ` ${clipTo(r, room)}`);
 			if (!options?.expanded) return lines;
-			for (const raw of content.split("\n")) {
-				let rest = raw;
-				while (width(rest) > room) {
-					let cut = rest.length;
-					while (cut > 1 && width(rest.slice(0, cut)) > room) cut--;
-					lines.push(`   ${rest.slice(0, cut)}`);
-					rest = rest.slice(cut);
-				}
-				lines.push(`   ${rest}`);
-			}
+			for (const raw of content.split("\n")) lines.push(...wrap(raw, Math.max(2, room - 2)).map(r => `   ${r}`));
 			return lines;
 		},
 		isTranscriptBlockCompact: () => !options?.expanded,
@@ -286,7 +284,8 @@ export function createScreen(deps: ScreenDeps) {
 				const open = openTasks(l);
 				const items = openItems(l).sort((a, b) => b.updated.localeCompare(a.updated)); // 最近动过的在前
 				const tasks = open.map(t => ({ name: t.name, title: t.title, goal: t.goal, items: items.filter(i => i.line === t.name).slice(0, 6).map(i => i.title) }));
-				const plan = { ...watchPlan(planWatching(l, open, readPrStatus()), sources()), tasks }; // 挂着没合并的 PR 任务关了也照样轮询
+				const live = open.map(t => ({ name: t.name, watch: liveWatch(l, t.name, t.watch) }));
+				const plan = { ...watchPlan(planWatching(l, live, readPrStatus()), sources()), tasks }; // 挂着没合并的 PR 任务关了也照样轮询
 				mkdirSync(join(WATCH_PLAN, ".."), { recursive: true });
 				writeAtomic(WATCH_PLAN, JSON.stringify(plan, null, 1));
 			} catch (err) {

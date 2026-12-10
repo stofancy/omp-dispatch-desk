@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from inbox import CONFIG, TRIAGE, health, load_state, log_triage, save_state, seen, triage, triage_reason, watch_plan, write_event
+from inbox import CONFIG, health, load_state, save_state, seen, watch_plan, write_event
 
 LARK_ENV = {**os.environ, "LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1", "TZ": "UTC"}
 
@@ -168,47 +168,22 @@ def poll_account(account, plan, now, failed):
         except Exception as exc:
             failed.append(f"{profile}/@我：{exc}")
 
-    sort = [e for e in pending.values() if TRIAGE is not None and not e["urgent"] and not e["line"] and e["chat"] not in watched]
-    missing = sorted({e["root"] for e in sort if e["root"] and e["root"] not in roots})
+    # 全部写进 inbox/raw，由分拣（triage_poll.py）定去向
+    missing = sorted({e["root"] for e in pending.values() if e["root"] and e["root"] not in roots})
     for offset in range(0, len(missing), 50):
         try:
             data = read_im(profile, "+messages-mget", "--message-ids", ",".join(missing[offset:offset + 50]), "--no-reactions")
             roots.update((m["message_id"], m) for m in data["messages"])
         except Exception as exc:
             failed.append(f"{profile}/话题根消息：{exc}")
-    if sort:
-        items = []
-        for e in sort:
-            item = {"who": e["who"], "where": e["where"], "text": (e["message"].get("content") or "")[:800]}
-            if top := roots.get(e["root"]):
-                item["thread"] = (top.get("content") or "")[:300]
-            items.append(item)
-        try:
-            results = triage(items, plan.get("tasks", []), plan)
-        except Exception as exc:
-            failed.append(f"{profile}/分拣失败，全部送出：{exc}")
-            results = [("unsorted", None, "", "")] * len(sort)
-        for e, (category, task, summary, reason) in zip(sort, results):
-            e.update(category=category, task=task, summary=summary, reason=reason)
-        log_triage([{k: e[k] for k in ("category", "task", "who", "where", "link", "summary", "reason")} for e in sort])
-
-    written = dropped = 0
+    written = 0
     for e in pending.values():
-        category = e.get("category")
-        if category == "irrelevant":
-            cursor = cursors[e["chat"]]
-            if e["time"] + 60 > cursor["start"]:
-                cursor["ignored"].append(e["key"])
-            dropped += 1
-            continue
-        # 分拣的猜测只写进说明，不替主会话定归属。
         top = roots.get(e["root"]) if e["root"] else None
         written += write_event("feishu", e["who"], e["where"], e["link"], line=e["line"], urgent=e["urgent"], key=e["key"], order_ns=e["time"] * 10**9,
-                               note="triage failed, not sorted" if category == "unsorted" else None, triage=triage_reason(e),
                                text=e["message"].get("content"), parent=top and top.get("content"))
     save_state(name, {"chats": cursors, "mentions": mention_start})
-    if written or dropped:
-        print(f"{time.strftime('%F %T')} {profile} 写入 {written} 条，分拣拦下 {dropped} 条")
+    if written:
+        print(f"{time.strftime('%F %T')} {profile} 写入 {written} 条待分拣")
 
 
 def main():

@@ -45,7 +45,7 @@ def main():
             # 一条写错了（缺字段、类型不对）只跳过这一条：别的提醒照常发
             bad.append(f"{r.get('id', '?') if isinstance(r, dict) else '?'} ({exc!r})")
             continue
-        write_event("reminder", FILE.name, rid, str(FILE), line=SPEC.get("line", "日常"), note=note, urgent=True)
+        write_event("reminder", FILE.name, rid, str(FILE), line=SPEC.get("line", "日常"), note=note, urgent=True, wake=True)
         sent[rid] = today
     save_state("reminders.json", sent)
     return bad

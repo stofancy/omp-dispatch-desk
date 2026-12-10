@@ -243,7 +243,8 @@ function itemSegments(events: Ev[]): Segment[] {
 	return segs;
 }
 
-export function buildBoard(lines: string[], day: string = today(), outputsSince = "") {
+// prs：PR 状态，默认读本机 state/pr.json；测试传空的，不受宿主机数据影响
+export function buildBoard(lines: string[], day: string = today(), outputsSince = "", prs = readPrStatus()) {
 	const l = foldEvents(lines);
 	const events = parse(lines);
 	const byTask = new Map<string, Ev[]>();
@@ -281,7 +282,7 @@ export function buildBoard(lines: string[], day: string = today(), outputsSince 
 		if (!asks) asksByTask.set(a.line, asks = []);
 		asks.push(a);
 	}
-	const summary = stats(l, day, outputsSince, readPrStatus());
+	const summary = stats(l, day, outputsSince, prs);
 	const mines = new Map(summary.you.tasks.map(g => [g.task, g]));
 	const live = new Set(liveTasks(l).map(t => t.name));
 	const names = new Set(live);

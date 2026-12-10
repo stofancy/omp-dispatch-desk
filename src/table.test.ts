@@ -337,4 +337,7 @@ test("liveWatch：事项关了，只挂在它身上的盯办撤掉；还有未�
 		JSON.stringify({ ts: at(3), sid: "s", kind: "item", line: "T", id: "T3", status: "取消", artifacts_add: ["https://slack/b"] }),
 	]);
 	expect(liveWatch(l, "T", ["https://pr/1", "https://slack/a", "https://slack/b", "https://other"])).toEqual(["https://slack/a", "https://other"]);
+	// 子串不算引用：关掉的事项挂的是频道下的 thread、pull/30，频道和 pull/3 照旧盯
+	const sub = foldEvents([JSON.stringify({ ts: at(0), sid: "s", kind: "task", line: "U", agent: "B", done_when: "x" }), JSON.stringify({ ts: at(1), sid: "s", kind: "item", line: "U", id: "T1", status: "完成", pr: "https://g/pull/30", source: "https://s/archives/C1/p17" })]);
+	expect(liveWatch(sub, "U", ["https://g/pull/3", "https://s/archives/C1"])).toEqual(["https://g/pull/3", "https://s/archives/C1"]);
 });

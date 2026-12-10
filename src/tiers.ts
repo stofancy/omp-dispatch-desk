@@ -13,7 +13,9 @@ const DM_PLACE = /^(DM |group DM|私聊 )/;
 // 私信里写了这些字样的照旧马上送
 const URGENT_WORDS = /紧急|急事|马上|尽快|urgent|asap|p0|prod(uction)? (is )?down|宕机|事故|incident/i;
 
-export function tierOf(l: Table, ev: Message & { line?: string; urgent?: boolean; text?: string }): Tier {
+export function tierOf(l: Table, ev: Message & { line?: string; urgent?: boolean; text?: string; triage?: string }): Tier {
+	// 分拣器已经判过要叫醒的（带 triage 理由）：不再二次扣押，马上送
+	if (ev.triage) return "high";
 	// 先看是不是未完成任务盯着的（包括登记成盯办的私信）：是就马上送
 	const open = openTasks(l);
 	const m = matchTask(ev, open.map(t => ({ name: t.name, watch: t.watch })));

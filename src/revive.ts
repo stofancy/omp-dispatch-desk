@@ -20,3 +20,10 @@ export function spawnedModel(entries: ReadonlyArray<{ type?: string; resolvedMod
 export function drift(want: ModelRef, now: { provider?: string; id?: string } | undefined, level: unknown): { model: boolean; level: boolean } {
 	return { model: now?.provider !== want.provider || now?.id !== want.id, level: !!want.level && level !== want.level };
 }
+
+
+// 与 OMP 19.4.9 的 getSessionLocalModelChange 一致，只看当前分支最后一次模型切换。
+export function hasLocalModelChange(branch: readonly { type?: string; role?: unknown }[]): boolean {
+	const last = branch.findLast(e => e.type === "model_change");
+	return last?.role === "temporary" || last?.role === "prewalk";
+}

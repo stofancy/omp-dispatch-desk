@@ -34,7 +34,7 @@ import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget
 import { BLOCK_FORMAT, askFile, decisionVersion, idsOf, receiptIds, pendingList, blockOf, decidedError, dueNotices, isOutbound, reconcile, readReport, writeAskFile } from "./pending";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
-import { drift, spawnedModel } from "./revive";
+import { drift, hasLocalModelChange, spawnedModel } from "./revive";
 
 const TICK_MS = 5_000;
 const STATUS_KEY = "dispatch-desk";
@@ -49,7 +49,7 @@ interface Ctx extends HarnessHost {
 	agent?: { kind?: string; id?: string };
 	cwd: string;
 	isIdle(): boolean;
-	sessionManager?: { getSessionFile?(): string | undefined; getEntries?(): Array<{ type?: string; resolvedModel?: unknown }> };
+	sessionManager?: { getSessionFile?(): string | undefined; getEntries?(): Array<{ type?: string; resolvedModel?: unknown }>; getBranch?(): Array<{ type?: string; role?: unknown }> };
 	models?: { current?(): { provider?: string; id?: string } | undefined };
 	model?: { provider?: string; id?: string };
 	modelRegistry?: { find?(provider: string, id: string): unknown };
@@ -687,7 +687,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		if (isMain(ctx) || e.reason !== "revive" || !on(ctx)) return;
 		const id = ctx.agent?.id ?? "";
 		if (!id || id.includes(".") || !taskOfAgent(readTable(), id)) return;
-		const want = spawnedModel(ctx.sessionManager?.getEntries?.() ?? []);
+		const manager = ctx.sessionManager;
+		if (!manager?.getBranch || hasLocalModelChange(manager.getBranch())) return;
+		const want = spawnedModel(manager.getEntries?.() ?? []);
 		if (!want) return;
 		const api = pi as unknown as { setModel?(m: unknown): Promise<boolean>; getThinkingLevel?(): unknown; setThinkingLevel?(l: string): void };
 		const d = drift(want, ctx.model, api.getThinkingLevel?.());

@@ -80,3 +80,15 @@ test("右栏分区：要你定、选项和后果、推荐和理由、背景依�
 	const raw = paintPanel([p], { sel: 0, scroll: 0, full: false }, 120, 40).lines.at(-1)!;
 	expect(raw).toContain("\x1b[1;30;46m[ 1 甲★ ]");
 });
+
+
+test("52×16 分屏把宽度留给决定，并保留可点的操作栏", () => {
+	const p: Pending = { ...base, key: "#3", kind: "decide", n: 3, title: "先核验打印稿再发送吗", options: opts };
+	const painted = paintPanel([p], { sel: 0, scroll: 0, full: false }, 52, 10);
+	expect(painted.lines.length).toBe(10);
+	expect(painted.lines.every(l => Bun.stringWidth(l) <= 52)).toBe(true);
+	expect(painted.lines.join("\n")).toContain("先核验打印稿再发送吗");
+	expect(painted.lines.join("\n")).not.toContain(" │ ");
+	const hit = painted.hits.find(h => h.act.t === "pick")!;
+	expect(hitAt(painted, hit.row, hit.from)).toEqual({ t: "pick", option: opts[0].option });
+});

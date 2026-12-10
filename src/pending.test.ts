@@ -278,12 +278,12 @@ test("汇报通知行带结论段原文：跳过标题和开头的要你定块�
 	}
 });
 
-test("要你定块和提问字段不许用正文才定义的代号或指向正文；工单号、PR 号不算", async () => {
+test("要你定块和提问字段拒绝指向正文，允许自带说明的术语", async () => {
 	const { opaqueRefs } = await import("./pending");
-	expect(opaqueRefs("先做 M1 和 H2，见正文")).toEqual(["M1", "H2", "见正文"]);
+	expect(opaqueRefs("先做 M1 和 H2，见正文")).toEqual(["见正文"]);
 	expect(opaqueRefs("CNP-1359 的 PR #32 和 !77710、sha 3df45b1、v19.4")).toEqual([]);
-	const bad = parseBlock("要你定：先做 M1 吗\n- 做 → 修掉掉档\n- 不做 → 留着\n推荐：做（影响大）\n");
-	expect("error" in bad && bad.error).toContain("「M1」");
-	const ok = parseBlock("要你定：先修负责 agent 掉到 sonnet 吗\n- 做 → 修掉掉档\n- 不做 → 留着\n推荐：做（影响大）\n");
+	const bad = parseBlock("要你定：先做哪一项见正文\n- 做 → 修掉掉档\n- 不做 → 留着\n推荐：做（影响大）\n");
+	expect("error" in bad && bad.error).toContain("「见正文」");
+	const ok = parseBlock("要你定：S3 对象存储继续使用现有桶吗\n- 做 → 修掉掉档\n- 不做 → 留着\n推荐：做（影响大）\n");
 	expect("error" in ok).toBe(false);
 });

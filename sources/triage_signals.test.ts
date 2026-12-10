@@ -76,6 +76,15 @@ test("pure_ack: 纯致谢不问模型直接丢；有内容的照常问模型", (
 	expect(JSON.parse(readFileSync(join(home, "seen.json"), "utf8")).msgs.map((m: { who: string }) => m.who)).toEqual(["B"]);
 });
 
+test("同一句没问题：闲聊直接过滤，待确认任务线程交给分拣", () => {
+	const out = py(`print(json.dumps(triage([
+	  {"who": "A", "where": "#chat", "text": "没问题"},
+	  {"who": "B", "where": "#work", "text": "没问题", "task_hint": "发布", "thread": "可以按现版合入吗？", "want": "wake"}
+	], [{"name": "发布"}])))`);
+	expect((out as unknown[][]).map(r => r[0])).toEqual(["drop", "wake"]);
+	expect(JSON.parse(readFileSync(join(home, "seen.json"), "utf8")).msgs.map((m: { who: string }) => m.who)).toEqual(["B"]);
+});
+
 test("parse_triage: 答缺、人对不上、不认识的类别、记进任务却没给表里的任务名，都算叫醒（宁可多打扰也不漏）", () => {
 	const out = py(`print(json.dumps(parse_triage(json.dumps({"results": [
   {"i": 0, "who": "A", "category": "drop"},

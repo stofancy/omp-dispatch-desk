@@ -54,6 +54,56 @@ toolTest("tasktable_update 走真实调用路径：合法状态记进任务表�
 	await assert.rejects(update({ task: "A", id: "T3", status: "低优先级" }), /搁置/);
 `);
 
+toolTest("超过 120 字的下一步完整落账，摘要保留前 120 字", `
+	const { snapshot } = await import("./views");
+	await create();
+	const next = "核对离线数据".repeat(24) + "尾部验收说明";
+	await update({ task: "A", id: "T1", title: "核对数据", state: "进行中", next });
+	const l = readTable();
+	assert.equal(l.items.get("A").get("T1").next, next);
+	const summary = snapshot([], l);
+	assert.ok(summary.includes("next: " + next.slice(0, 120) + "…"));
+	assert.ok(!summary.includes("尾部验收说明"));
+`);
+
+toolTest("已关闭任务的负责 agent 名继续占用，原任务可以更新", `
+	await create();
+	await task({ task: "A", status: "取消" });
+	await assert.rejects(task({ task: "B", agent: "A", done_when: "验收结果" }), {
+		message: "owner agent name A is already used by another task (including closed tasks); choose a fresh agent name so session history and costs do not mix",
+	});
+	assert.equal(readTable().tasks.has("B"), false);
+	await task({ task: "A", agent: "A", title: "补充历史任务标题" });
+	assert.equal(readTable().tasks.get("A").title, "补充历史任务标题");
+`);
+
+toolTest("拒绝登记归属名冲突的新任务，旧任务可以重提交当前 agent", `
+	await task({ task: "A", agent: "ProjA", done_when: "验收结果" });
+	await assert.rejects(task({ task: "B", agent: "Proj-A", done_when: "验收结果" }), /owner agent name Proj-A is already used/);
+	assert.equal(readTable().tasks.has("B"), false);
+	append({ sid: "main", kind: "task", line: "B", agent: "ProjA", done_when: "验收结果" });
+	await task({ task: "A", agent: "ProjA", title: "补充任务标题" });
+	await task({ task: "B", agent: "Proj-A", title: "补充另一任务标题" });
+	assert.equal(readTable().tasks.get("A").title, "补充任务标题");
+	assert.equal(readTable().tasks.get("B").title, "补充另一任务标题");
+`);
+
+toolTest("负责 agent 交回时停止写入 unrecorded，等待后台任务的交回仍可补送", `
+	const { readFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { dueHandbacks } = await import("./agents");
+	const { HELD } = await import("./paths");
+	const { EVENTS } = await import("./table");
+	await create();
+	const sub = { ...ctx, agent: { kind: "sub", id: "A" }, sessionManager: { getSessionFile: () => "main/A.jsonl" } };
+	const text = "做完，核对结果已交回";
+	await on.get("agent_start")({}, sub);
+	await on.get("agent_end")({ awaitingAsyncWork: true, messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] }] }, sub);
+	const events = readFileSync(EVENTS, "utf8").trim().split("\\n").map(line => JSON.parse(line));
+	assert.ok(!events.some(e => e.kind === "unrecorded"));
+	assert.deepEqual(dueHandbacks(join(HELD, "main"), Date.now(), 0).map(e => e.text), [text]);
+`);
+
 toolTest("任务完成缺正式产出被拒，同次登记产出能通过，关闭后也能补登记", `
 	await create();
 	append({ sid: "main", kind: "review", line: "A", verdict: "pass" });

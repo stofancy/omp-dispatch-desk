@@ -1,10 +1,11 @@
-// 开销统计：主会话与一层子代理直接只读查 omp 的 stats.db，孙代理/帮手子目录（*/*.jsonl）按 mtime+size 轻量增量解析。
+// 开销统计：按 mtime+size 缓存各层会话 JSONL，从 stats.db 补充未扫描到的文件。
 // 提供任务级、角色级（负责 agent / 帮手 / 审查者）、模型级精确统计，以及事项级开销（单事项与独立审查精确，多事项按时间段归属并标估）。
 import { Database } from "bun:sqlite";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
-import { type Ev, GENERAL, foldEvents, isDone } from "./table";
+import { basename, isAbsolute, join, resolve } from "node:path";
+import { TRIAGE_LOG } from "./paths";
+import { type Ev, GENERAL, foldEvents, isDone, squash } from "./table";
 import { overlaps, readSessionTiming, recordedWaits, type SessionTiming, type Span, type Turn, unionMs } from "./cost-session";
 
 export interface TokenStats {
@@ -67,6 +68,10 @@ export interface CostOverview {
 	generated: string;
 	scanMs: number;
 	unrecognized: number;
+	missingCostCalls: number;
+	dedupedCalls: number;
+	dedupedUsd: number;
+	triageCalls: number;
 	sessions: number;
 	total: CostBucket;
 	main: CostBucket;
@@ -78,6 +83,7 @@ export interface CostOverview {
 export interface CostOptions {
 	statsDb?: string;
 	sessionsDir?: string;
+	triageLog?: string;
 	now?: number;
 }
 
@@ -94,28 +100,30 @@ interface CallRow {
 	output: number;
 	cacheRead: number;
 	cacheWrite: number;
-	usd: number;
+	usd: number | undefined;
+	costUnpriced?: boolean;
 	durMs: number;
 }
 
-interface HelperCacheEntry {
-	mtimeMs: number;
-	size: number;
+interface SessionCalls {
 	rows: CallRow[];
+	firstTs: number;
+	startedAt?: number;
 	unrecognized: number;
 }
 
-const helperCache = new Map<string, HelperCacheEntry>();
+const sessionCache = new Map<string, SessionCalls & { mtimeMs: number; size: number }>();
 
 export function emptyBucket(): CostBucket {
 	return { calls: 0, sideCalls: 0, failed429: 0, errors: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, usd: 0, sideUsd: 0, genSec: 0, maxReqSec: 0 };
 }
 
 function addCall(b: CostBucket, r: CallRow, fraction = 1): void {
+	const usd = (r.usd ?? 0) * fraction;
 	b.calls += fraction;
 	if (r.isSide) {
 		b.sideCalls += fraction;
-		b.sideUsd += r.usd * fraction;
+		b.sideUsd += usd;
 	}
 	if (r.is429) b.failed429 += fraction;
 	if (r.isError) b.errors += fraction;
@@ -123,15 +131,13 @@ function addCall(b: CostBucket, r: CallRow, fraction = 1): void {
 	b.tokens.output += r.output * fraction;
 	b.tokens.cacheRead += r.cacheRead * fraction;
 	b.tokens.cacheWrite += r.cacheWrite * fraction;
-	b.usd += r.usd * fraction;
+	b.usd += usd;
 	const sec = r.durMs / 1000;
 	b.genSec += sec * fraction;
 	if (sec > b.maxReqSec) b.maxReqSec = sec;
 }
 
 function roundBucket(b: CostBucket): CostBucket {
-	b.usd = Math.round(b.usd * 10000) / 10000;
-	b.sideUsd = Math.round(b.sideUsd * 10000) / 10000;
 	b.genSec = Math.round(b.genSec * 10) / 10;
 	b.maxReqSec = Math.round(b.maxReqSec * 10) / 10;
 	return b;
@@ -147,9 +153,10 @@ function addModel(map: Map<string, ModelCost>, r: CallRow, fraction = 1): void {
 const sortModels = (map: Map<string, ModelCost>): ModelCost[] =>
 	[...map.values()].map(m => ({ ...roundBucket(m), model: m.model, provider: m.provider })).sort((a, b) => b.usd - a.usd || b.calls - a.calls);
 
-const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 const is429Err = (stopReason: unknown, errMsg: unknown): boolean =>
 	stopReason === "error" && typeof errMsg === "string" && /\b429\b|rate_limit/i.test(errMsg);
+const finiteCost = (value: unknown): number | undefined =>
+	typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
 function defaultStatsDb(): string {
 	return process.env.OMP_STATS_DB ?? join(homedir(), ".omp", "stats.db");
@@ -164,6 +171,8 @@ function queryStatsDb(dbPath: string, sids: string[]): CallRow[] {
 	let db: Database | undefined;
 	try {
 		db = new Database(dbPath, { readonly: true });
+		const columns = db.query("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+		const costUnpriced = columns.some(c => c.name === "cost_unpriced") ? "cost_unpriced" : "0";
 		const conds = sids.map(() => "session_file LIKE ?").join(" OR ");
 		const params = sids.map(s => `%${s}%`);
 		const sql = `
@@ -180,7 +189,8 @@ function queryStatsDb(dbPath: string, sids: string[]): CallRow[] {
 				COALESCE(output_tokens, 0) AS output,
 				COALESCE(cache_read_tokens, 0) AS cacheRead,
 				COALESCE(cache_write_tokens, 0) AS cacheWrite,
-				COALESCE(cost_total, 0) AS usd,
+				cost_total AS usd,
+				${costUnpriced} AS costUnpriced,
 				COALESCE(duration, 0) AS durMs
 			FROM messages
 			WHERE ${conds}
@@ -204,7 +214,8 @@ function queryStatsDb(dbPath: string, sids: string[]): CallRow[] {
 				output: Number(r.output ?? 0),
 				cacheRead: Number(r.cacheRead ?? 0),
 				cacheWrite: Number(r.cacheWrite ?? 0),
-				usd: Number(r.usd ?? 0),
+				usd: finiteCost(r.usd),
+				costUnpriced: Boolean(r.costUnpriced),
 				durMs: Number(r.durMs ?? 0),
 			};
 		});
@@ -215,25 +226,35 @@ function queryStatsDb(dbPath: string, sids: string[]): CallRow[] {
 	}
 }
 
-function parseHelperFile(filePath: string): { rows: CallRow[]; unrecognized: number } {
-	const st = statSync(filePath, { throwIfNoEntry: false });
-	if (!st || !st.isFile()) return { rows: [], unrecognized: 0 };
-	const cached = helperCache.get(filePath);
-	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-		return { rows: cached.rows, unrecognized: cached.unrecognized };
+function parseSessionFile(filePath: string, st: Stats): SessionCalls | undefined {
+	const cached = sessionCache.get(filePath);
+	if (cached?.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+	let raw: string;
+	try {
+		raw = readFileSync(filePath, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
 	}
 	const rows: CallRow[] = [];
+	let firstTs = Infinity;
+	let startedAt: number | undefined;
 	let unrecognized = 0;
-	const raw = readFileSync(filePath, "utf8");
 	for (const line of raw.split("\n")) {
 		if (!line.trim()) continue;
-		let e: Record<string, unknown>;
+		let e: Record<string, unknown> | null;
 		try {
 			e = JSON.parse(line);
 		} catch {
 			continue;
 		}
+		if (!e) continue;
 		const typ = e.type;
+		const ts = typeof e.timestamp === "number" ? e.timestamp : Date.parse(String(e.timestamp ?? ""));
+		if (Number.isFinite(ts)) {
+			firstTs = Math.min(firstTs, ts);
+			if (typ === "session") startedAt ??= ts;
+		}
 		let src: Record<string, unknown> | undefined;
 		let isSide = false;
 		if (typ === "message") {
@@ -246,15 +267,11 @@ function parseHelperFile(filePath: string): { rows: CallRow[]; unrecognized: num
 		if (!src) continue;
 		const usage = src.usage as Record<string, unknown> | undefined;
 		const stopReason = src.stopReason;
-		if (!usage && stopReason !== "error") {
-			unrecognized++;
-			continue;
-		}
-		const ts = typeof e.timestamp === "string" ? Date.parse(e.timestamp) || 0 : 0;
+		if (!usage && stopReason !== "error") unrecognized++;
 		rows.push({
 			sessionFile: filePath,
 			entryId: String(e.id ?? ""),
-			ts,
+			ts: Number.isFinite(ts) ? ts : 0,
 			model: String(src.model ?? "unknown"),
 			provider: String(src.provider ?? ""),
 			isSide,
@@ -264,54 +281,142 @@ function parseHelperFile(filePath: string): { rows: CallRow[]; unrecognized: num
 			output: Number(usage?.output ?? 0),
 			cacheRead: Number(usage?.cacheRead ?? 0),
 			cacheWrite: Number(usage?.cacheWrite ?? 0),
-			usd: Number((usage?.cost as Record<string, unknown> | undefined)?.total ?? 0),
+			usd: finiteCost((usage?.cost as Record<string, unknown> | undefined)?.total),
 			durMs: Number(src.duration ?? 0),
 		});
 	}
-	helperCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, rows, unrecognized });
-	return { rows, unrecognized };
+	const parsed = { mtimeMs: st.mtimeMs, size: st.size, rows, firstTs, startedAt, unrecognized };
+	sessionCache.set(filePath, parsed);
+	return parsed;
 }
 
-function scanHelperFiles(sessionsDir: string, sids: string[]): { rows: CallRow[]; unrecognized: number } {
-	if (!sids.length || !existsSync(sessionsDir)) return { rows: [], unrecognized: 0 };
-	const rows: CallRow[] = [];
-	let unrecognized = 0;
-	let projects: string[];
+function directoryEntries(path: string) {
 	try {
-		projects = readdirSync(sessionsDir);
+		return readdirSync(path);
 	} catch {
-		return { rows, unrecognized };
+		return [];
 	}
-	for (const proj of projects) {
+}
+
+function sessionStat(path: string) {
+	try {
+		return statSync(path, { throwIfNoEntry: false });
+	} catch {
+		return undefined;
+	}
+}
+
+function normalizePath(path: string): string {
+	try {
+		return realpathSync(path);
+	} catch {
+		return resolve(path);
+	}
+}
+
+function scanSessionFiles(sessionsDir: string, sids: string[]): Map<string, SessionCalls> {
+	const files = new Map<string, SessionCalls>();
+	if (!sids.length) return files;
+	const add = (path: string, st = sessionStat(path)) => {
+		if (!st?.isFile()) return;
+		const parsed = parseSessionFile(path, st);
+		if (parsed) files.set(path, parsed);
+	};
+	const visited = new Set([normalizePath(sessionsDir)]);
+	const walk = (dir: string) => {
+		const real = normalizePath(dir);
+		if (visited.has(real)) return;
+		visited.add(real);
+		for (const name of directoryEntries(dir)) {
+			if (name.startsWith(".")) continue;
+			const path = join(dir, name);
+			const st = sessionStat(path);
+			if (st?.isDirectory() && !["blobs", "local", "url-search"].includes(name)) walk(path);
+			else if (st?.isFile() && name.endsWith(".jsonl")) add(path, st);
+		}
+	};
+	for (const proj of directoryEntries(sessionsDir)) {
+		if (proj.startsWith(".")) continue;
 		const projDir = join(sessionsDir, proj);
+		if (!sessionStat(projDir)?.isDirectory()) continue;
+		const real = normalizePath(projDir);
+		if (visited.has(real)) continue;
+		visited.add(real);
 		for (const sid of sids) {
+			add(join(projDir, `${sid}.jsonl`));
 			const sidDir = join(projDir, sid);
-			if (!existsSync(sidDir)) continue;
-			let entries: string[];
-			try {
-				entries = readdirSync(sidDir);
-			} catch {
-				continue;
-			}
-			for (const entry of entries) {
-				if (entry.startsWith(".") || entry.endsWith(".jsonl") || entry.endsWith(".md") || entry === "blobs" || entry === "local" || entry === "url-search") continue;
-				const subDir = join(sidDir, entry);
-				let files: string[];
-				try {
-					files = readdirSync(subDir);
-				} catch {
-					continue;
-				}
-				for (const f of files) {
-					if (!f.endsWith(".jsonl") || f.startsWith(".")) continue;
-					const parsed = parseHelperFile(join(subDir, f));
-					rows.push(...parsed.rows);
-					unrecognized += parsed.unrecognized;
-				}
-			}
+			if (sessionStat(sidDir)?.isDirectory()) walk(sidDir);
 		}
 	}
-	return { rows, unrecognized };
+	return files;
+}
+
+function mergeSessionCalls(files: Map<string, SessionCalls>, dbRows: CallRow[], sessionsDir: string) {
+	const scannedFiles = new Set<string>();
+	const ordered: [string, SessionCalls][] = [];
+	for (const [path, file] of files) {
+		const normFile = normalizePath(path);
+		if (scannedFiles.has(normFile)) continue;
+		scannedFiles.add(normFile);
+		// 行内保留扫描路径，链接的文件名和目录仍可用于归属任务。
+		ordered.push([normFile, file]);
+	}
+	const legacy = new Map<string, SessionCalls>();
+	const dbPaths = new Map<string, string>();
+	for (const row of dbRows) {
+		let normDbFile = dbPaths.get(row.sessionFile);
+		if (normDbFile === undefined) {
+			const path = row.sessionFile.replace(/\\/g, "/");
+			normDbFile = normalizePath(resolve(sessionsDir, path));
+			if (!isAbsolute(path) && !scannedFiles.has(normDbFile)) {
+				const fromCwd = normalizePath(path);
+				if (scannedFiles.has(fromCwd)) normDbFile = fromCwd;
+			}
+			dbPaths.set(row.sessionFile, normDbFile);
+		}
+		if (scannedFiles.has(normDbFile)) continue;
+		let file = legacy.get(normDbFile);
+		if (!file) {
+			file = { rows: [], firstTs: Infinity, unrecognized: 0 };
+			legacy.set(normDbFile, file);
+			ordered.push([normDbFile, file]);
+		}
+		file.rows.push(row);
+		if (row.ts) file.firstTs = Math.min(file.firstTs, row.ts);
+	}
+	// Fork 的最早记录可以来自原会话。时间相同时用会话头区分创建时间，再按路径排序。
+	ordered.sort(([a, x], [b, y]) => x.firstTs - y.firstTs
+		|| (x.startedAt ?? x.firstTs) - (y.startedAt ?? y.firstTs)
+		|| (a < b ? -1 : a > b ? 1 : 0));
+	const seen = new Map<string, string>();
+	const rows: CallRow[] = [];
+	let unrecognized = 0, missingCostCalls = 0, dedupedCalls = 0, dedupedUsd = 0;
+	for (const [path, file] of ordered) {
+		unrecognized += file.unrecognized;
+		for (const r of file.rows) {
+			if (r.entryId) {
+				const key = JSON.stringify([r.entryId, r.model, r.provider, r.input, r.output, r.cacheRead, r.cacheWrite, r.usd]);
+				const original = seen.get(key);
+				if (original !== undefined && original !== path) {
+					dedupedCalls++;
+					dedupedUsd += r.usd ?? 0;
+					continue;
+				}
+				seen.set(key, path);
+			}
+			if ((r.usd === undefined || r.costUnpriced) && r.input + r.output + r.cacheRead + r.cacheWrite > 0) missingCostCalls++;
+			rows.push(r);
+		}
+	}
+	return { rows, unrecognized, missingCostCalls, dedupedCalls, dedupedUsd };
+}
+
+function countTriageCalls(path: string): number {
+	try {
+		return readFileSync(path, "utf8").split("\n").filter(line => line.trim()).length;
+	} catch {
+		return 0;
+	}
 }
 
 type RoleMatch =
@@ -374,15 +479,14 @@ function assignItemByTime(ts: number, timeline: Array<{ ts: number; id: string }
 }
 
 export function clearHelperCache(): void {
-	helperCache.clear();
+	sessionCache.clear();
 }
 
 export function buildCostOverview(events: Ev[], options: CostOptions = {}): CostOverview {
 	const t0 = performance.now();
 	const now = options.now ?? Date.now();
 	const dbPath = options.statsDb ?? defaultStatsDb();
-	const sessionsDir = options.sessionsDir ?? defaultSessionsDir();
-	const hasSource = existsSync(dbPath) || existsSync(sessionsDir);
+	const sessionsDir = resolve(options.sessionsDir ?? defaultSessionsDir());
 
 	const sids = [...new Set(events.map(e => String(e.sid ?? "").trim()).filter(Boolean))];
 	const table = foldEvents(events.map(e => JSON.stringify(e)));
@@ -430,10 +534,8 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		if (set.size === 1) fallbackAgentToTask.set(k, [...set][0]);
 	}
 
-	const dbRows = queryStatsDb(dbPath, sids);
-	const helpers = scanHelperFiles(sessionsDir, sids);
-	const dbFiles = new Set(dbRows.map(r => r.sessionFile));
-	const allRows = [...dbRows, ...helpers.rows.filter(r => !dbFiles.has(r.sessionFile))];
+	const sessionFiles = scanSessionFiles(sessionsDir, sids);
+	const { rows: allRows, ...metadataCounts } = mergeSessionCalls(sessionFiles, queryStatsDb(dbPath, sids), sessionsDir);
 
 	const total = emptyBucket();
 	const main = emptyBucket();
@@ -472,7 +574,8 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		return ic;
 	};
 	const addItemCall = (ic: ReturnType<typeof itemAccOf>, r: CallRow, isReviewer: boolean) => {
-		ic.usd += r.usd;
+		const usd = r.usd ?? 0;
+		ic.usd += usd;
 		ic.calls += 1;
 		if (r.is429) ic.failed429 += 1;
 		ic.genSec += r.durMs / 1000;
@@ -480,8 +583,8 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		ic.tokens.output += r.output;
 		ic.tokens.cacheRead += r.cacheRead;
 		ic.tokens.cacheWrite += r.cacheWrite;
-		if (isReviewer) ic.reviewUsd += r.usd;
-		ic.modelUsd.set(r.model, (ic.modelUsd.get(r.model) ?? 0) + r.usd + 1e-9);
+		if (isReviewer) ic.reviewUsd += usd;
+		ic.modelUsd.set(r.model, (ic.modelUsd.get(r.model) ?? 0) + usd + 1e-9);
 	};
 
 	const files = new Map<string, RoleMatch>();
@@ -641,10 +744,11 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 	tasks.sort((a, b) => b.total.usd - a.total.usd || b.total.calls - a.total.calls || a.task.localeCompare(b.task));
 
 	return {
-		available: hasSource && allRows.length > 0,
+		available: allRows.length > 0,
 		generated: new Date(now).toISOString(),
 		scanMs: Math.round((performance.now() - t0) * 10) / 10,
-		unrecognized: helpers.unrecognized,
+		...metadataCounts,
+		triageCalls: countTriageCalls(options.triageLog ?? TRIAGE_LOG),
 		sessions: sids.length,
 		total: roundBucket(total),
 		main: roundBucket(main),

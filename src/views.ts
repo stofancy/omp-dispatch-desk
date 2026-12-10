@@ -61,10 +61,10 @@ function pairing(l: Table, a: Ev): string {
 	return ` ← 之前你的决定：${near.map(d => `${minutes(d)} 分钟前「${tail(String(d.text), 80)}」`).join("；")}`;
 }
 
-// 纠正走到了哪一步。规则提议登记成提问后，用户在屏幕上看得到，模型不用在回复里再提；提问答了，按回答写规则再关掉
+// 展示纠正原文，并保留旧记录里关联提问的处理说明。
 export function correctionLine(l: Table, k: Correction): string {
 	const head = `[${k.n}] (${k.line}) ${k.text}`;
-	if (k.ask === undefined) return `${head} — no rule proposed yet: call tasktable_correction action=record with n=${k.n} and the rule you propose`;
+	if (k.ask === undefined) return head;
 	if (l.asks.has(k.ask)) return `${head} — rule proposed as question ${k.ask}; it is on the operator's screen, do not repeat it`;
 	const answer = l.decisions.findLast(d => d.n === k.ask);
 	return `${head} — question ${k.ask} is closed${answer ? `: ${tail(String(answer.text), 160)}` : ""}. If the operator agreed, write the rule into rules.md (replace a similar older line instead of adding one), then tasktable_correction close n=${k.n}; otherwise just close it`;

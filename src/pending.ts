@@ -234,26 +234,41 @@ export function sameTarget(to: string, got: Set<string>): boolean {
 }
 
 // 外发回执对账：同一个任务（主会话的算「日常」）里、发到同一处、还没发的那件。
-// 放行了 → sent；对上了一件还没放行（或放行后改过）的 → unreleased（真的抢先发了）；回执没标识或对不上任何一件 → unmatched（要人看一眼，不算没放行）
-export type Reconcile = { kind: "sent"; n: number } | { kind: "unreleased"; n: number } | { kind: "class" } | { kind: "unmatched" };
+// 放行了 → matched（按目标对上，未核对内容）；对上了一件还没放行（或放行后改过）的 → unreleased（真的抢先发了）；回执没标识或对不上任何一件 → unmatched（要人看一眼，不算没放行）
+export type Reconcile = { kind: "matched"; n: number } | { kind: "unreleased"; n: number } | { kind: "class" } | { kind: "unmatched" };
 export function reconcile(l: Table, line: string, got: Set<string>): Reconcile {
 	// 同任务同目标有不止一件没发的：回执分不出是哪一件，进 ❔；只有唯一候选才记账
 	const cands = [...l.sends].filter(([n, { line: at, send }]) => !l.sent.has(n) && at === line && sameTarget(send.to, got));
 	if (cands.length > 1) return { kind: "unmatched" };
 	if (cands.length === 1) {
 		const [n, { send }] = cands[0];
-		return releaseState(l, n, send) === "released" ? { kind: "sent", n } : { kind: "unreleased", n };
+		return releaseState(l, n, send) === "released" ? { kind: "matched", n } : { kind: "unreleased", n };
 	}
 	if (classReleased(l, line, got)) return { kind: "class" };
 	return { kind: "unmatched" };
 }
 export const matchRelease = (l: Table, line: string, got: Set<string>) => {
 	const r = reconcile(l, line, got);
-	return r.kind === "sent" ? r.n : undefined;
+	return r.kind === "matched" ? r.n : undefined;
 };
 
 // 整类预先放行（定时简报这类）只管那一类登记的发送目标
 export const classReleased = (l: Table, line: string, hay: Set<string>) => [...l.classReleases].some(([k, r]) => k.startsWith(`${line}\0`) && sameTarget(r.to, hay));
+
+// 汇报的结论首段：跳过标题和空行，取第一段，最多 3 行；开头是「要你定」块的不取（面板里看）
+export function conclusionOf(path: string): string[] {
+	const text = readReport(path)?.text;
+	if (!text) return [];
+	const out: string[] = [];
+	for (const raw of text.split("\n")) {
+		const line = raw.trim();
+		if (!out.length && (!line || /^#/.test(line))) continue;
+		if (!line || /^(要你定|要你做)[:：]/.test(line)) break;
+		out.push(line);
+		if (out.length === 3) break;
+	}
+	return out;
+}
 
 // ---------- 程序在会话里报的一行：新登记的汇报（标未核对）、核对结果、没放行就发出的外发 ----------
 export interface Notice { key: string; hash: string; row: string; model: string; urgent?: boolean }
@@ -278,7 +293,8 @@ export function dueNotices(l: Table): Notice[] {
 			? `📄 ${what} 的汇报：${title} · ${reviewed ? (reviewed.verdict === "pass" ? "核对通过" : "核对没过") : "未核对"} · ${reportPath(path)}`
 			: `📄 ${what} 的汇报核对结果：${reviewed?.verdict === "pass" ? "通过" : "没过"}（${reviewed?.by ?? "?"}）`;
 		const model = `[REPORT · task ${what} · ${reviewed ? `review ${reviewed.verdict}` : "unchecked"}] The program showed the operator the line above; the report itself is not pasted here (${reportPath(path)}). Do not paste, rewrite or summarise it. Add at most one line of your own starting with 「主会话：」 if it conflicts with a recorded decision or affects other tasks.`;
-		out.push({ key, hash, row, model });
+		const gist = firstTime ? conclusionOf(path) : [];
+		out.push({ key, hash, row: gist.length ? `${row}\n${gist.map(g => `  ${g}`).join("\n")}` : row, model });
 	};
 	for (const t of l.tasks.values()) {
 		report(t.name, undefined, t.title || t.name, t.report, t.reportAt, t.review);

@@ -81,7 +81,7 @@ export function askMissing(p: { background?: string; options?: AskOption[]; reco
 // 不是用户发话引起的回合附在末尾：要用户定的事由程序画成卡片，模型不用在回复里复述
 export const WAKE_NOTE =
 	"<dispatch-desk-turn>本回合不是用户发话引起的：只记账、只输出一行。This turn was not started by the operator. Record what changed in the task table (open questions with tasktable_ask; they appear as cards above the operator's input box) and reply with a single line. Do not restate open questions or progress the operator is not waiting for.</dispatch-desk-turn>";
-interface ReviewParams { task: string; item?: string; verdict: "pass" | "fail"; evidence: string; findings?: string; blocker_class?: string }
+interface ReviewParams { task: string; item?: string; verdict: "pass" | "fail"; evidence: string; findings?: string}
 interface TaskParams { task: string; agent?: string; title?: string; goal?: string; done_when?: string; report?: string; watch_add?: string[]; watch_remove?: string[]; output_add?: Output[]; output_remove?: string[]; after_add?: string[]; after_remove?: string[]; status?: string }
 type Input = Record<string, unknown>;
 
@@ -832,7 +832,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!isOutbound(action)) continue;
 			// 外发对账：只用对方系统回来的标识（频道、线程、链接、工单键），不解析命令文字。只报，不拦
 			const r = reconcile(readTable(), line ?? GENERAL, receiptIds({ ...action, reply }));
-			if (r.kind === "sent") record({ sid: s, kind: "sent", line, n: r.n, link: action.link });
+			if (r.kind === "matched") record({ sid: s, kind: "matched", line, n: r.n, link: action.link });
 			else if (r.kind === "unreleased") record({ sid: s, kind: "unreleased", line, n: r.n, ...action, by });
 			else if (r.kind === "unmatched") record({ sid: s, kind: "unmatched", line, ...action, by });
 		}
@@ -1209,7 +1209,6 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			verdict: z.enum(["pass", "fail"]).describe("pass only if everything you were asked to check held up and you found nothing that breaks the goal."),
 			evidence: z.string().describe("One line per thing checked: what it is, the command you ran or the artifact you opened, and what it actually showed."),
 			findings: z.string().optional().describe("Required for fail. Each finding: command, actual output, what the goal requires. Only things you ran."),
-			blocker_class: z.string().optional().describe("For fail: a short label for the class of the blocking finding (e.g. \"receipt-attribution\"). The program counts consecutive fails of the same class and refuses a third review until the contract changes."),
 		}),
 		async execute(_id: string, p: ReviewParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);
@@ -1225,7 +1224,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const report = p.verdict === "pass" ? (item ? l.items.get(t.name)?.get(item)?.report : t.report) : undefined;
 			const version = report ? readReport(report) : undefined;
 			if (report && !version) throw new Error(`the registered report file ${report} cannot be read; ask the owner to fix the path before recording a pass`);
-			record({ sid: s, kind: "review", line: t.name, ...(item ? { item } : {}), verdict: p.verdict, evidence: p.evidence, findings: p.findings ?? "", ...(p.verdict === "fail" && p.blocker_class?.trim() ? { blocker_class: p.blocker_class.trim() } : {}), by: id, ...(report && version ? { report, report_hash: version.hash } : {}) });
+			record({ sid: s, kind: "review", line: t.name, ...(item ? { item } : {}), verdict: p.verdict, evidence: p.evidence, findings: p.findings ?? "", by: id, ...(report && version ? { report, report_hash: version.hash } : {}) });
 			return { content: [{ type: "text", text: `recorded ${p.verdict} for ${t.name}${item ? `/${item}` : ""}` }] };
 		},
 	};

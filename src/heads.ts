@@ -166,7 +166,10 @@ export function rowFor(l: Table, customType: string, content: string): string | 
 		return `📨 外部消息 ${lines.length} 条：${[...others, ...reminders.map(r => `提醒 ${r}`)].join("；")}`;
 	}
 	if (customType === "dispatch-desk-report") {
-		return content.split("\n")[0]; // 第一行就是给用户看的那一行（未核对、核对结果、没放行的外发）
+		// 给用户看的几行（未核对、核对结果、没放行的外发，加汇报结论首段）：到给模型的那一行（方括号开头）为止
+		const lines = content.split("\n");
+		const end = lines.findIndex((s, i) => i > 0 && /^\[[A-Z ]+·/.test(s));
+		return lines.slice(0, end < 0 ? 1 : end).join("\n");
 	}
 	const t = triggersOf({ role: "custom", customType, content })[0];
 	if (!t || t.kind === "inbox" || !t.agent) return undefined;

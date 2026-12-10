@@ -104,7 +104,7 @@ export function messageRow(message: { customType?: string; content?: unknown }, 
 	return {
 		render(max: number): string[] {
 			const room = Math.max(20, max - 2);
-			const lines = [` ${clipTo(row, room)}`];
+			const lines = row.split("\n").map(r => ` ${clipTo(r, room)}`);
 			if (!options?.expanded) return lines;
 			for (const raw of content.split("\n")) {
 				let rest = raw;

@@ -7,7 +7,7 @@ import { ERRLOG, TASKS } from "./paths";
 export const GENERAL = "日常"; // 不属于任何任务的事
 
 export type Ev = { ts: string; sid: string; kind: string; line?: string; [k: string]: unknown };
-export interface Review { verdict: "pass" | "fail"; by: string; blockerClass?: string; at: string; evidence: string; findings: string; report?: string; reportHash?: string } // report/reportHash：审查通过时登记的汇报文件和它当时内容的哈希
+export interface Review { verdict: "pass" | "fail"; by: string; at: string; evidence: string; findings: string; report?: string; reportHash?: string } // report/reportHash：审查通过时登记的汇报文件和它当时内容的哈希
 export const OUTPUT_KINDS = ["文档", "PR", "消息", "结论"] as const;
 export type OutputKind = (typeof OUTPUT_KINDS)[number];
 export interface Output { kind: OutputKind; title: string; ref?: string }
@@ -58,12 +58,12 @@ export interface Table {
 	classReleases: Map<string, { at: string; to: string }>; // 「任务\0类别」→ 用户整类预先放行的时间和那一类的发送目标（定时简报、每日刷新）
 	reportsRead: Map<string, string>; // 汇报文件 → 用户在面板里看过时内容的哈希
 	notified: Map<string, string>; // 待定或汇报的键 → 程序在会话里报过一行时的内容哈希：同一版只报一次
-	sent: Set<number>; // 发件箱里已经发出去的编号（对上了一次外发回执）
+	sent: Set<number>; // 发件箱里按目标对上了一次外发回执的编号（只对了目标，没核对内容）
 	sends: Map<number, { line: string; send: Send }>; // 发件箱登记过的每一件（提问关了也留着：放行、发出要对账）
 	unreleased: Ev[]; // 回执对上了发件箱里还没放行的那件：抢先发了，马上报给用户
 	unmatched: Ev[]; // 回执没有标识或对不上发件箱任何一件：要人看一眼，不算没放行
 	noticeFrom?: string; // 程序从这时起在会话里报新汇报；之前登记的汇报不补报
-	reviewRuns: Map<string, { cls: string; streak: number; fresh: boolean }>; // 「任务/事项」→ 同一类阻断连续不通过的轮数；通过、改合同后清掉
+	reviewRuns: Map<string, { streak: number; fresh: boolean }>; // 「任务/事项」→ 同一类阻断连续不通过的轮数；通过、改合同后清掉
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
 }
 
@@ -252,7 +252,7 @@ function fold(l: Table, ev: Ev): void {
 		}
 		case "review": {
 			// 带事项号的是这个事项的审查，不带的是整个任务的审查
-			const review: Review = { verdict: ev.verdict === "pass" ? "pass" : "fail", by: String(ev.by ?? ""), ...(typeof ev.blocker_class === "string" && ev.blocker_class ? { blockerClass: ev.blocker_class } : {}), at: ev.ts, evidence: String(ev.evidence ?? ""), findings: String(ev.findings ?? ""), ...(typeof ev.report === "string" ? { report: ev.report } : {}), ...(typeof ev.report_hash === "string" ? { reportHash: ev.report_hash } : {}) };
+			const review: Review = { verdict: ev.verdict === "pass" ? "pass" : "fail", by: String(ev.by ?? ""),  at: ev.ts, evidence: String(ev.evidence ?? ""), findings: String(ev.findings ?? ""), ...(typeof ev.report === "string" ? { report: ev.report } : {}), ...(typeof ev.report_hash === "string" ? { reportHash: ev.report_hash } : {}) };
 			if (typeof ev.item === "string" && ev.item) {
 				const item = l.items.get(line)?.get(ev.item);
 				if (item) {
@@ -267,9 +267,9 @@ function fold(l: Table, ev: Ev): void {
 			// 同一事项同一类阻断连续不通过：数轮数；通过就清
 			const key = `${line}/${typeof ev.item === "string" ? ev.item : ""}`;
 			const prev = l.reviewRuns.get(key);
-			if (review.verdict === "pass" || !review.blockerClass) l.reviewRuns.delete(key);
-			// 同类再挂一次，且负责 agent 在两次之间更新过：才算第 2 轮（并行两个审查者审同一版报同类，只算一轮）
-			else l.reviewRuns.set(key, { cls: review.blockerClass, streak: prev?.cls === review.blockerClass ? prev.streak + (prev.fresh ? 1 : 0) : 1, fresh: false });
+			if (review.verdict === "pass") l.reviewRuns.delete(key);
+			// 再挂一次，且负责 agent 在两次之间更新过：才算第 2 轮（不看类别）（并行两个审查者审同一版报同类，只算一轮）
+			else l.reviewRuns.set(key, { streak: prev ? prev.streak + (prev.fresh ? 1 : 0) : 1, fresh: false });
 			break;
 		}
 		case "item": {
@@ -343,6 +343,7 @@ function fold(l: Table, ev: Ev): void {
 			l.noticeFrom ??= ev.ts;
 			if (typeof ev.key === "string") l.notified.set(ev.key, String(ev.hash ?? ""));
 			break;
+		case "matched":
 		case "sent":
 			l.sent.add(Number(ev.n));
 			break;
@@ -421,7 +422,7 @@ const REVIEWER_NAME = /^(.+)Review\d*(?:-\d+)?$/;
 export const ownerOfReviewer = (name: string): string | undefined => REVIEWER_NAME.exec(name)?.[1];
 export const isReviewerName = (name: string) => REVIEWER_NAME.test(name);
 
-// (d) 同一事项同一类阻断连续 2 轮不通过：不再派第 3 次审查，要主会话先改合同（改了 done_when 或事项的 contract 就重新数）
+// (d) 同一事项连续 2 轮不通过（不看类别）：不再派第 3 次审查，要主会话先改合同（改了 done_when 或事项的 contract 就重新数）
 export function reviewStall(l: Table, task: string): string | undefined {
 	// 派发时只知道任务名：只有卡住的是整个任务、或是任务里唯一没关的事项才拦；别的事项卡住不拦这次审查
 	const open = [...(l.items.get(task)?.values() ?? [])].filter(i => !isDone(i.status));
@@ -429,7 +430,7 @@ export function reviewStall(l: Table, task: string): string | undefined {
 		if (!key.startsWith(`${task}/`) || r.streak < 2) continue;
 		const item = key.slice(task.length + 1);
 		if (item && !(open.length === 1 && open[0].id === item)) continue;
-		return `${task}${item ? `/${item}` : ""} failed review twice in a row on the same class of blocker (${r.cls}). Do not dispatch a third review. Change the contract first: tasktable_${item ? `update ${item} contract=…` : "task done_when=…"} says what counts as a blocker and what is only an improvement; then dispatch the reviewer again.`;
+		return `${task}${item ? `/${item}` : ""} failed review twice in a row (with the owner updating it in between). Do not dispatch a third review. Change the contract first: tasktable_${item ? `update ${item} contract=…` : "task done_when=…"} says what counts as a blocker and what is only an improvement; then dispatch the reviewer again.`;
 	}
 	return undefined;
 }

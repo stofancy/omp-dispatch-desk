@@ -88,19 +88,20 @@ toolTest("给已关闭任务补登记整频道监听不会开出提问", `
 	assert.equal(l.asks.size, 0);
 `);
 
-toolTest("已关闭任务的纠正规则提议归日常，关闭纠正可一并关闭提问", `
+toolTest("纠正只记下来，不再要规则提议、不开提问；已关闭任务的纠正归日常；关闭旧数据里带规则提问的纠正时提问一并关", `
 	await create();
 	await task({ task: "A", status: "取消" });
-	append({ sid: "main", kind: "correction", line: "A", n: 1, text: "旧纠正" });
-	const rule = "发之前请确认";
-	await run("correction", { action: "record", task: "A", text: "你没先确认", rule });
-	await run("correction", { action: "record", n: 1, rule });
-	const l = readTable();
-	assert.deepEqual([...l.asks.values()].map(a => a.line), ["日常", "日常"]);
-	for (const n of [1, 2]) await run("correction", { action: "close", n });
-	assert.equal(readTable().asks.size, 0);
+	await run("correction", { action: "record", task: "A", text: "你没先确认" });
+	let l = readTable();
+	assert.equal(l.asks.size, 0);
+	assert.equal(l.corrections.get(1).line, "日常");
+	append({ sid: "main", kind: "correction", line: "日常", n: 2, text: "旧纠正", rule: "r", ask: 9 });
+	append({ sid: "main", kind: "ask", line: "日常", n: 9, text: "规则提议：r" });
+	await run("correction", { action: "close", n: 2 });
+	l = readTable();
+	assert.equal(l.asks.size, 0);
+	assert.equal(l.corrections.has(2), false);
 `);
-
 toolTest("挂着未合并 PR 的任务记不成完成、取消、不归我们；同次撤下 watch 后能取消；PR 合并后能完成", `
 	const { mkdirSync, writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
@@ -265,21 +266,22 @@ toolTest("外部 worker 需显式启用；只用 OMP 原生登记并返回实际
 	await assert.rejects(call(), /dispatcher mode is off/);
 `);
 
-toolTest("tasktable_review：名字认不出时走真实 execute 也给正确格式", `
-	await task({ task: "A", agent: "TaskA", done_when: "x" });
-	const as = id => ({ ...ctx, agent: { id, kind: "sub" } });
-	const review = (id) => tools.get("tasktable_review").execute("id", { task: "A", verdict: "pass", evidence: "e" }, undefined, undefined, as(id));
-	await assert.rejects(review("TaskACodeReview"), /TaskAReview/);
-	await assert.rejects(review("TaskAReviewer"), /TaskAReview/);
-	await assert.rejects(review("Other"), /TaskAReview/);
+toolTest("新派活需交付物和验收条件；既有任务的短消息直接转交", `
+	await create("A");
+	const call = (toolName, input) => on.get("tool_call")({ toolName, input }, ctx);
+	const r = await call("task", { context: "交付物：报告", tasks: [{ name: "A", task: "做" }] });
+	assert.equal(r.block, true);
+	assert.match(r.reason, /验收条件/);
+	assert.equal(await call("task", { context: "交付物：报告\\n验收条件：测试都过", tasks: [{ name: "A", task: "做" }] }), undefined);
+	assert.equal(await call("write", { path: "agent://A", content: "现在开始" }), undefined);
+	assert.equal(await call("task", { tasks: [{ name: "Other", task: "去看看" }] }), undefined);
 `);
-
 toolTest("tasktable_ask decide：对话里说「放行」也记终稿哈希，发件项变成已放行；说「不放行」不记", `
 	const { writeFileSync } = await import("node:fs");
 	const file = process.env.DISPATCH_DESK_HOME + "/draft.md";
 	writeFileSync(file, "终稿 A");
 	await task({ task: "A", agent: "TaskA", done_when: "x" });
-	const send = () => ask({ action: "send", task: "A", report: file, to: "C0123ABC", as: "Parker", check: "dictated" });
+	const send = () => ask({ action: "send", task: "A", report: file, to: "C0123ABC", as: "Parker" });
 	await send();
 	const n = readTable().lastAsk;
 	await ask({ action: "decide", n, text: "不放行" });
@@ -291,4 +293,51 @@ toolTest("tasktable_ask decide：对话里说「放行」也记终稿哈希，�
 	const l = readTable();
 	assert.equal(l.releases.has(m), true);
 	assert.equal(l.releases.get(m).hash, l.sends.get(m).send.hash);
+`);
+
+toolTest("编号决定走原生定向投递，问题关闭后重复输入不会再投一次", `
+	await create();
+	await open({});
+	const sends = [];
+	const live = {
+		getSessionFile: () => "main.jsonl",
+		getEnabledToolNames: () => ["write"],
+		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
+	};
+	install({
+		zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool() {}, getSessionName: () => "调度",
+		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/A.jsonl" } }) } },
+	});
+	await on.get("session_start")({}, ctx);
+	const n = [...readTable().asks.keys()][0];
+	assert.deepEqual(await on.get("input")({ text: n + " 做" }, ctx), { handled: true });
+	await on.get("input")({ text: n + " 做" }, ctx);
+	assert.equal(readTable().asks.size, 0);
+	assert.deepEqual(sends, [{ path: "agent://A", content: "用户决定 #" + n + "（今天上线吗）：\\n做" }]);
+`);
+
+toolTest("终端纯编号短答不开主会话轮：不认领收件箱，消息留给下一轮", `
+	const { mkdirSync, writeFileSync, readdirSync } = await import("node:fs");
+	const { INBOX_NEW } = await import("./paths");
+	await create();
+	await open({});
+	mkdirSync(INBOX_NEW, { recursive: true });
+	writeFileSync(INBOX_NEW + "/0001-slack-a.json", JSON.stringify({ source: "slack", who: "Kyle", where: "#t", text: "PR 可以合了吗？" }));
+	const n = [...readTable().asks.keys()][0];
+	assert.deepEqual(await on.get("input")({ text: n + " 做" }, ctx), { handled: true });
+	assert.deepEqual(readdirSync(INBOX_NEW), ["0001-slack-a.json"]);
+`);
+
+toolTest("决定送不到负责人：记 undelivered，任务卡一直标着，负责人自己记账后清掉；已关闭任务的提问照样投给它的负责人", `
+	const { taskCard } = await import("./views");
+	await create();
+	await open({});
+	const n = [...readTable().asks.keys()][0];
+	append({ sid: "s", kind: "task", line: "A", status: "完成" }); // 直接记账绕过关单校验：模拟任务已关、提问还开着
+	await on.get("input")({ text: n + " 做" }, ctx); // 测试宿主没有 AgentRegistry：送不到
+	const l = readTable();
+	assert.equal(l.undelivered.get("A")?.length, 1);
+	assert.match(taskCard(l.tasks.get("A"), l), /未送达的用户决定.*今天上线吗.*：做/);
+	append({ sid: "s", kind: "item", line: "A", id: "T1", title: "x", state: "进行中", by: "A" }); // 负责人本人记账
+	assert.equal(readTable().undelivered.get("A"), undefined);
 `);

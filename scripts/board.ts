@@ -3,7 +3,7 @@
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { type Ask, EVENTS, type Ev, GENERAL, type Output, type Review, TIDY_KINDS, askFromEvent, blankTask, completionGate, foldEvents, isDone, moveAsk, tidyItems, today, waitingOn } from "../src/table";
+import { type Ask, EVENTS, type Ev, GENERAL, type Output, TIDY_KINDS, askFromEvent, blankTask, completionGate, foldEvents, isDone, moveAsk, tidyItems, today, waitingOn } from "../src/table";
 import { type Health, type HealthState, LATE, healthState, readHealth } from "../src/health";
 import { HOME, PLUGIN_ROOT } from "../src/paths";
 import { settings } from "../src/rules";
@@ -142,16 +142,15 @@ export function fileResponse(rel: string, download: boolean, root: string = HOME
 	return new Response(readFileSync(abs), { headers });
 }
 
-const TIMELINE_KINDS: Record<string, true> = { task: true, item: true, decision: true, review: true, ask: true, ask_move: true, ask_close: true, action: true, correction: true, inbox: true, unrecorded: true };
+const TIMELINE_KINDS: Record<string, true> = { task: true, item: true, decision: true, ask: true, ask_move: true, ask_close: true, action: true, correction: true, inbox: true, unrecorded: true };
 const TIMELINE_MAX = 60;
 const ACTIONS_MAX = 30;
 const HISTORY_MAX = 50;
 
-type Rounds = [number, number];
 type Segment = [string, Kind];
 export interface BoardItem {
-	id: string; title: string; status: string; state?: string; kind: Kind; waitingOn: string; next?: string; chase?: string; pr?: string; source?: string; artifacts: Artifact[]; by?: string; updated: string; review?: Review;
-	segs: Segment[]; after: string[]; who: string[]; rounds: Rounds; hold: ItemHold; idle: boolean; pend?: BoardPend;
+	id: string; title: string; status: string; state?: string; kind: Kind; waitingOn: string; next?: string; chase?: string; pr?: string; source?: string; artifacts: Artifact[]; by?: string; updated: string;
+	segs: Segment[]; after: string[]; who: string[]; hold: ItemHold; idle: boolean; pend?: BoardPend;
 }
 interface BoardOutput extends Output { path?: string; url?: string }
 interface BoardLink extends Artifact { item: string }
@@ -161,11 +160,11 @@ interface ProcessArtifact {
 }
 interface BoardTidy extends BoardItem { task: string; tidyKind: string; tidyLabel: string; reasons: string[]; fix: string }
 export interface BoardTask {
-	name: string; title: string; agent: string; goal: string; doneWhen: string; status: string; watch: string[]; review?: Review;
+	name: string; title: string; agent: string; goal: string; doneWhen: string; status: string; watch: string[];
 	items: BoardItem[]; counts: Record<string, number>; progress: { done: number; closed: number; total: number }; chaseDue: number; updated: string;
 	askLog: BoardAsk[]; decisions: Array<{ date: string; text: string }>; timeline: Ev[]; history: Record<string, Ev[]>; tidy: BoardTidy[];
 	files: BoardFile[]; links: BoardLink[]; closed: boolean; daily: boolean; unrecorded?: { at: string; agent: string; handback: string };
-	live: boolean; ball: "you" | "us" | "them" | "none"; mine: { asks: number[]; items: string[]; n: number }; born: string; closedAt?: string; reopens: number; rounds: Rounds;
+	live: boolean; ball: "you" | "us" | "them" | "none"; mine: { asks: number[]; items: string[]; n: number }; born: string; closedAt?: string; reopens: number;
 	outputs: BoardOutput[]; lacksOutput: boolean; after: string[]; hold: string[]; idle: boolean; proc: ProcessArtifact[];
 	gate: { asks: number[]; items: string[]; outputs: number };
 }
@@ -296,21 +295,7 @@ export function buildBoard(lines: string[], day: string = today(), outputsSince 
 		const t = l.tasks.get(name) ?? blankTask(name);
 		const log = byTask.get(name) ?? [];
 		const history: Record<string, Ev[]> = Object.create(null);
-		const itemRounds = new Map<string, Rounds>();
-		const rounds: Rounds = [0, 0];
-		for (const e of log) {
-			if (e.kind === "item") (history[String(e.id)] ??= []).push(e);
-			if (e.kind !== "review") continue;
-			const failed = Number(e.verdict !== "pass");
-			rounds[0]++;
-			rounds[1] += failed;
-			if (typeof e.item === "string" && e.item) {
-				let r = itemRounds.get(e.item);
-				if (!r) itemRounds.set(e.item, r = [0, 0]);
-				r[0]++;
-				r[1] += failed;
-			}
-		}
+		for (const e of log) if (e.kind === "item") (history[String(e.id)] ??= []).push(e);
 		const formal = new Set<string>();
 		const outputs = t.outputs.map((o): BoardOutput => {
 			const a = o.ref && artifactsOf({ artifacts: [o.ref] })[0];
@@ -339,8 +324,8 @@ export function buildBoard(lines: string[], day: string = today(), outputsSince 
 			}
 			items.push({
 				artifacts, id: i.id, title: i.title, status: i.status, state: i.state, kind, waitingOn: waitingOn(i),
-				next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: i.review,
-				segs: itemSegments(history[i.id]), after: i.after ?? [], who: i.waiting_who ?? [], rounds: itemRounds.get(i.id) ?? [0, 0],
+				next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated,
+				segs: itemSegments(history[i.id]), after: i.after ?? [], who: i.waiting_who ?? [],
 				hold: holdOfItem(l, name, i), idle: itemIdle(l, name, i),
 				...(pends.has(`${name}/${i.id}`) ? { pend: pends.get(`${name}/${i.id}`) } : {}),
 			});
@@ -354,7 +339,7 @@ export function buildBoard(lines: string[], day: string = today(), outputsSince 
 		const mine = mines.get(name);
 		const born = log.find(e => e.kind === "task")?.ts ?? log[0]?.ts ?? "";
 		tasks.push({
-			name, title: t.title, agent: t.agent, goal: t.goal, doneWhen: t.doneWhen, status: t.status || "进行中", watch: t.watch, review: t.review,
+			name, title: t.title, agent: t.agent, goal: t.goal, doneWhen: t.doneWhen, status: t.status || "进行中", watch: t.watch,
 			items, counts, progress: { done: counts.done ?? 0, closed: closedItems, total: items.length }, chaseDue,
 			updated: log.at(-1)?.ts ?? "",
 			askLog: asks,
@@ -364,7 +349,7 @@ export function buildBoard(lines: string[], day: string = today(), outputsSince 
 			unrecorded: missed ? { at: missed.ts, agent: String(missed.agent ?? ""), handback: String(missed.handback ?? "") } : undefined,
 			live: live.has(name), ball: ballOf(l, name),
 			mine: mine ? { asks: mine.asks, items: mine.items, n: mine.asks.length + mine.items.length } : { asks: [], items: [], n: 0 },
-			born, closedAt: t.closedAt, reopens: t.reopens ?? 0, rounds, outputs, lacksOutput: lacksOutput(t, outputsSince),
+			born, closedAt: t.closedAt, reopens: t.reopens ?? 0, outputs, lacksOutput: lacksOutput(t, outputsSince),
 			after: t.after, hold: holdOfTask(l, t), idle: taskIdle(l, t),
 			gate: completionGate(l, name), proc: processArtifacts(files, links, formal),
 		});

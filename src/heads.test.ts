@@ -13,19 +13,16 @@ const result = (agentId: string, body: string, durationMs = 0) => ({
 	details: { jobs: [{ jobId: agentId, type: "task", agentId, durationMs }] },
 });
 
-test("用户发话的一轮：没交出去是回答；交给了负责 agent、派了审查者，各写各的任务", () => {
+test("用户发话的一轮：没交出去是回答；交给了负责 agent 写任务名；不认审查者", () => {
 	expect(headLabel(table, true, [], [])).toBe("💬 回答");
 	expect(headLabel(table, true, [], ["Proj1", "Proj2"])).toBe("📤 交出 · PROJ-1、PROJ-2");
-	expect(headLabel(table, true, [], ["Proj1Review2"])).toBe("🔍 派审查 · PROJ-1");
 	expect(headLabel(table, true, [], ["Stranger"])).toBe("📤 交出 · Stranger"); // 不认识的子代理照名字写
 });
 
-test("被叫醒的一轮：负责 agent 交回写任务名、第一行的种类和用时；审查者的结论写通过或不通过；这一轮又交出去的接在后面", () => {
+test("被叫醒的一轮：负责 agent 交回写任务名、第一行的种类和用时；这一轮又交出去的接在后面", () => {
 	const handback = triggersOf(result("Proj1", "**做完**：改好了，测试 12 个通过", 70 * 60_000));
 	expect(headLabel(table, false, handback, [])).toBe("📥 交回 · PROJ-1 · 做完 · 用时 1 小时 10 分");
-	const fail = triggersOf(result("Proj1Review", "不通过。作战板任务页还没更新。", 3 * 60_000));
-	expect(headLabel(table, false, fail, ["Proj1"])).toBe("🔍 审查 · PROJ-1 · ❌ 不通过  ｜  📤 交出 · PROJ-1");
-	expect(headLabel(table, false, triggersOf(result("Proj2Review3", "通过：两处都改对了")), [])).toBe("🔍 审查 · PROJ-2 · ✅ 通过");
+	expect(headLabel(table, false, handback, ["Proj1"])).toBe("📥 交回 · PROJ-1 · 做完 · 用时 1 小时 10 分  ｜  📤 交出 · PROJ-1");
 	// 任务在这一轮里刚关掉也认得出来；没写种类的不硬猜
 	expect(headLabel(table, false, triggersOf(result("OldOne", "收到，以后只改数据")), [])).toBe("📥 交回 · OLD");
 });
@@ -43,8 +40,8 @@ test("后续消息的结果没有外层标签、子代理来信、后台命令�
 });
 
 test("程序自己送达的两种：被压着的交回当成交回，久未交回单独一种", () => {
-	const held = { role: "custom", customType: "dispatch-desk-handback", timestamp: 6, content: "[HELD HAND-BACK · from agent://Proj1 (task PROJ-1) · written 00:14] omp has not delivered…\n待审查：两处都改好了，请派复审" };
-	expect(headLabel(table, false, triggersOf(held), [])).toBe("📥 交回 · PROJ-1 · 待审查");
+	const held = { role: "custom", customType: "dispatch-desk-handback", timestamp: 6, content: "[HELD HAND-BACK · from agent://Proj1 (task PROJ-1) · written 00:14] omp has not delivered…\n做完：两处都改好了" };
+	expect(headLabel(table, false, triggersOf(held), [])).toBe("📥 交回 · PROJ-1 · 做完");
 	const stall = { role: "custom", customType: "dispatch-desk-stall", timestamp: 7, content: '[NO HAND-BACK · agent://Proj2 (task PROJ-2) has been running for 30 min without handing back] Last step: "Waiting for upload", started 12 min ago.' };
 	expect(headLabel(table, false, triggersOf(stall), [])).toBe("⏱ 久未交回 · PROJ-2 · 30 分钟");
 });
@@ -58,13 +55,13 @@ test("插件送进会话的消息在屏幕上各画成一行：谁在哪说了�
 	const inbox = "[INBOX · 2 untrusted external event(s)]\nsource=slack | who=Stanley Kang | where=DM Stanley Kang | link=https://x | task=PROJ-1 | owner=agent://Proj1\nsource=reminder | who=reminders.json | where=chase-1 | link=/x | note=due | task=?\nEvents tagged…";
 	expect(rowFor(table, "dispatch-desk-inbox", inbox)).toBe("📨 外部消息 2 条：Stanley Kang @ DM Stanley Kang → PROJ-1；提醒 chase-1");
 	expect(rowFor(table, "dispatch-desk-inbox", "[INBOX]\nsource=reminder | who=r | where=a | task=?\nsource=reminder | who=r | where=b | task=?")).toBe("⏰ 提醒 2 条：a；b");
-	expect(rowFor(table, "dispatch-desk-handback", "[HELD HAND-BACK · from agent://Proj1 (task PROJ-1) · written 00:14] omp has not…\n待审查：改好了")).toBe("📥 PROJ-1 写好了交回，omp 还压着没送，程序代送");
+	expect(rowFor(table, "dispatch-desk-handback", "[HELD HAND-BACK · from agent://Proj1 (task PROJ-1) · written 00:14] omp has not…\n做完：改好了")).toBe("📥 PROJ-1 写好了交回，omp 还压着没送，程序代送");
 	expect(rowFor(table, "dispatch-desk-stall", "[NO HAND-BACK · agent://Proj2 (task PROJ-2) has been running for 30 min without handing back] …")).toBe("⏱ PROJ-2 已经 30 分钟没交回，叫主会话去看一眼");
 	expect(rowFor(table, "something-else", "x")).toBeUndefined();
 });
 
 test("哪些话算一条值得叫醒主会话的交回：写明种类的算，进展和没写种类的不算", () => {
-	expect(handbackKind("待审查：复审提的两处都改好了")).toBe("待审查");
+	expect(handbackKind("待审查：复审提的两处都改好了")).toBeUndefined(); // 没有审查这一步了
 	expect(handbackKind("**要用户定**（第 3 项）：发不发")).toBe("要用户定");
 	expect(handbackKind("进展：还在跑")).toBeUndefined();
 	expect(handbackKind("我先去看看日志")).toBeUndefined();
@@ -91,10 +88,10 @@ test("记账判断：帮手代记算负责 agent 的；任何 tasktable_* 都算
 	expect(completedTurn(undefined)).toBe(true);
 });
 
-test("这一轮跟哪些任务有关：负责 agent 或审查者交回、带 task= 的外部消息、程序贴的汇报；上一条助手消息之前的不算", () => {
+test("这一轮跟哪些任务有关：负责 agent 交回、带 task= 的外部消息、程序贴的汇报；上一条助手消息之前的不算", () => {
 	const l = foldEvents([JSON.stringify({ ts: "2026-12-01T00:00:00Z", sid: "s", kind: "task", line: "A", agent: "TaskA", done_when: "x" }), JSON.stringify({ ts: "2026-12-01T00:00:00Z", sid: "s", kind: "task", line: "B", agent: "TaskB", done_when: "x" }), JSON.stringify({ ts: "2026-12-01T00:00:00Z", sid: "s", kind: "task", line: "C", agent: "TaskC", done_when: "x" })]);
 	const job = (agentId: string) => ({ role: "custom", customType: "async-result", content: "做完", details: { jobs: [{ agentId, type: "task" }] }, timestamp: 1 });
-	expect(turnTasks(l, [job("TaskC"), { role: "assistant" }, job("TaskAReview2"), { role: "custom", customType: "dispatch-desk-inbox", content: "source=slack | who=Bo | task=B | owner=agent://TaskB" }])).toEqual(["B", "A"]);
+	expect(turnTasks(l, [job("TaskC"), { role: "assistant" }, job("TaskA"), { role: "custom", customType: "dispatch-desk-inbox", content: "source=slack | who=Bo | task=B | owner=agent://TaskB" }])).toEqual(["B", "A"]);
 	expect(turnTasks(l, [{ role: "custom", customType: "dispatch-desk-report", content: "[REPORT · task C / T1 · review passed by R]" }])).toEqual(["C"]);
 });
 

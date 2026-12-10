@@ -2,8 +2,8 @@ import { type PrStatus, prLabel, taskPrs } from "./prs";
 import { type Ask, type Item, type State, type Table, type Task, GENERAL, TIDY_KINDS, blankTask, isDone, itemRef, localDay, isFinished, openTasks, stateOf, taskAsks, tidyItems } from "./table";
 
 // 认不出的旧写法按字面粗分，分不出的算进行中，账面仍会提醒整理。
-export type Kind = "you" | "blocked" | "waiting" | "review" | "active" | "parked" | "done" | "cancelled" | "notours";
-const KIND_OF_STATE: Record<State, Kind> = { 进行中: "active", 等你: "you", 等别人: "waiting", 卡住: "blocked", 待审查: "review", 搁置: "parked", 完成: "done", 取消: "cancelled", 不归我们: "notours" };
+export type Kind = "you" | "blocked" | "waiting" | "active" | "parked" | "done" | "cancelled" | "notours";
+const KIND_OF_STATE: Record<State, Kind> = { 进行中: "active", 等你: "you", 等别人: "waiting", 卡住: "blocked", 搁置: "parked", 完成: "done", 取消: "cancelled", 不归我们: "notours" };
 export const isClosedKind = (k: Kind) => k === "done" || k === "cancelled" || k === "notours";
 export function kindOf(status: string, state?: string): Kind {
 	const st = stateOf(status, state);
@@ -13,7 +13,7 @@ export function kindOf(status: string, state?: string): Kind {
 	if (isDone(s)) return "done";
 	if (/blocked/i.test(s)) return "blocked";
 	if (/要用户定|待你|等 ?Parker/i.test(s)) return "you";
-	if (/待验收|做完|审查/.test(s)) return "review";
+	if (/待验收|做完|审查/.test(s)) return "active";
 	if (/等待|waiting/i.test(s)) return "waiting";
 	return "active";
 }
@@ -41,7 +41,7 @@ function ballWithoutMine(l: Table, task: string): Exclude<Ball, "you"> {
 	let waiting = false;
 	for (const i of l.items.get(task)?.values() ?? []) {
 		const kind = itemKind(i);
-		if (kind === "blocked" || kind === "review" || kind === "active") return "us";
+		if (kind === "blocked" || kind === "active") return "us";
 		if (kind === "waiting") waiting = true;
 	}
 	return waiting ? "them" : "none";
@@ -236,14 +236,13 @@ export function stats(l: Table, day: string, outputsSince = "", prStatus: Map<st
 	you.n = you.asks + you.items;
 	const balls: Record<Ball, string[]> = { you: groups.map(g => g.task), us: [], them: [], none: [] };
 	const waitingTasks = new Set(balls.you);
-	const blocked: Ref[] = [], chase: Ref[] = [], review: Ref[] = [];
+	const blocked: Ref[] = [], chase: Ref[] = [];
 	for (const { name: task } of live) {
 		if (!waitingTasks.has(task)) balls[ballWithoutMine(l, task)].push(task);
 		for (const i of l.items.get(task)?.values() ?? []) {
 			const kind = itemKind(i);
 			if (isClosedKind(kind)) continue;
 			if (kind === "blocked") blocked.push({ task, id: i.id });
-			if (kind === "review") review.push({ task, id: i.id });
 			if (i.chase && i.chase <= day) chase.push({ task, id: i.id });
 		}
 	}
@@ -275,7 +274,7 @@ export function stats(l: Table, day: string, outputsSince = "", prStatus: Map<st
 		for (const { item, kind, reasons } of tidyItems(l, task, day)) odd.push({ task, text: `${item.id} ${item.title}：${TIDY_KINDS[kind]}（${reasons.join("；")}）` });
 	}
 	return {
-		you, blocked, chase, review, balls, prs,
+		you, blocked, chase, balls, prs,
 		open: balls.you.length + balls.us.length + balls.them.length + balls.none.length,
 		shut, today: closedToday.sort((a, b) => Date.parse(b.closedAt!) - Date.parse(a.closedAt!)).map(t => t.name),
 		odd, holds: countHolds(l, live, you.n),

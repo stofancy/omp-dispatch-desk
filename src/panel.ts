@@ -1,22 +1,22 @@
 // 待定面板（Alt+J 或 /待定）：左边是等你的每一件，右边是它的汇报原文，下面是可点的选项。
 // 画成 pi-tui 的 canvas 节点并以 mouse:"click" 打开：面板自己收鼠标，不依赖 tui.mouse 设置；主会话在跑也能打开。
 // 这里只管画和把按键、点击翻成动作；记账由 index.ts 做
-import { type Pending, checkLabel, pendingList, readReport } from "./pending";
+import { type Pending, pendingList, readReport } from "./pending";
 import type { Ask, Table } from "./table";
 import { clipTo, width, wrap } from "./screen";
 
 export type PanelAction = { t: "pick"; option: string } | { t: "done" } | { t: "text" } | { t: "open" } | { t: "close" } | { t: "full" };
 export type Hit = { row: number; from: number; to: number; act: PanelAction | { t: "sel"; i: number } | { t: "full" } };
 export interface PanelState { sel: number; scroll: number; full: boolean }
-export interface Painted { lines: string[]; hits: Hit[]; maxScroll: number }
+export interface Painted { lines: string[]; hits: Hit[]; maxScroll: number; shown?: string } // shown：画面上那份汇报的哈希，拍板时核对没被换掉
 
 const LIST_MAX = 34;
 export const statusOf = (p: Pending): string => {
 	if (p.kind === "send" && p.send) {
 		const differs = p.path && readReport(p.path)?.hash !== p.send.hash; // 登记后终稿被改过：放行绑的是登记的那一版，先提醒
-		return `${p.release === "released" ? "已放行" : p.release === "changed" ? "放行后终稿改过" : "待放行"}${differs && p.release !== "changed" ? " · ⚠ 终稿和登记版不同，放行的是登记版" : ""} · ${checkLabel(p.send)}`;
+		return `${p.release === "released" ? "已放行" : p.release === "changed" ? "放行后终稿改过" : "待放行"}${differs && p.release !== "changed" ? " · ⚠ 终稿和登记版不同，放行的是登记版" : ""}`;
 	}
-	return [p.check, p.staleBody ? "正文未更新" : "", p.missing ? "汇报缺「要你定」块" : ""].filter(Boolean).join(" · ");
+	return [p.staleBody ? "正文未更新" : "", p.missing ? "汇报缺「要你定」块" : ""].filter(Boolean).join(" · ");
 };
 export const keyLabel = (p: Pending) => (p.n !== undefined ? `#${p.n}` : `${p.item ?? ""}`);
 // 选中这一件时下面的按钮：拍板和发件是块里的选项，动手是「做完了」；都能自己写
@@ -33,10 +33,10 @@ const section = (name: string, room: number) => `${D}── ${name} ${"─".repe
 export function reportLines(p: Pending, room: number): string[] {
 	const out: string[] = [];
 	const add = (s: string, style = "") => out.push(...wrap(s.replace(/\t/g, "  "), room).map(l => (style ? `${style}${l}${R}` : l)));
-	add(`${p.task}${p.item ? ` / ${p.item}` : ""}${p.n !== undefined ? ` · #${p.n}` : ""} · ${statusOf(p) || "未核对"}`, D);
+	add(`${p.task}${p.item ? ` / ${p.item}` : ""}${p.n !== undefined ? ` · #${p.n}` : ""}${statusOf(p) ? ` · ${statusOf(p)}` : ""}`, D);
 	out.push(section(p.kind === "do" ? "要你做" : p.kind === "send" ? "要你放行" : "要你定", room));
 	add(p.title, B);
-	if (p.send) add(`发到 ${p.send.to} · 以 ${p.send.as} 的名义${p.send.changes ? ` · 核对后改了：${p.send.changes}` : ""}`);
+	if (p.send) add(`发到 ${p.send.to} · 以 ${p.send.as} 的名义`);
 	if (p.missing) add(`（${p.missing}）`, Y);
 	// 发件箱要审的是终稿本身：紧跟在发到谁后面，选项（放行/不发）放到后面和底部按钮
 	const text = p.path ? (readReport(p.path)?.text ?? `（读不到 ${p.path}）`) : "（没有汇报文件）";
@@ -107,6 +107,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	const body = Math.max(1, h - 2 - menu.length);
 	const left = narrow ? 0 : Math.min(LIST_MAX, Math.floor(cols / 3));
 	const right = narrow ? cols : cols - left - 3;
+	const shown = p.path ? readReport(p.path)?.hash : undefined;
 	const report = reportLines(p, right);
 	const maxScroll = Math.max(0, report.length - body);
 	const scroll = Math.min(st.scroll, maxScroll);
@@ -125,7 +126,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 		for (const c of fallback ? [] : btnRows[k]) hits.push({ row: lines.length, ...c });
 		lines.push(styled(b));
 	});
-	return { lines, hits, maxScroll };
+	return { lines, hits, maxScroll, shown };
 }
 
 // 动作要落到的那件，按现在的任务表确认：已经不在待定里、或带编号的提问已关，返回 undefined（不记账）
@@ -135,6 +136,9 @@ export function actionTarget(l: Table, p: Pending): { ask?: Ask } | undefined {
 	const ask = l.asks.get(p.n);
 	return ask ? { ask } : undefined;
 }
+
+// 用户看到的那版汇报在拍板前被负责 agent 改了：不记账，刷新让他看新版再定
+export const reportChanged = (painted: Painted | undefined, p: Pending): boolean => !!p.path && painted?.shown !== readReport(p.path)?.hash;
 
 // 只有左键按下才触发按钮：右键、中键不拍板
 export const isLeftPress = (e: { button?: string; action?: string }) => e.action === "press" && e.button === "left";

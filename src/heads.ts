@@ -2,7 +2,7 @@
 //
 // 为什么由程序画：工具活动被隐藏时，派出和交回在屏幕上都看不见，几条回复连在一起分不清哪条是派出的确认、哪条是结果。
 // 是谁叫醒了这一轮、这一轮把活交给了谁，程序都知道，不用模型自己写。
-import { type Table, isDone, ownerOfReviewer } from "./table";
+import { type Table, isDone } from "./table";
 
 // 叫醒这一轮的东西
 export type Trigger =
@@ -71,8 +71,8 @@ export function tailTriggers(messages: unknown[]): Array<{ at: number; triggers:
 	return out;
 }
 
-// 负责 agent 交回时第一行写明的种类（见负责人规则）、审查者的结论
-const KIND = /^(不通过|通过|进展|复述|等别人|要用户定|做完|待审查|卡住|不归我)/;
+// 负责 agent 交回时第一行写明的种类（见负责人规则）
+const KIND = /^(进展|等别人|要用户定|做完|卡住|不归我)/;
 
 // 一段回复是不是一条交回，是的话是哪一种。「进展」不算：没人等的进展不值得为它叫醒主会话
 // 调了任务表工具（任何一个 tasktable_*）就算这一轮记过账；帮手代记的算到它所属的负责 agent 名下
@@ -91,15 +91,10 @@ function duration(ms?: number): string {
 	return ` · 用时 ${min < 60 ? `${min} 分钟` : `${Math.floor(min / 60)} 小时${min % 60 ? ` ${min % 60} 分` : ""}`}`;
 }
 
-// 子代理是哪个任务的什么角色。关闭的任务也认：任务常在这一轮里刚被记成完成
-function roleOf(l: Table, agent: string): { task?: string; reviewer: boolean } {
+// 子代理是哪个任务的负责 agent。关闭的任务也认：任务常在这一轮里刚被记成完成
+function taskOfRole(l: Table, agent: string): string | undefined {
 	const top = agent.split(".")[0];
-	const taskOf = (name: string) => [...l.tasks.values()].filter(t => t.agent === name).sort((a, b) => Number(isDone(a.status)) - Number(isDone(b.status)))[0]?.name;
-	const own = taskOf(top);
-	if (own) return { task: own, reviewer: false };
-	const owner = ownerOfReviewer(top);
-	const reviewed = owner ? taskOf(owner) : undefined;
-	return { task: reviewed, reviewer: !!reviewed };
+	return [...l.tasks.values()].filter(t => t.agent === top).sort((a, b) => Number(isDone(a.status)) - Number(isDone(b.status)))[0]?.name;
 }
 
 // 一个触发 → 标头里的一段
@@ -111,25 +106,19 @@ function part(l: Table, t: Trigger): string {
 		return bits.join(SEP);
 	}
 	if (!t.agent) return "📥 后台命令结束";
-	const { task, reviewer } = roleOf(l, t.agent);
+	const task = taskOfRole(l, t.agent);
 	if (t.kind === "stall") return `⏱ 久未交回 · ${task ?? t.agent} · ${t.minutes} 分钟`;
 	const kind = KIND.exec(t.first)?.[1];
-	if (reviewer) return `🔍 审查 · ${task}${kind === "通过" ? " · ✅ 通过" : kind === "不通过" ? " · ❌ 不通过" : ""}`;
 	const what = t.kind === "mail" ? "来信" : "交回";
-	return `📥 ${what} · ${task ?? t.agent}${kind && kind !== "通过" && kind !== "不通过" ? ` · ${kind}` : ""}${t.kind === "job" ? duration(t.durationMs) : ""}`;
+	return `📥 ${what} · ${task ?? t.agent}${kind ? ` · ${kind}` : ""}${t.kind === "job" ? duration(t.durationMs) : ""}`;
 }
 
 const SEP = "  ｜  ";
 
 // 这一轮把活交给了谁 → 标头里的一段；没交出去返回空
 function handed(l: Table, out: string[]): string {
-	const owners = new Set<string>();
-	const reviews = new Set<string>();
-	for (const agent of out) {
-		const { task, reviewer } = roleOf(l, agent);
-		(reviewer ? reviews : owners).add(task ?? agent);
-	}
-	return [owners.size ? `📤 交出 · ${[...owners].join("、")}` : "", reviews.size ? `🔍 派审查 · ${[...reviews].join("、")}` : ""].filter(Boolean).join(SEP);
+	const owners = new Set(out.map(agent => taskOfRole(l, agent) ?? agent));
+	return owners.size ? `📤 交出 · ${[...owners].join("、")}` : "";
 }
 
 // 标头的文字。user：这一轮是用户发话引起的；out：这一轮里主会话派出或发过消息的子代理
@@ -166,14 +155,14 @@ export function rowFor(l: Table, customType: string, content: string): string | 
 		return `📨 外部消息 ${lines.length} 条：${[...others, ...reminders.map(r => `提醒 ${r}`)].join("；")}`;
 	}
 	if (customType === "dispatch-desk-report") {
-		// 给用户看的几行（未核对、核对结果、没放行的外发，加汇报结论首段）：到给模型的那一行（方括号开头）为止
+		// 给用户看的几行（汇报那一行加结论段原文）：到给模型的那一行（方括号开头）为止
 		const lines = content.split("\n");
 		const end = lines.findIndex((s, i) => i > 0 && /^\[[A-Z ]+·/.test(s));
 		return lines.slice(0, end < 0 ? 1 : end).join("\n");
 	}
 	const t = triggersOf({ role: "custom", customType, content })[0];
 	if (!t || t.kind === "inbox" || !t.agent) return undefined;
-	const who = roleOf(l, t.agent).task ?? t.agent;
+	const who = taskOfRole(l, t.agent) ?? t.agent;
 	if (customType === "dispatch-desk-handback") return `📥 ${who} 写好了交回，omp 还压着没送，程序代送`;
 	if (t.kind === "stall") return `⏱ ${who} 已经 ${t.minutes} 分钟没交回，叫主会话去看一眼`;
 	return undefined;
@@ -195,7 +184,7 @@ export function turnTasks(l: Table, messages: unknown[]): string[] {
 		}
 		for (const t of triggersOf(m)) {
 			if (t.kind === "inbox" || !t.agent) continue;
-			const { task } = roleOf(l, t.agent);
+			const task = taskOfRole(l, t.agent);
 			if (task) out.add(task);
 		}
 	}

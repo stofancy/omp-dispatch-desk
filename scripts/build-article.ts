@@ -31,6 +31,22 @@ export interface ArticleOptions {
 const strip = (html: string) => html.replace(/<[^>]+>/g, "");
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
+// Bun 的 Markdown 渲染会对中文文件名做百分号编码，查表前先解码
+function resolveLink(href: string): string | undefined {
+	if (LINKS[href]) return LINKS[href];
+	const hashAt = href.indexOf("#");
+	const pathPart = hashAt >= 0 ? href.slice(0, hashAt) : href;
+	const hashPart = hashAt >= 0 ? href.slice(hashAt) : "";
+	let decoded = pathPart;
+	try {
+		decoded = decodeURIComponent(pathPart);
+	} catch {
+		return undefined;
+	}
+	const mapped = LINKS[decoded];
+	return mapped ? `${mapped}${hashPart}` : undefined;
+}
+
 function headingId(text: string, used: Set<string>): string {
 	const num = text.match(/^(\d+(?:\.\d+)*)\.?\s/);
 	const appendix = text.match(/^附录\s*([A-Z])/);
@@ -72,7 +88,10 @@ export function buildArticle(md: string, opts: ArticleOptions = {}): string {
 	});
 	html = html.replace(/<table>([\s\S]*?)<\/table>/g, '<div class="table-wrap"><table>$1</table></div>');
 	html = html.replace(/<!-- morning -->/g, '<div class="morning" data-morning><p>这里有一个分步演示，需要 JavaScript；文字版就是下面的列表。</p></div>');
-	html = html.replace(/href="([^"]+)"/g, (all, href: string) => (LINKS[href] ? `href="${LINKS[href]}"` : all));
+	html = html.replace(/href="([^"]+)"/g, (all, href: string) => {
+		const mapped = resolveLink(href);
+		return mapped ? `href="${mapped}"` : all;
+	});
 	html = html.replace(/<a href="(https?:\/\/[^"]+)"/g, (all, href: string) => (href.startsWith("https://stofancy.github.io/omp-dispatch-desk/") ? all : `<a href="${href}" rel="noopener"`));
 
 	const chars = strip(html).replace(/\s/g, "").length;

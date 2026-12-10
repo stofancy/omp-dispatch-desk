@@ -13,7 +13,7 @@ test("grep、cat、写文件这类只提到方法名的命令不记", () => {
 
 test("Slack：回执 ok:true 才记；ok:false、没有回执不记", () => {
 	const a = run("$S --user chat.postMessage channel=C0A82JJNUE5 text=hi", SLACK_OK);
-	expect(a).toEqual({ type: "slack.postMessage", target: "C0A82JJNUE5", link: "slack:C0A82JJNUE5/1795144711.356319" });
+	expect(a).toMatchObject({ type: "slack.postMessage", target: "C0A82JJNUE5", link: "slack:C0A82JJNUE5/1795144711.356319" });
 	expect(run("serko-slack-api chat.postMessage --json '{}'", '{"ok":false,"error":"msg_too_long"}')).toBeUndefined();
 	expect(run("slack-api.sh chat.postMessage channel=C1 text=x", "")).toBeUndefined();
 	expect(run("slack-api.sh chat.postMessage channel=C1 text=x >/dev/null", "")).toBeUndefined();
@@ -91,7 +91,7 @@ test("拆简单命令：引号、$( )、( ) 里面的分隔符不算；引号没
 
 test("bash 里跑的 MCP 写命令：成功回执才记；读命令、报错、非零退出不记", () => {
 	const ok = '{"data":{"commentId":"123","self":"https://serko.atlassian.net/rest/api/3/issue/1/comment/123"}}';
-	expect(run("mcp__atlassian_addoreditjiraissuecomment CNP-1 -j @c.json", ok)).toEqual({ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "https://serko.atlassian.net/rest/api/3/issue/1/comment/123" });
+	expect(run("mcp__atlassian_addoreditjiraissuecomment CNP-1 -j @c.json", ok)).toMatchObject({ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "https://serko.atlassian.net/rest/api/3/issue/1/comment/123" });
 	expect(run("cat x | mcp__ado_repo_pull_request_thread_write --action create", '{"id":7}')?.target).toBe("mcp__ado_repo_pull_request_thread_write");
 	expect(run("mcp__atlassian_getjiraissue CNP-1", ok)).toBeUndefined();
 	expect(run("mcp__atlassian_editjiraissue CNP-1 -j x", '{"error":"forbidden"}')).toBeUndefined();
@@ -128,4 +128,14 @@ test("回执链接只取结构化字段或单独成行的链接：正文里的�
 	expect(receiptsOf("bash", { command: "slack-api.sh chat.postMessage channel=C0777XYZ text=x" }, slack, false).map(a => [a.target, a.link])).toEqual([["C0777XYZ", "slack:C0777XYZ/1700000001.000100"]]);
 	// gh：只认单独成行的链接；输出里夹在句子中的不算
 	expect(receiptsOf("bash", { command: "gh pr comment 32 -b x" }, "posted, see https://github.com/o/r/pull/33 for context\n", false)).toEqual([]);
+});
+
+test("单命令边界：多段调用不给 link 和 reply；单条写入给", () => {
+	const gj = '{"key":"CNP-1166","self":"https://serko.atlassian.net/rest/api/3/issue/2"}\n{"data":{"commentId":"1"}}';
+	const multi = receiptsOf("bash", { command: "mcp__atlassian_getjiraissue CNP-1166; mcp__atlassian_addoreditjiraissuecomment CNP-1165 --commentBody x" }, gj, false);
+	expect(multi.map(a => [a.link, a.reply])).toEqual([["", undefined]]);
+	const one = receiptsOf("bash", { command: "mcp__atlassian_addoreditjiraissuecomment CNP-1165 --commentBody x" }, '{"data":{"commentId":"1","self":"https://serko.atlassian.net/rest/api/3/issue/1/comment/1"}}', false);
+	expect(one[0].link).toContain("/comment/1");
+	expect(one[0].reply).toBeDefined();
+	expect(receiptsOf("bash", { command: "gh pr view 33 --comments; gh pr comment 32 --body x" }, "https://github.com/o/r/pull/33\nhttps://github.com/o/r/pull/32#issuecomment-9", false).map(a => a.link)).toEqual([""]);
 });

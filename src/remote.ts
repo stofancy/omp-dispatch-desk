@@ -172,10 +172,10 @@ function mcpBashReceipts(cmd: string, out: string): Action[] {
 	const replies = jsonObjects(out);
 	if (!replies.length || replies.some(o => o.error || o.isError === true || o.errors)) return [];
 	// 链接只取回复 JSON 顶层或 data 层的链接字段，不在原文里搜（正文里常带别的工单、PR 链接）
-	// 只有单条命令的调用才认标识：取最后一个顶层回复
-	const last = isSingleCommand(cmd) && writes.size === 1 ? replies.at(-1) : undefined;
-	const link = last ? (topLink(last) ?? "") : "";
-	return [...writes].map(target => ({ type: "mcp", target, link, ...(last ? { reply: JSON.stringify(last) } : {}) }));
+	// 多段命令分不清输出归哪条写命令（读命令的 JSON 会让没执行的写命令看起来成功）：不记成功。单条命令取最后一个顶层回复
+	if (!isSingleCommand(cmd) || writes.size !== 1) return [];
+	const last = replies.at(-1) as Record<string, unknown>;
+	return [...writes].map(target => ({ type: "mcp", target, link: topLink(last) ?? "", reply: JSON.stringify(last) }));
 }
 
 const LINK_FIELD = /^(html_url|url|self|href|permalink|link)$/i;

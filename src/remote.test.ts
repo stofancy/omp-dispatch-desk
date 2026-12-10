@@ -92,7 +92,9 @@ test("拆简单命令：引号、$( )、( ) 里面的分隔符不算；引号没
 test("bash 里跑的 MCP 写命令：成功回执才记；读命令、报错、非零退出不记", () => {
 	const ok = '{"data":{"commentId":"123","self":"https://serko.atlassian.net/rest/api/3/issue/1/comment/123"}}';
 	expect(run("mcp__atlassian_addoreditjiraissuecomment CNP-1 -j @c.json", ok)).toMatchObject({ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "https://serko.atlassian.net/rest/api/3/issue/1/comment/123" });
-	expect(run("cat x | mcp__ado_repo_pull_request_thread_write --action create", '{"id":7}')?.target).toBe("mcp__ado_repo_pull_request_thread_write");
+	// 多段（管道、循环、连写）里的写命令分不清输出归谁：不记成功（436）
+	expect(run("cat x | mcp__ado_repo_pull_request_thread_write --action create", '{"id":7}')).toBeUndefined();
+	expect(run("mcp__ado_repo_pull_request_thread_write --action create", '{"id":7}')?.target).toBe("mcp__ado_repo_pull_request_thread_write");
 	expect(run("mcp__atlassian_getjiraissue CNP-1", ok)).toBeUndefined();
 	expect(run("mcp__atlassian_editjiraissue CNP-1 -j x", '{"error":"forbidden"}')).toBeUndefined();
 	expect(run("mcp__atlassian_editjiraissue CNP-1 -j x", "unknown flag\n[exit code 2]")).toBeUndefined();
@@ -106,9 +108,9 @@ test("bash 里的 MCP 写命令：--help、循环、包装、几条连写、一�
 	const help = 'Usage:\n  mcp__atlassian_editjiraissue <cloudId> <key>\nExample: -j \'{"Story Points": 8}\'';
 	expect(targets("mcp__atlassian_editjiraissue --help", help)).toEqual([]);
 	expect(targets("mcp__atlassian_editjiraissue -h", help)).toEqual([]);
-	expect(targets("for k in A B; do mcp__atlassian_editjiraissue c $k -j x; done", ok + ok)).toEqual(["mcp__atlassian_editjiraissue"]);
+	expect(targets("for k in A B; do mcp__atlassian_editjiraissue c $k -j x; done", ok + ok)).toEqual([]);
 	expect(targets("timeout 60 mcp__atlassian_transitionjiraissue c A -j x", ok)).toEqual(["mcp__atlassian_transitionjiraissue"]);
-	expect(targets("mcp__atlassian_editjiraissue c A -j x && mcp__ado_wiki_upsert_page -j y", ok + ok)).toEqual(["mcp__atlassian_editjiraissue", "mcp__ado_wiki_upsert_page"]);
+	expect(targets("mcp__atlassian_editjiraissue c A -j x && mcp__ado_wiki_upsert_page -j y", ok + ok)).toEqual([]);
 	// 一条写失败（纯文本报错）、后面的读命令打出 JSON：整次不记
 	expect(targets("mcp__atlassian_editjiraissue c A -j x; mcp__atlassian_getjiraissue c A", 'Error: {"error":true,"statusCode":403}\n' + ok)).toEqual([]);
 	expect(targets("mcp__atlassian_editjiraissue A; mcp__atlassian_getjiraissue c A", "mcp__atlassian_editjiraissue: missing required argument `cloudId`\n" + ok)).toEqual([]);
@@ -133,7 +135,7 @@ test("回执链接只取结构化字段或单独成行的链接：正文里的�
 test("单命令边界：多段调用不给 link 和 reply；单条写入给", () => {
 	const gj = '{"key":"CNP-1166","self":"https://serko.atlassian.net/rest/api/3/issue/2"}\n{"data":{"commentId":"1"}}';
 	const multi = receiptsOf("bash", { command: "mcp__atlassian_getjiraissue CNP-1166; mcp__atlassian_addoreditjiraissuecomment CNP-1165 --commentBody x" }, gj, false);
-	expect(multi.map(a => [a.link, a.reply])).toEqual([["", undefined]]);
+	expect(multi).toEqual([]); // 读命令的 JSON 不能让写命令看起来成功
 	const one = receiptsOf("bash", { command: "mcp__atlassian_addoreditjiraissuecomment CNP-1165 --commentBody x" }, '{"data":{"commentId":"1","self":"https://serko.atlassian.net/rest/api/3/issue/1/comment/1"}}', false);
 	expect(one[0].link).toContain("/comment/1");
 	expect(one[0].reply).toBeDefined();

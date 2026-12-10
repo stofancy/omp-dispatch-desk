@@ -31,7 +31,7 @@ import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
 import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, mouseAction, reportChanged, keyAction, keyLabel, paintPanel } from "./panel";
-import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, decidedError, dueNotices, readReport, writeAskFile } from "./pending";
+import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, decidedError, dueNotices, readReport, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
 import { BRIEF_HINT, briefMissing, briefsOf } from "./brief";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
@@ -67,7 +67,7 @@ interface Ctx extends HarnessHost {
 		editor?(title: string, prefill?: string): Promise<string | undefined>;
 	};
 }
-interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[] }
+interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[]; ack_decisions?: string[] }
 const NEXT_MAX = 120; // 下一步只写一步；历史和证据放 source
 interface AskParams { action: "open" | "close" | "decide" | "move" | "send"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string; report?: string; to?: string; as?: string; class?: string }
 // 登记提问缺了结构化字段：返回拒收原因（给模型看，英文），齐了返回 undefined
@@ -87,7 +87,7 @@ export function askMissing(p: { text?: string; background?: string; options?: As
 // 不是用户发话引起的回合附在末尾：要用户定的事由程序画成卡片，模型不用在回复里复述
 export const WAKE_NOTE =
 	"<dispatch-desk-turn>本回合不是用户发话引起的：只记账、只输出一行。This turn was not started by the operator. Record what changed in the task table (open questions with tasktable_ask; they appear as cards above the operator's input box) and reply with a single line. Do not restate open questions or progress the operator is not waiting for.</dispatch-desk-turn>";
-interface TaskParams { task: string; agent?: string; title?: string; goal?: string; done_when?: string; report?: string; watch_add?: string[]; watch_remove?: string[]; output_add?: Output[]; output_remove?: string[]; after_add?: string[]; after_remove?: string[]; status?: string }
+interface TaskParams { task: string; agent?: string; title?: string; goal?: string; done_when?: string; report?: string; watch_add?: string[]; watch_remove?: string[]; output_add?: Output[]; output_remove?: string[]; after_add?: string[]; after_remove?: string[]; status?: string; ack_decisions?: string[] }
 type Input = Record<string, unknown>;
 
 // 子代理的会话文件在 <主会话>/<子代理>.jsonl，孙代理在 <主会话>/<子代理>/<子代理.孙代理>.jsonl：
@@ -533,10 +533,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		return undefined;
 	};
 	// 用户的决定先落账，再通过 OMP 原生 agent:// 定向交给负责人，不开主会话模型轮。
-	// 送不到就记一条 undelivered：任务卡上一直标着，直到负责人自己记账；返回值是给用户看的一句（送到了为空）
-	const deliverDecision = async (line: string, label: string, answer: string, ctx: Ctx): Promise<string | undefined> => {
+	// 发起异步投递前先写一条 delivery(pending) 落盘，返回成功后写 sent 消除；失败写 failed。返回值是给用户看的一句（送到了为空）
+	const deliverDecision = async (line: string, key: string, label: string, answer: string, ctx: Ctx): Promise<string | undefined> => {
 		const owner = readTable().tasks.get(line)?.agent; // 已关闭任务的提问也要送到它的负责人
 		if (!owner) return undefined; // 例：通用设置的批准由调度台自己处理，没有负责人
+		const sid = session ?? "";
 		try {
 			const host = pi.pi;
 			const registry = host.AgentRegistry.global();
@@ -552,28 +553,31 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			}
 			const write = main.session.getToolByName("write");
 			if (!write || !main.session.getEnabledToolNames().includes("write")) throw new Error("OMP 未启用原生 write");
+			record({ sid, kind: "delivery", status: "pending", key, line, agent: owner, label, answer });
 			const result = await write.execute(`desk-decision:${crypto.randomUUID()}`, {
 				path: `agent://${owner}`,
 				content: `用户决定 ${label}：\n${answer}`,
 			});
 			if (result.isError) throw new Error(resultText(result) || "OMP 未接收决定");
+			record({ sid, kind: "delivery", status: "sent", key, line, agent: owner, label });
 		} catch (err) {
 			logError(`决定 ${label} 未送达 ${owner}`, err);
-			record({ sid: session ?? "", kind: "undelivered", line, agent: owner, label, answer, error: String((err as Error)?.message ?? err).slice(0, 200) });
-			ctx.ui.notify(`决定 ${label} 已记录，但未送达 ${owner}；任务卡上已标出，请转交`, "warning");
-			return `（未送达 ${owner}，已在任务卡标出）`;
+			record({ sid, kind: "delivery", status: "failed", key, line, agent: owner, label, answer, error: String((err as Error)?.message ?? err).slice(0, 200) });
+			ctx.ui.notify(`决定 ${label} 已记录，但未送达 ${owner}；任务视图和任务卡上已标出，请转交`, "warning");
+			return `（未送达 ${owner}，已在任务视图和任务卡标出）`;
 		}
 		return undefined;
 	};
 	// 编号短答、面板点击及数字键共用入口。已关闭的提问不会再次记账或投递。
-	const decideAsk = async (ask: Ask, answer: string, ctx: Ctx): Promise<string | undefined> => {
+	const decideAsk = async (ask: Ask, answer: string, ctx: Ctx, verified?: VerifiedVersion): Promise<string | undefined> => {
 		if (!readTable().asks.has(ask.n)) return undefined;
 		const sid = session ?? "";
-		record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer) });
+		record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer, verified) });
 		record({ sid, kind: "ask_close", line: ask.line, n: ask.n, outcome: answer, by: "operator" });
 		applyWatchApproval(ask, answer, sid);
-		return deliverDecision(ask.line, `#${ask.n}（${ask.text}）`, answer, ctx);
+		return deliverDecision(ask.line, `#${ask.n}`, `#${ask.n}（${ask.text}）`, answer, ctx);
 	};
+	const verifiedOf = (p: Pending): VerifiedVersion | undefined => (p.path && p.blockHash && p.bodyHash ? { report: p.path, blockHash: p.blockHash, bodyHash: p.bodyHash } : undefined);
 	// ---------- 待定面板：Alt+J 或 /待定；主会话在跑也能开 ----------
 	const openPanel = async (ctx: Ctx) => {
 		if (!isMain(ctx) || !on(ctx)) return ctx.ui.notify("调度器模式没开：先 /调度", "warning");
@@ -587,8 +591,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		// 只在用户自己选到某件（打开时的第一件、按键或点击换到它）时记已读；拍完板自动落到下一件不算看过
 		const markRead = () => {
 			const p = items[st.sel];
-			const r = p?.path ? readReport(p.path) : undefined;
-			if (p?.path && r && readTable().reportsRead.get(p.path) !== r.hash) record({ sid: session ?? "", kind: "report_read", line: p.task, path: p.path, hash: r.hash });
+			const hash = p?.reportHash !== undefined ? (p.reportHash || undefined) : (p?.path ? readReport(p.path)?.hash : undefined);
+			if (p?.path && hash && readTable().reportsRead.get(p.path) !== hash) record({ sid: session ?? "", kind: "report_read", line: p.task, path: p.path, hash });
 		};
 		if (countsAsRead("open", 0, 0)) markRead();
 		for (;;) {
@@ -649,24 +653,47 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if ((act.t === "pick" || act.t === "done") && reportChanged(painted, p)) {
 				ctx.ui.notify(`${keyLabel(p)} 的汇报刚更新过，这次没记；看完新版再定`, "warning");
 				items = pendingList(l);
+				st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
 				continue;
 			}
 			if (act.t === "open") {
-				const text = p.path ? readReport(p.path)?.text : undefined;
+				const text = p.reportText ?? (p.reportHash !== undefined ? undefined : (p.path ? readReport(p.path)?.text : undefined));
 				if (text !== undefined) await ctx.ui.editor?.(`${p.task} 的汇报（只读，改了不保存）`, text);
 				continue; // 回到原列表和阅读位置
 			} else if (act.t === "pick" && ask) {
-				await decideAsk(ask, act.option, ctx);
+				await decideAsk(ask, act.option, ctx, verifiedOf(p));
 			} else if ((act.t === "pick" || act.t === "done") && p.n === undefined) {
 				// 事项上的「要你定」或「要你做」：没有提问编号，记成对这个事项的决定
 				const answer = act.t === "done" ? "做完了" : act.option;
-				const { block } = blockOf(p.path);
-				record({ sid: session ?? "", kind: "decision", line: p.task, date: today(), text: `${p.title} → ${answer}`, item: p.item, by: "operator", ...(block && p.path ? { report: p.path, block_hash: block.hash, body_hash: block.bodyHash } : {}) });
-				await deliverDecision(p.task, `${p.task}/${p.item}`, answer, ctx);
+				const verified = verifiedOf(p);
+				const version = verified
+					? { report: verified.report, block_hash: verified.blockHash, body_hash: verified.bodyHash }
+					: (() => {
+						const { block } = blockOf(p.path);
+						return block && p.path ? { report: p.path, block_hash: block.hash, body_hash: block.bodyHash } : {};
+					})();
+				record({ sid: session ?? "", kind: "decision", line: p.task, date: today(), text: `${p.title} → ${answer}`, item: p.item, by: "operator", ...version });
+				await deliverDecision(p.task, p.key, `${p.task}/${p.item}`, answer, ctx);
 			} else if (act.t === "text") {
 				const text = (await ctx.ui.input?.(`回 ${keyLabel(p)} ${p.title}`, "你的话原样转给主会话"))?.trim();
-				if (text && ask && p.options.some(o => o.option === text)) await decideAsk(ask, text, ctx);
-				else if (text) pi.sendUserMessage(`${p.n !== undefined ? `${p.n} ` : `${p.task}/${p.item} `}${text}`, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+				if (text && ask && p.options.some(o => o.option === text)) {
+					const latest = readTable();
+					const current = actionTarget(latest, p);
+					if (!current?.ask) {
+						ctx.ui.notify(`${keyLabel(p)} 已经处理或撤回了，这次没记`, "warning");
+						items = pendingList(latest);
+						st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+						if (!items.length) return;
+						continue;
+					}
+					if (reportChanged(painted, p)) {
+						ctx.ui.notify(`${keyLabel(p)} 的汇报刚更新过，这次没记；看完新版再定`, "warning");
+						items = pendingList(latest);
+						st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+						continue;
+					}
+					await decideAsk(current.ask, text, ctx, verifiedOf(p));
+				} else if (text) pi.sendUserMessage(`${p.n !== undefined ? `${p.n} ` : `${p.task}/${p.item} `}${text}`, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
 			}
 			items = pendingList(readTable());
 			st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
@@ -968,6 +995,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			after_remove: z.array(z.string()).optional().describe("Task dependencies to remove, by task name."),
 			status: z.string().optional().describe("Leave empty while in progress. 完成, 取消 and 不归我们 close the task."),
 			report: z.string().optional().describe("The owner's report file for the whole task (absolute path, or a path under the data dir such as lines/<task>/reports/task.md). Once a review of the whole task passes, the program posts its first lines to the operator verbatim."),
+			ack_decisions: z.array(z.string()).optional().describe("Keys of undelivered or pending-check operator decisions on this task (e.g. [\"#1\"]) to clear once verified or handed off."),
 		}),
 		async execute(_id: string, p: TaskParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);
@@ -1038,7 +1066,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				if (held.length) return { content: [{ type: "text", text: `channel watch needs the operator's approval: registered question ${readTable().lastAsk}; nothing else changed` }] };
 				throw new Error("nothing to change");
 			}
-			record({ sid: s, kind: "task", line: task, ...fields }, ctx);
+			record({ sid: s, kind: "task", line: task, ...fields, by: isMain(ctx) ? "main" : (ctx.agent?.id ?? "subagent") }, ctx);
 			const blind = p.watch_add?.length ? screen.coverage(p.watch_add) : "";
 			return { content: [{ type: "text", text: `${isNew ? `created ${task}. Now spawn its owner with the task tool, name="${agent}".` : `updated ${task}`}${blind}` }] };
 		},
@@ -1065,6 +1093,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			artifacts_remove: z.array(z.string()).optional().describe("Artifacts to detach (exactly as attached)."),
 			after_add: z.array(z.string()).optional().describe("Items that strictly block this item (hard dependencies only): T6 in the same task, or TaskName/T6 in another task."),
 			after_remove: z.array(z.string()).optional().describe("Item dependencies to remove (exactly as added)."),
+			ack_decisions: z.array(z.string()).optional().describe("Keys of undelivered or pending-check operator decisions on this task (e.g. [\"#1\"]) to clear once taken over or verified."),
 		}),
 		async execute(_id: string, p: UpdateParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);

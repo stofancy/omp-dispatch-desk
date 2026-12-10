@@ -13,7 +13,8 @@ export interface Painted { lines: string[]; hits: Hit[]; maxScroll: number; show
 const LIST_MAX = 34;
 export const statusOf = (p: Pending): string => {
 	if (p.kind === "send" && p.send) {
-		const differs = p.path && readReport(p.path)?.hash !== p.send.hash; // 登记后终稿被改过：放行绑的是登记的那一版，先提醒
+		const hash = p.reportHash !== undefined ? (p.reportHash || undefined) : (p.path ? readReport(p.path)?.hash : undefined);
+		const differs = p.path && hash !== p.send.hash; // 登记后终稿被改过：放行绑的是登记的那一版，先提醒
 		return `${p.release === "released" ? "已放行" : p.release === "changed" ? "放行后终稿改过" : "待放行"}${differs && p.release !== "changed" ? " · ⚠ 终稿和登记版不同，放行的是登记版" : ""}`;
 	}
 	return [p.staleBody ? "正文未更新" : "", p.missing ? "汇报缺「要你定」块" : ""].filter(Boolean).join(" · ");
@@ -39,7 +40,7 @@ export function reportLines(p: Pending, room: number): string[] {
 	if (p.send) add(`发到 ${p.send.to} · 以 ${p.send.as} 的名义`);
 	if (p.missing) add(`（${p.missing}）`, Y);
 	// 发件箱要审的是终稿本身：紧跟在发到谁后面，选项（放行/不发）放到后面和底部按钮
-	const text = p.path ? (readReport(p.path)?.text ?? `（读不到 ${p.path}）`) : "（没有汇报文件）";
+	const text = p.path ? (p.reportText ?? (p.reportHash !== undefined ? undefined : readReport(p.path)?.text) ?? `（读不到 ${p.path}）`) : "（没有汇报文件）";
 	if (p.kind === "send") {
 		out.push(section("终稿原文", room));
 		for (const l of text.split("\n")) add(l);
@@ -107,7 +108,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	const body = Math.max(1, h - 2 - menu.length);
 	const left = narrow ? 0 : Math.min(LIST_MAX, Math.floor(cols / 3));
 	const right = narrow ? cols : cols - left - 3;
-	const shown = p.path ? readReport(p.path)?.hash : undefined;
+	const shown = p.reportHash !== undefined ? (p.reportHash || undefined) : (p.path ? readReport(p.path)?.hash : undefined);
 	const report = reportLines(p, right);
 	const maxScroll = Math.max(0, report.length - body);
 	const scroll = Math.min(st.scroll, maxScroll);
@@ -137,8 +138,13 @@ export function actionTarget(l: Table, p: Pending): { ask?: Ask } | undefined {
 	return ask ? { ask } : undefined;
 }
 
-// 用户看到的那版汇报在拍板前被负责 agent 改了：不记账，刷新让他看新版再定
-export const reportChanged = (painted: Painted | undefined, p: Pending): boolean => !!p.path && painted?.shown !== readReport(p.path)?.hash;
+// 用户看到的那版汇报在拍板前被负责 agent 改了：不记账，刷新让他看新版再定。
+// 优先比对构造待定项时锁定的快照哈希，避免滚动重绘把基线覆写成新版。
+export const reportChanged = (painted: Painted | undefined, p: Pending): boolean => {
+	if (!p.path) return false;
+	const baseline = p.reportHash !== undefined ? (p.reportHash || undefined) : painted?.shown;
+	return baseline !== readReport(p.path)?.hash;
+};
 
 // 只有左键按下才触发按钮：右键、中键不拍板
 export const isLeftPress = (e: { button?: string; action?: string }) => e.action === "press" && e.button === "left";

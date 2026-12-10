@@ -332,3 +332,63 @@ test("liveWatch：事项关了，只挂在它身上的盯办撤掉；还有未�
 	const sub = foldEvents([JSON.stringify({ ts: at(0), sid: "s", kind: "task", line: "U", agent: "B", done_when: "x" }), JSON.stringify({ ts: at(1), sid: "s", kind: "item", line: "U", id: "T1", status: "完成", pr: "https://g/pull/30", source: "https://s/archives/C1/p17" })]);
 	expect(liveWatch(sub, "U", ["https://g/pull/3", "https://s/archives/C1"])).toEqual(["https://g/pull/3", "https://s/archives/C1"]);
 });
+
+test("未送达决定按条追踪：更新无关事项不误清；帮手不能核销；显式 ack_decisions 只清指定条目", () => {
+	const base = [
+		ev("task", "A", { agent: "OwnerA", done_when: "x" }),
+		ev("delivery", "A", { status: "failed", key: "#1", agent: "OwnerA", label: "#1（发版吗）", answer: "做", error: "offline" }),
+		ev("delivery", "A", { status: "failed", key: "#2", agent: "OwnerA", label: "#2（合 PR 吗）", answer: "先不", error: "offline" }),
+	];
+	// 负责人本人和帮手更新无关事项，两条未送达决定均保留
+	const afterUnrelated = foldEvents([
+		...base,
+		ev("item", "A", { id: "T9", title: "无关事项", state: "进行中", by: "OwnerA" }),
+		ev("item", "A", { id: "T10", title: "帮手事项", state: "进行中", by: "OwnerA.Helper" }),
+	]);
+	expect(afterUnrelated.undelivered.get("A")?.map(u => u.key)).toEqual(["#1", "#2"]);
+	// 帮手传 ack_decisions 不能核销
+	const afterHelperAck = foldEvents([
+		...base,
+		ev("item", "A", { id: "T10", title: "帮手事项", state: "进行中", by: "OwnerA.Helper", ack_decisions: ["#1"] }),
+	]);
+	expect(afterHelperAck.undelivered.get("A")?.map(u => u.key)).toEqual(["#1", "#2"]);
+	// 负责人本人显式确认 #1：只清 #1，保留 #2
+	const afterOwnerAck = foldEvents([
+		...base,
+		ev("item", "A", { id: "T1", title: "发版", state: "进行中", by: "OwnerA", ack_decisions: ["#1"] }),
+	]);
+	expect(afterOwnerAck.undelivered.get("A")?.map(u => u.key)).toEqual(["#2"]);
+	// 主会话通过 task 事件确认 #2 后整表清空
+	const afterMainAck = foldEvents([
+		...base,
+		ev("item", "A", { id: "T1", title: "发版", state: "进行中", by: "OwnerA", ack_decisions: ["#1"] }),
+		ev("task", "A", { by: "main", ack_decisions: ["#2"] }),
+	]);
+	expect(afterMainAck.undelivered.get("A")).toBeUndefined();
+});
+
+test("投递崩溃窗口：ask_close 后仅落 delivery(pending) 无 sent/failed 时重启后仍可见待核对；sent 或旧 undelivered 折叠正常", () => {
+	const pendingOnly = foldEvents([
+		ev("task", "A", { agent: "OwnerA", done_when: "x" }),
+		ev("ask", "A", { n: 3, text: "上线吗" }),
+		ev("decision", "A", { n: 3, text: "上线吗 → 做", by: "operator" }),
+		ev("ask_close", "A", { n: 3, outcome: "做", by: "operator" }),
+		ev("delivery", "A", { status: "pending", key: "#3", agent: "OwnerA", label: "#3（上线吗）", answer: "做" }),
+	]);
+	expect(pendingOnly.asks.size).toBe(0);
+	expect(pendingOnly.undelivered.get("A")).toHaveLength(1);
+	expect(pendingOnly.undelivered.get("A")?.[0]).toMatchObject({ key: "#3", status: "pending" });
+	// 收到 sent 回执后精确清除
+	const sent = foldEvents([
+		ev("task", "A", { agent: "OwnerA", done_when: "x" }),
+		ev("delivery", "A", { status: "pending", key: "#3", agent: "OwnerA", label: "#3（上线吗）", answer: "做" }),
+		ev("delivery", "A", { status: "sent", key: "#3", agent: "OwnerA", label: "#3（上线吗）" }),
+	]);
+	expect(sent.undelivered.get("A")).toBeUndefined();
+	// 兼容旧 kind=undelivered 记录
+	const legacy = foldEvents([
+		ev("task", "A", { agent: "OwnerA", done_when: "x" }),
+		ev("undelivered", "A", { agent: "OwnerA", label: "#1（旧提问）", answer: "做" }),
+	]);
+	expect(legacy.undelivered.get("A")?.[0]).toMatchObject({ key: "#1（旧提问）", status: "failed" });
+});

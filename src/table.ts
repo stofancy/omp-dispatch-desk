@@ -237,7 +237,7 @@ function fold(l: Table, ev: Ev): void {
 				if (typeof v === "string") t[field] = v;
 			}
 			if (typeof ev.report === "string") t.reportAt = ev.ts;
-			if (typeof ev.done_when === "string") l.reviewRuns.delete(`${line}/`); // 改了任务的完成判据 = 改了合同
+			if (typeof ev.done_when === "string") for (const k of [...l.reviewRuns.keys()]) if (k.startsWith(`${line}/`)) l.reviewRuns.delete(k); // 改了任务的完成判据 = 改了合同，该任务所有事项重新数
 			const done = isDone(t.status);
 			if (wasDone && !done) {
 				t.review = undefined; // 重新打开的任务：之前的审查结论不再显示

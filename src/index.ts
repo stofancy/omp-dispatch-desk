@@ -26,7 +26,7 @@ import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow, readReviewing } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, reviewStall, reviewerNameHint, logError, isFinished, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
+import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, ownerOfReviewer, reviewStall, reviewerNameHint, logError, isFinished, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
@@ -1216,7 +1216,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const id = ctx.agent?.id ?? "";
 			const l = readTable();
 			const t = ctx.agent?.kind === "sub" ? taskOfReviewer(l, id) : undefined;
-			if (!t || t.name !== p.task.trim()) throw new Error(ctx.agent?.kind === "sub" && l.tasks.has(p.task.trim()) && !isReviewerName(id) ? reviewerNameHint(l, id, p.task.trim()) : `only the reviewer spawned by the main session for ${p.task} (a subagent named <owner agent>Review) can record its review`);
+			if (!t || t.name !== p.task.trim()) throw new Error(ctx.agent?.kind === "sub" && l.tasks.has(p.task.trim()) && !(isReviewerName(id) && ownerOfReviewer(id) === l.tasks.get(p.task.trim())?.agent) ? reviewerNameHint(l, id, p.task.trim()) : `only the reviewer spawned by the main session for ${p.task} (a subagent named <owner agent>Review) can record its review`);
 			const item = p.item?.trim();
 			if (item && !l.items.get(t.name)?.has(item)) throw new Error(`${t.name} has no item ${item}; items: ${[...(l.items.get(t.name)?.keys() ?? [])].join(", ") || "none"}`);
 			if (!p.evidence.trim()) throw new Error("evidence is required");

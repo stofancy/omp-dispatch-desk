@@ -264,3 +264,12 @@ toolTest("外部 worker 需显式启用；只用 OMP 原生登记并返回实际
 	setOn("main", false);
 	await assert.rejects(call(), /dispatcher mode is off/);
 `);
+
+toolTest("tasktable_review：名字认不出时走真实 execute 也给正确格式", `
+	await task({ task: "A", agent: "TaskA", done_when: "x" });
+	const as = id => ({ ...ctx, agent: { id, kind: "sub" } });
+	const review = (id) => tools.get("tasktable_review").execute("id", { task: "A", verdict: "pass", evidence: "e" }, undefined, undefined, as(id));
+	await assert.rejects(review("TaskACodeReview"), /TaskAReview/);
+	await assert.rejects(review("TaskAReviewer"), /TaskAReview/);
+	await assert.rejects(review("Other"), /TaskAReview/);
+`);

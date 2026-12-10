@@ -218,6 +218,11 @@ test("单命令边界：Q1–Q7 多段命令一律不给标识（❔）；各路
 	none("slack-api.sh reactions.get channel=C0123ABC; slack-api.sh chat.postMessage channel=C0777XYZ text=y", `${rg}\n${pm}`);
 	none("slack-api.sh chat.getPermalink channel=C0123ABC; slack-api.sh chat.postMessage channel=C0777XYZ text=y", `${J({ ok: true, channel: "C0123ABC", permalink: "https://serko.slack.com/archives/C0123ABC/p1700000000123456" })}\n${pm}`);
 	none("mcp__atlassian_getjiraissue CNP-1166; mcp__atlassian_addoreditjiraissuecomment CNP-1165 --commentBody x", `${J({ key: "CNP-1166", self: "https://serko.atlassian.net/rest/api/3/issue/2" })}\n${J({ data: { message: "ok", commentId: "1" } })}`);
+	none("gh pr comment 32 --body x & gh pr view 33 --comments", "https://github.com/o/r/pull/32#issuecomment-9\nhttps://github.com/o/r/pull/33");
+	none("slack-api.sh chat.postMessage channel=C0777XYZ text=y & slack-api.sh conversations.info channel=C0123ABC", `${pm}\n${J({ ok: true, channel: "C0123ABC" })}`);
+	none("mcp__atlassian_addoreditjiraissuecomment CNP-1165 --commentBody x & mcp__atlassian_getjiraissue CNP-1166", `${J({ data: { commentId: "1" } })}\n${J({ key: "CNP-1166" })}`);
+	none("gh pr comment 32 -b x |& cat; gh pr view 33", "https://github.com/o/r/pull/33");
+	none("gh pr comment 32 -b x \\\n && gh pr view 33", "https://github.com/o/r/pull/33");
 	// 正例：单条真实写入
 	const [g] = run("gh pr comment 32 -b hi", "https://github.com/o/r/pull/32#issuecomment-9\n");
 	expect(sameTarget("https://github.com/o/r/pull/32", g)).toBe(true);

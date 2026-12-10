@@ -517,10 +517,10 @@ export function tailLines(file: string, n: number, skip = 0): { lines: string[];
 	}
 }
 
-// 分拣记录：irrelevant = 拦下（只记在这里，不进收件箱）；其余三类照样送达，理由作为 note 带给主会话
-export type TriageCategory = "irrelevant" | "unsure" | "relevant" | "task" | "unsorted"; // unsorted：分拣器超时或失败，消息照样送出
+// 分拣记录：drop = 丢掉（只记在这里）；task = 记进任务（lines/<任务>/inbox.jsonl，不叫醒谁）；wake = 叫醒主会话。旧记录里还有 irrelevant/relevant/unsure
+export type TriageCategory = "drop" | "task" | "wake" | "irrelevant" | "unsure" | "relevant" | "unsorted";
 export interface TriageRow { at: string; category: TriageCategory; task?: string; who: string; where: string; summary: string; reason: string; href?: string; link?: string }
-const CATEGORIES: Record<string, true> = { irrelevant: true, unsure: true, relevant: true, task: true, unsorted: true };
+const CATEGORIES: Record<string, true> = { drop: true, wake: true, irrelevant: true, unsure: true, relevant: true, task: true, unsorted: true };
 // records：triage.jsonl 的行（已解析），从旧到新；返回新的在前
 export function triageRows(records: Array<Record<string, unknown>>, names: ReadonlyMap<string, string> = new Map()): TriageRow[] {
 	const out: TriageRow[] = [];

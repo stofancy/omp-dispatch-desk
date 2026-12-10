@@ -171,3 +171,49 @@ out.append({k: v["state"] for k, v in S["status"].items()})
 print(json.dumps(out))`);
 	expect(r).toEqual([{ "github:o/r#7": ["open", false], "github:o/r#9": ["closed", null] }, { "github:o/r#7": "merged", "github:o/r#9": "closed" }]);
 });
+
+test("ado_ready: 不是草稿、没冲突、每条阻断策略都通过才算可合并；还有策略没过、没有阻断策略都不算", () => {
+	expect(py(`ok = lambda s, b=True: {"status": s, "configuration": {"isBlocking": b, "isEnabled": True}}
+pr = {"isDraft": False, "mergeStatus": "succeeded"}
+print(json.dumps([ado_ready(pr, [ok("approved"), ok("approved")]), ado_ready(pr, [ok("approved"), ok("queued")]), ado_ready(pr, [ok("approved"), ok("rejected", False)]),
+  ado_ready({**pr, "isDraft": True}, [ok("approved")]), ado_ready({**pr, "mergeStatus": "conflicts"}, [ok("approved")]), ado_ready(pr, [])]))`))
+		.toEqual([true, false, true, false, false, false]);
+});
+
+// 假 az：一个 ADO PR，两轮之间投票变化；只有「要求修改」和凑齐可合并叫醒主会话，「approved」单票不算事件
+test("ADO 投票：approve 不写事件；凑齐可合并推一次「可合并」；waiting for author 推一次", () => {
+	const r = Bun.spawnSync(["python3", "-c", `import json, sys, os, tempfile, glob
+os.environ["DISPATCH_DESK_HOME"] = tempfile.mkdtemp()
+open(os.environ["DISPATCH_DESK_HOME"] + "/config.json", "w").write(json.dumps({"triage": {"about": "x"}}))
+sys.path.insert(0, ${JSON.stringify(import.meta.dir)})
+import pr_poll
+R = {"votes": [], "policy": "queued"}
+def fake(args):
+    url = args[-1]
+    if "connectionData" in url: return {"authenticatedUser": {"id": "me"}}
+    if "searchCriteria.creatorId" in url: return {"value": [{"pullRequestId": 5, "title": "CNP-1: t", "isDraft": False, "mergeStatus": "succeeded", "repository": {"id": "r", "name": "repo", "project": {"name": "P", "id": "p"}}, "reviewers": [{"id": n, "displayName": n, "vote": v} for n, v in R["votes"]]}]}
+    if "policy/evaluations" in url: return {"value": [{"status": R["policy"], "configuration": {"isBlocking": True}}]}
+    if "/threads" in url: return {"value": []}
+    raise RuntimeError(url)
+pr_poll.run_json = fake
+S = {}
+out = []
+def rnd():
+    f = []
+    pr_poll.ado(S, "org", [], f)
+    out.append(sorted(json.load(open(p))["note"] for p in glob.glob(os.environ["DISPATCH_DESK_HOME"] + "/inbox/new/*.json")) + ["raw:%d" % len(glob.glob(os.environ["DISPATCH_DESK_HOME"] + "/inbox/raw/*.json"))])
+rnd()
+R["votes"] = [("Leo", 10)]; rnd()
+R["policy"] = "approved"; R["votes"] = [("Leo", 10), ("Cherry", 10)]; rnd()
+rnd()
+R["votes"] = [("Leo", 10), ("Cherry", -5)]; rnd()
+print(json.dumps(out))`]);
+	if (r.exitCode) throw new Error(r.stderr.toString());
+	expect(JSON.parse(r.stdout.toString())).toEqual([
+		["raw:0"],
+		["raw:0"],
+		["approved: ready to merge", "raw:0"],
+		["approved: ready to merge", "raw:0"],
+		["approved: ready to merge", "vote: waiting for author", "raw:0"],
+	]);
+});

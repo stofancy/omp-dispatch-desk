@@ -3,13 +3,10 @@
 // 哪些消息算相关：config.json 里 slack.channels 列的频道；未完成任务登记要盯的频道、私信和 thread（state/watch.json）；
 // 发给你的私信和群聊私信；任何频道里 @ 到你的消息。
 // 私信和 @ 标为紧急（状态栏单独计数）。外部消息写「谁、在哪、链接」，加原文和 thread 父帖（插件送进主会话时截短、转义）。
-// 配了 triage 时，配置里没归到任务（没写 line）的频道里不紧急的消息要先分拣：这里不写，留给 slack_poll.py（它读原文和 thread 的开头去分拣）。
+// 写进 inbox/raw，由分拣（triage_poll.py）定去向：丢掉、记进任务、叫醒主会话；没配分拣时直接叫醒。
 // 断线期间的事件 Slack 不会补发，由 slack_poll.py 定时补读关注的地方；两边写同一条消息只进一次。
 // 连接会悄悄死掉（切 VPN、机器休眠后进程和连接都还在，但再也收不到东西）：每 30 秒发一次心跳，90 秒没回音就重连。
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { pollTakesOver } from "./handoff";
-import { HOME, config, openTaskNames, readSecret, slackWatch, writeEvent, writeHealth } from "./config";
+import { openTaskNames, readSecret, slackWatch, writeEvent, writeHealth } from "./config";
 
 const slack = config.slack;
 if (!slack) throw new Error("config.json 里没有 slack 配置");
@@ -81,14 +78,6 @@ async function handle(ev: SlackMessage): Promise<void> {
 	// 整频道监听必须绑定未完成的任务（channelLine）：没绑定或任务已关的频道不收；@ 你所在的组照收（不归任务、不紧急，留给分拣）
 	const groupMention = (slack.groups ?? []).some(g => (ev.text ?? "").includes(`<!subteam^${g}`));
 	if (!channelLine && !direct && !mention && !task && !groupMention) return;
-	// 只是 @ 了你的组、又不归任何任务，且在 slack.channels 配过的频道：实时推送不分拣，留给 slack_poll.py（它会读到并分拣，判无关的只记 triage.jsonl）。
-	// 不在配置里的频道 slack_poll.py 读不到，仍由这里直接送；没配分拣时也照旧直接送
-	// 轮询接不住的照旧在这里直送：频道还没有游标（升级后第一轮之前）、或 thread 父帖早于轮询的回看范围（7 天）
-	let cursors: Record<string, unknown> | undefined;
-	try {
-		cursors = JSON.parse(readFileSync(join(HOME, "state", "slack-cursor.json"), "utf8"));
-	} catch {}
-	if (!channelLine && !direct && !mention && !task && watched && config.triage && pollTakesOver(cursors, ev.channel, ev.thread_ts, Date.now() / 1000)) return;
 	const who = await lookup("users.info", "user", ev.user);
 	const reply = ev.thread_ts && ev.thread_ts !== ev.ts;
 	const place = watched?.name ?? (ev.channel_type === "im" ? `DM ${who}` : direct ? "group DM" : await lookup("conversations.info", "channel", ev.channel));

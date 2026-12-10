@@ -13,6 +13,8 @@ const PORT_TRIES = 20;
 const POLL_S = 300; // 和补读脚本记健康状态用的周期一致
 const POLL_TIMEOUT_S = 270; // 一次补读最多跑这么久，下一拍之前一定结束
 const BEAT_S = 30;
+const TRIAGE_S = 60;
+const TRIAGE_TIMEOUT_S = 240; // 一批分拣要调模型；flock 保证上一批没完时下一拍直接跳过
 const LOGS = join(HOME, "logs");
 
 function writeState(state: Record<string, unknown>): void {
@@ -25,11 +27,11 @@ function writeState(state: Record<string, unknown>): void {
 const log = (msg: string) => console.log(`${new Date().toLocaleString("sv-SE")} ${msg}`);
 
 // 一次补读：flock logs/<源>.lock 防止同一个源同时跑两次。旧安装器生成的 cron 锁在 /tmp/dispatch-desk-<源>.lock，互不排斥，迁移时须先停旧 cron
-function poll(name: string): void {
+function poll(name: string, timeoutS = POLL_TIMEOUT_S): void {
 	mkdirSync(LOGS, { recursive: true });
 	const out = openSync(join(LOGS, `${name}.log`), "a");
 	const proc = Bun.spawn(["flock", "-n", join(LOGS, `${name}.lock`), "python3", `${name}_poll.py`], { cwd: import.meta.dir, stdout: out, stderr: out, env: { ...process.env, DISPATCH_DESK_HOME: HOME } });
-	const kill = setTimeout(() => proc.kill(), POLL_TIMEOUT_S * 1000);
+	const kill = setTimeout(() => proc.kill(), timeoutS * 1000);
 	proc.exited.finally(() => {
 		clearTimeout(kill);
 		closeSync(out);
@@ -52,6 +54,12 @@ async function start(): Promise<void> {
 	for (const name of pollers(config)) {
 		poll(name);
 		setInterval(() => poll(name), POLL_S * 1000);
+	}
+
+	// 分拣：消息源写进 inbox/raw 的外部消息每分钟定一次去向（丢掉、记进任务、叫醒主会话）
+	if (config.triage) {
+		poll("triage", TRIAGE_TIMEOUT_S);
+		setInterval(() => poll("triage", TRIAGE_TIMEOUT_S), TRIAGE_S * 1000);
 	}
 
 	if (config.slack) {

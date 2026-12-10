@@ -34,26 +34,28 @@ interface OperatorEvent {
 	at: string;
 }
 
-function writeInboxEvent(inbox: string, ev: InboxEvent | OperatorEvent, key: string, orderNs: bigint): boolean {
+// folder：new = 叫醒主会话；raw = 等分拣（sources/triage_poll.py）定去向。和 inbox.py 同样查四个目录去重
+function writeInboxEvent(inbox: string, folder: "new" | "raw", ev: InboxEvent | OperatorEvent, key: string, orderNs: bigint): boolean {
 	const suffix = `${ev.source}-${key}`;
 	const seen = (dir: string) => existsSync(dir) && readdirSync(dir).some(f => f.endsWith(`-${suffix}.json`));
-	if (seen(join(inbox, "new")) || seen(join(inbox, "claimed"))) return false;
+	if (["new", "claimed", "raw", "triaged"].some(d => seen(join(inbox, d)))) return false;
 	const name = `${String(orderNs).padStart(19, "0")}-${suffix}.json`;
-	mkdirSync(join(inbox, "new"), { recursive: true });
+	mkdirSync(join(inbox, folder), { recursive: true });
 	const tmp = join(inbox, `.${name}.tmp`);
 	const body = "message_id" in ev ? ev : Object.fromEntries(Object.entries(ev).filter(([, v]) => v !== undefined && v !== ""));
 	writeFileSync(tmp, JSON.stringify(body));
-	renameSync(tmp, join(inbox, "new", name)); // 先写临时文件再改名，插件不会读到半个文件
+	renameSync(tmp, join(inbox, folder, name)); // 先写临时文件再改名，读的一方不会读到半个文件
 	return true;
 }
 
 // 文件名由 key 决定：同一条消息不论实时推送还是轮询补读，都只进一次。返回 false 表示已有
+// 外部消息一律先进 inbox/raw 等分拣；没配分拣时直接叫醒主会话
 export function writeEvent(ev: InboxEvent, key: string, orderNs: bigint): boolean {
-	return writeInboxEvent(INBOX, ev, key, orderNs);
+	return writeInboxEvent(INBOX, config.triage ? "raw" : "new", ev, key, orderNs);
 }
 
 export function writeOperatorEvent(ev: OperatorEvent, orderNs: bigint): boolean {
-	return writeInboxEvent(join(INBOX, "operator"), ev, ev.message_id, orderNs);
+	return writeInboxEvent(join(INBOX, "operator"), "new", ev, ev.message_id, orderNs);
 }
 
 // 记一笔这个程序的工作状态（和 inbox.py 的 health 同一种文件）：成功时记时间并清掉上次的错，失败时保留上次成功的时间

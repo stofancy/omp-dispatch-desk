@@ -14,7 +14,7 @@ import { settings } from "./rules";
 import { sources } from "./setup";
 import { pendingCards } from "./panel";
 import { pendingList } from "./pending";
-import { type Table, logError, openItems, openTasks, ownerOfReviewer, readTable, taskOfReviewer, writeAtomic } from "./table";
+import { type Table, liveWatch, logError, openItems, openTasks, ownerOfReviewer, readTable, taskOfReviewer, writeAtomic } from "./table";
 import type { Monitoring } from "./views";
 import { observed, watchPlan } from "./watch";
 import { planWatching, readPrStatus } from "./prs";
@@ -286,7 +286,8 @@ export function createScreen(deps: ScreenDeps) {
 				const open = openTasks(l);
 				const items = openItems(l).sort((a, b) => b.updated.localeCompare(a.updated)); // 最近动过的在前
 				const tasks = open.map(t => ({ name: t.name, title: t.title, goal: t.goal, items: items.filter(i => i.line === t.name).slice(0, 6).map(i => i.title) }));
-				const plan = { ...watchPlan(planWatching(l, open, readPrStatus()), sources()), tasks }; // 挂着没合并的 PR 任务关了也照样轮询
+				const live = open.map(t => ({ name: t.name, watch: liveWatch(l, t.name, t.watch) }));
+				const plan = { ...watchPlan(planWatching(l, live, readPrStatus()), sources()), tasks }; // 挂着没合并的 PR 任务关了也照样轮询
 				mkdirSync(join(WATCH_PLAN, ".."), { recursive: true });
 				writeAtomic(WATCH_PLAN, JSON.stringify(plan, null, 1));
 			} catch (err) {

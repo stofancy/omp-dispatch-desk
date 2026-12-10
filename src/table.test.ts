@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { pendingByTask } from "./derive";
-import { afterError, afterHint, agentTaken, askBlocker, checkItemState, closeBlocker, doneBlocker, foldEvents, isDone, isReviewerName, isFinished, openTasks, takeover, taskOfAgent, taskOfReviewer, tidyItems } from "./table";
+import { afterError, afterHint, agentTaken, askBlocker, checkItemState, closeBlocker, doneBlocker, foldEvents, isDone, isReviewerName, isFinished, liveWatch, openTasks, takeover, taskOfAgent, taskOfReviewer, tidyItems } from "./table";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -326,4 +326,15 @@ test("任务关闭时间只在每轮首次关闭时记，重开清掉关闭时�
 	expect(foldEvents(reopen).tasks.get("A")?.closedAt).toBeUndefined();
 	const cancel = ev("task", "A", { status: "取消" });
 	expect(foldEvents([...reopen, cancel]).tasks.get("A")).toMatchObject({ closedAt: JSON.parse(cancel).ts, reopens: 1 });
+});
+
+test("liveWatch：事项关了，只挂在它身上的盯办撤掉；还有未关事项引用、或没有事项引用的照旧盯", () => {
+	const at = (n: number) => new Date(Date.UTC(2026, 11, 10, 0, 0, n)).toISOString();
+	const l = foldEvents([
+		JSON.stringify({ ts: at(0), sid: "s", kind: "task", line: "T", agent: "A", done_when: "x" }),
+		JSON.stringify({ ts: at(1), sid: "s", kind: "item", line: "T", id: "T1", status: "完成", pr: "https://pr/1", source: "https://slack/a" }),
+		JSON.stringify({ ts: at(2), sid: "s", kind: "item", line: "T", id: "T2", status: "进行中", source: "https://slack/a" }),
+		JSON.stringify({ ts: at(3), sid: "s", kind: "item", line: "T", id: "T3", status: "取消", artifacts_add: ["https://slack/b"] }),
+	]);
+	expect(liveWatch(l, "T", ["https://pr/1", "https://slack/a", "https://slack/b", "https://other"])).toEqual(["https://slack/a", "https://other"]);
 });

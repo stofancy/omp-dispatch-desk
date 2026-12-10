@@ -89,6 +89,14 @@ def ready_to_merge(view):
     return (view.get("reviewDecision") or "") in ("APPROVED", "") and not view.get("isDraft") and view.get("mergeStateStatus") in MERGEABLE_STATES
 
 
+def ado_ready(pr, evaluations):
+    """ADO PR 可合并：不是草稿、没有冲突、每条阻断合并的策略（必需审批人、构建、评论都解决）都已通过。"""
+    if pr.get("isDraft") or pr.get("mergeStatus") not in (None, "succeeded"):
+        return False
+    blocking = [e for e in evaluations if (e.get("configuration") or {}).get("isBlocking") and (e.get("configuration") or {}).get("isEnabled", True)]
+    return bool(blocking) and all(e.get("status") == "approved" for e in blocking)
+
+
 def collect(repo, n, since):
     """某个 PR 在 since 之后的评论、行内评论、review：[(时间, 谁, 链接, 类型, 正文)]，从旧到新。"""
     hits = []
@@ -112,7 +120,7 @@ def emit(hits, since, me, url, where, line, repo, n, waiting, pushed):
             continue
         approve = kind == "review APPROVED"
         if wanted_hit(kind, body) or (approve and (body or "").strip()):
-            gh_event(who, where, link, line=line, note=kind, text=body)
+            gh_event(who, where, link, line=line, note=kind, text=body, wake=kind == "review CHANGES_REQUESTED")
         if approve and url not in pushed:
             waiting.setdefault(url, {"who": who, "where": where, "link": link, "line": line, "repo": repo, "n": n})
     return newest
@@ -182,7 +190,7 @@ def github(state, watched, failed):
                 if url in waiting and ready_to_merge(view):
                     w = waiting.pop(url)
                     pushed[url] = True
-                    gh_event(w["who"], w["where"], w["link"], line=w["line"], note="review APPROVED: ready to merge")
+                    gh_event(w["who"], w["where"], w["link"], line=w["line"], note="review APPROVED: ready to merge", wake=True)
                 elif view.get("reviewDecision") and view["reviewDecision"] != "APPROVED":
                     pushed.pop(url, None)
         seen[url] = max(newest, pr["updatedAt"])
@@ -209,7 +217,7 @@ def github(state, watched, failed):
                 failed.append(f"github {repo}#{n} final read: {exc}")
                 continue
             if merged_at and merged_at > seen[url] and (p.get("merged_by") or {}).get("login") != me and merged_at >= iso_ago(2 * 86400):
-                gh_event((p.get("merged_by") or {}).get("login", "?"), f"{m.group(1)}#{m.group(2)} {p['title'][:60]}", p["html_url"], line=line_of(p["title"]), note="merged")
+                gh_event((p.get("merged_by") or {}).get("login", "?"), f"{m.group(1)}#{m.group(2)} {p['title'][:60]}", p["html_url"], line=line_of(p["title"]), note="merged", wake=True)
             seen.pop(url)
             waiting.pop(url, None)
             pushed.pop(url, None)
@@ -250,9 +258,18 @@ def ado(state, org, watched, failed):
         if prev is None:
             seen[key] = {"since": iso_now(), "votes": votes}
             continue
+        # 投票只更新状态，不算事件：只有「要求修改」和凑齐「可合并」才叫醒主会话，各推一次
         for name, vote in votes.items():
-            if prev["votes"].get(name, 0) != vote:
-                write_event("ado", name, where, link, line=line, note=f"vote: {VOTES.get(vote, vote)}")
+            if prev["votes"].get(name, 0) != vote and vote < 0:
+                write_event("ado", name, where, link, line=line, note=f"vote: {VOTES.get(vote, vote)}", wake=True)
+        ready = None
+        if not prev.get("ready_pushed") and any(v > 0 for v in votes.values()):
+            try:
+                ready = ado_ready(pr, run_json([*rest, f"{base}/{pr['repository']['project']['id']}/_apis/policy/evaluations?artifactId=vstfs:///CodeReview/CodeReviewId/{pr['repository']['project']['id']}/{pid}&api-version=7.1-preview.1"])["value"])
+            except Exception as exc:
+                failed.append(f"ado {repo['name']}!{pid} policies: {exc}")
+            if ready:
+                write_event("ado", ", ".join(n for n, v in votes.items() if v > 0), where, link, line=line, note="approved: ready to merge", wake=True)
         since, newest = prev["since"], prev["since"]
         threads = run_json([*rest, f"{base}/{proj}/_apis/git/repositories/{repo['id']}/pullRequests/{pid}/threads?api-version=7.1"])["value"]
         for t in threads:
@@ -263,7 +280,7 @@ def ado(state, org, watched, failed):
                 newest = max(newest, at)
                 if c.get("author", {}).get("id") != me:
                     write_event("ado", c["author"].get("displayName", "?"), where, f"{link}?discussionId={t['id']}", line=line, note="comment", text=c.get("content"))
-        seen[key] = {"since": newest, "votes": votes}
+        seen[key] = {"since": newest, "votes": votes, **({"ready_pushed": True} if ready or prev.get("ready_pushed") and not any(v < 0 for v in votes.values()) else {})}
     for key, st in list(state.get("status", {}).items()):  # 上轮还开着、这轮不在 active 里也没人登记的（自己开的被合并或放弃了）：单独读一次终态
         if not key.startswith(f"ado:{org.lower()}/") or st.get("state") != "open" or key in live or not st.get("ado"):
             continue

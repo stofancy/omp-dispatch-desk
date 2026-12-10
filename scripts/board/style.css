@@ -458,9 +458,9 @@ a.u:hover{color:#fff}
 .trg .ts{font-size:14px;line-height:1.55;margin-top:2px}
 .trg .tr{font-size:12.5px;color:var(--muted);margin-top:2px}
 .trg .tr::before{content:"理由 ";font:10.5px var(--mono);letter-spacing:.08em;color:var(--line-2)}
-.trg.c-irrelevant{border-left-color:var(--line-2)}
-.trg.c-irrelevant .ts{color:var(--ink-2)}
-.trg.c-irrelevant .t1 b{font-weight:500;color:var(--ink-2)}
+.trg.c-drop,.trg.c-irrelevant{border-left-color:var(--line-2)}
+.trg.c-drop .ts,.trg.c-irrelevant .ts{color:var(--ink-2)}
+.trg.c-drop .t1 b,.trg.c-irrelevant .t1 b{font-weight:500;color:var(--ink-2)}
 .panel .trgs .trg{grid-template-columns:76px minmax(0,1fr);padding-left:10px}
 .panel .trgs .trg .tc{grid-column:2}.panel .trgs .trg .tb{grid-column:2}
 .btn.toggle[data-act=tmore]{margin-top:12px}

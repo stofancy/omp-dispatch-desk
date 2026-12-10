@@ -227,7 +227,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		for (const raw of read(TRIAGE_LOG).split("\n")) {
 			try {
 				const r = JSON.parse(raw) as { at?: string; category?: string };
-				if (r.category === "irrelevant" && (!since || String(r.at ?? "") > since)) n++;
+				if ((r.category === "drop" || r.category === "irrelevant") && (!since || String(r.at ?? "") > since)) n++;
 			} catch {}
 		}
 		dropped = { key, n };

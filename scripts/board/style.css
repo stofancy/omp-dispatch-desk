@@ -124,10 +124,10 @@ h1 em{font-style:normal;color:var(--warm)}
 .sn:hover{border-color:var(--hair3)}
 .sn.on{background:var(--text);color:var(--bg)}.sn.on b{color:var(--bg)}
 .fnote{margin-top:18px;font-size:13px;color:var(--text);display:flex;gap:12px;align-items:baseline}
-/* 进度条：暖=等你 红=卡住 亮=在做/待审查 灰=等别人 暗=搁置 冷蓝=已关 */
+/* 进度条：暖=等你 红=卡住 亮=在做 灰=等别人 暗=搁置 冷蓝=已关 */
 .bar{display:flex;gap:1px;height:4px;border-radius:2px;overflow:hidden;background:var(--hair)}
 .bar i{display:block;min-width:3px}
-.s-you{background:var(--warm)}.s-blocked{background:var(--red)}.s-review,.s-active,.s-us{background:var(--text)}
+.s-you{background:var(--warm)}.s-blocked{background:var(--red)}.s-active,.s-us{background:var(--text)}
 .s-waiting,.s-them{background:var(--text3)}.s-parked,.s-none{background:rgba(148,178,216,.3)}.s-shut{background:rgba(136,197,217,.45)}
 .pgc{display:flex;flex-direction:column;gap:4px;padding-top:8px}
 .pgc small{font:11px var(--mono);color:var(--text3)}
@@ -174,7 +174,7 @@ h1 em{font-style:normal;color:var(--warm)}
 .map .ax{font:11px var(--mono);fill:var(--text3)}
 .map .ax.hi{fill:var(--hi)}
 .map .nt.warm{fill:var(--warm);font-weight:700}.map .nt.red{fill:var(--red);font-weight:700}.map .nt.hi{fill:var(--hi);font-weight:600}
-.k-you{fill:var(--warm)}.k-blocked{fill:var(--red)}.k-review,.k-active{fill:var(--text)}.k-waiting{fill:var(--text3)}.k-parked{fill:rgba(148,178,216,.32)}.k-done,.k-cancelled,.k-notours{fill:rgba(136,197,217,.5)}
+.k-you{fill:var(--warm)}.k-blocked{fill:var(--red)}.k-active{fill:var(--text)}.k-waiting{fill:var(--text3)}.k-parked{fill:rgba(148,178,216,.32)}.k-done,.k-cancelled,.k-notours{fill:rgba(136,197,217,.5)}
 .map .clb{fill:rgba(148,178,216,.04)}.map .gapr{fill:url(#hatch)}
 .map .msep{stroke:var(--hair2)}.map .tick{stroke:var(--hair)}
 .map .nowl{stroke:var(--hi);stroke-width:1.2}
@@ -332,7 +332,7 @@ h2 small{font:11px var(--mono);color:var(--text3);letter-spacing:0}
 .empty{color:var(--muted);padding:30px 0;text-align:center}
 .tag{display:inline-flex;align-items:center;padding:0 7px;border-radius:4px;font-size:12px;white-space:nowrap;color:var(--c,var(--ink-2));background:color-mix(in srgb,var(--c,#888) 15%,transparent)}
 .tag.plain{background:none;border:1px solid var(--line-2)}
-.k-you{--c:var(--you)}.k-blocked{--c:var(--blocked)}.k-waiting{--c:var(--waiting)}.k-review{--c:var(--review)}.k-active{--c:var(--active)}.k-done{--c:var(--done)}.k-cancelled{--c:var(--cancelled)}.k-parked{--c:var(--parked)}.k-notours{--c:var(--notours)}.k-chase{--c:var(--chase)}
+.k-you{--c:var(--you)}.k-blocked{--c:var(--blocked)}.k-waiting{--c:var(--waiting)}.k-active{--c:var(--active)}.k-done{--c:var(--done)}.k-cancelled{--c:var(--cancelled)}.k-parked{--c:var(--parked)}.k-notours{--c:var(--notours)}.k-chase{--c:var(--chase)}
 table.t{width:100%;border-collapse:collapse;font-size:13px}
 table.t th{text-align:left;font:11px var(--mono);letter-spacing:.08em;color:var(--muted);padding:6px 10px;border-bottom:1px solid var(--line-2);white-space:nowrap;font-weight:400}
 table.t td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}

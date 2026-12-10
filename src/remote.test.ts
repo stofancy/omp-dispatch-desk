@@ -132,12 +132,11 @@ test("回执链接只取结构化字段或单独成行的链接：正文里的�
 	expect(receiptsOf("bash", { command: "gh pr comment 32 -b x" }, "posted, see https://github.com/o/r/pull/33 for context\n", false)).toEqual([]);
 });
 
-test("单命令边界：多段调用不给 link 和 reply；单条写入给", () => {
+test("单命令边界：多段调用不给 link；单条写入给", () => {
 	const gj = '{"key":"CNP-1166","self":"https://serko.atlassian.net/rest/api/3/issue/2"}\n{"data":{"commentId":"1"}}';
 	const multi = receiptsOf("bash", { command: "mcp__atlassian_getjiraissue CNP-1166; mcp__atlassian_addoreditjiraissuecomment CNP-1165 --commentBody x" }, gj, false);
 	expect(multi).toEqual([]); // 读命令的 JSON 不能让写命令看起来成功
 	const one = receiptsOf("bash", { command: "mcp__atlassian_addoreditjiraissuecomment CNP-1165 --commentBody x" }, '{"data":{"commentId":"1","self":"https://serko.atlassian.net/rest/api/3/issue/1/comment/1"}}', false);
 	expect(one[0].link).toContain("/comment/1");
-	expect(one[0].reply).toBeDefined();
 	expect(receiptsOf("bash", { command: "gh pr view 33 --comments; gh pr comment 32 --body x" }, "https://github.com/o/r/pull/33\nhttps://github.com/o/r/pull/32#issuecomment-9", false).map(a => a.link)).toEqual([""]);
 });

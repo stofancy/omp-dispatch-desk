@@ -16,8 +16,8 @@ test("自由文本状态粗分成几类", () => {
 	expect(kindOf("要用户定")).toBe("you");
 	expect(kindOf("卡住")).toBe("blocked");
 	expect(kindOf("等别人（Carlos）")).toBe("waiting");
-	expect(kindOf("做完（待主会话验收）")).toBe("review");
-	expect(kindOf("待审查")).toBe("review");
+	expect(kindOf("做完（待主会话验收）")).toBe("active");
+	expect(kindOf("待审查")).toBe("active"); // 旧数据：审查这一步已去掉，按进行中算
 	expect(kindOf("进行中（每天）")).toBe("active");
 });
 
@@ -180,7 +180,7 @@ test("关闭和退出日常仍可回看；已关闭任务有等你的事时只�
 	expect(d.tasks.find(t => t.name === "C-1")?.links[0]?.url).toBe("https://x.io/a");
 });
 
-test("事项时间线只在状态变化时分段，任务审查轮数包含事项审查", () => {
+test("事项时间线只在状态变化时分段；旧数据里的待审查算进行中，不另起一段；审查事件不再计轮", () => {
 	const born = ev("item", "A", { id: "T1", next: "先分析" });
 	const review = ev("item", "A", { id: "T1", state: "待审查" });
 	const done = ev("item", "A", { id: "T1", state: "完成" });
@@ -188,9 +188,8 @@ test("事项时间线只在状态变化时分段，任务审查轮数包含事�
 		ev("review", "A", { item: "T1", verdict: "fail" }), ev("review", "A", { item: "T1", verdict: "pass" }),
 		done, ev("review", "A", { verdict: "pass" }),
 	], "2026-11-18").tasks[0];
-	expect(t.items[0].segs).toEqual([[JSON.parse(born).ts, "active"], [JSON.parse(review).ts, "review"], [JSON.parse(done).ts, "done"]]);
-	expect(t.items[0].rounds).toEqual([2, 1]);
-	expect(t.rounds).toEqual([3, 1]);
+	expect(t.items[0].segs).toEqual([[JSON.parse(born).ts, "active"], [JSON.parse(done).ts, "done"]]);
+	expect("rounds" in t).toBe(false);
 });
 
 test("过程产物按外链去重并分类，正式产出排除且在事项上标出", () => {

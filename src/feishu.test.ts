@@ -78,10 +78,12 @@ test("飞书输入按账号认领、沿用输入记账，只回飞书触发的�
 			await tick();
 			assert.deepEqual(readdirSync(OPERATOR_NEW), [otherFile]);
 			assert.deepEqual(readdirSync(OPERATOR_CLAIMED).sort(), [privateFile, groupFile]);
-			assert.equal(injected.length, 2);
-			assert.deepEqual(injected.map(([, options]) => options), [{ deliverAs: "followUp" }, { deliverAs: "followUp" }]);
-			assert.match(injected[0][0], /私聊机器人.*\\]\\n1 做 2 不做/);
-			assert.match(injected[1][0], /示例群.*openChatId=oc_group/);
+			// 纯编号短答已记账直投，不再开主会话轮，只在飞书回一句结果
+			assert.equal(injected.length, 1);
+			assert.deepEqual(injected.map(([, options]) => options), [{ deliverAs: "followUp" }]);
+			assert.match(injected[0][0], /示例群.*openChatId=oc_group/);
+			await new Promise(r => setTimeout(r, 0));
+			assert.deepEqual(calls.splice(0), [[["--profile", profile, "im", "+messages-reply", "--as", "bot", "--message-id", "om_private", "--markdown", "-", "--format", "json"], "已记下：#1 做；#2 不做"]]);
 			assert.equal(readTable().asks.size, 0, "来源说明不应妨碍编号自动记账");
 			assert.deepEqual(readTable().decisions.map(e => e.text), ["上线 → 做", "删除 → 不做"]);
 			const inputs = readFileSync(EVENTS, "utf8").trim().split("\\n").map(line => JSON.parse(line)).filter(e => e.kind === "input" && e.sid === "main");
@@ -111,7 +113,7 @@ test("飞书输入按账号认领、沿用输入记账，只回飞书触发的�
 			idle = true;
 			writeFileSync(join(OPERATOR_NEW, privateFile), JSON.stringify({ ...event, message_id: "om_idle", text: "空闲时直接发话" }));
 			await tick();
-			assert.equal(injected[2].length, 1, "空闲时不传 deliverAs");
+			assert.equal(injected[1].length, 1, "空闲时不传 deliverAs");
 		`], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root } });
 		expect(result.stderr.toString()).toBe("");
 		expect(result.exitCode).toBe(0);

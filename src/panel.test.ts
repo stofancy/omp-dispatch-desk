@@ -154,3 +154,18 @@ test("打开 A 版后文件改成 B 版再滚动重绘：快照哈希和正文�
 	expect(scrolled.lines.join("\n")).not.toContain("B 版正文");
 	expect(reportChanged(scrolled, p)).toBe(true);
 });
+
+test("提问迁移 A→B 且汇报文件未改：actionTarget 核对 task/item/path 后拒收旧快照", async () => {
+	const fs = require("node:fs");
+	const { pendingList } = await import("./pending");
+	const dir = fs.mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "panel-move-"));
+	const f = `${dir}/r.md`;
+	fs.writeFileSync(f, "要你定：今天上线吗\n- 做 → 上线\n- 不做 → 延后\n推荐：做（窗口关闭）\n\n正文\n");
+	const ev = (m: number, kind: string, line: string, extra: Record<string, unknown>) =>
+		JSON.stringify({ ts: new Date(Date.UTC(2026, 11, 10, 1, m)).toISOString(), sid: "s", kind, line, ...extra });
+	const before = [ev(0, "task", "A", { agent: "OwnerA", done_when: "x" }), ev(1, "task", "B", { agent: "OwnerB", done_when: "x" }), ev(2, "ask", "A", { n: 5, text: "今天上线吗", report: f })];
+	const oldItem = pendingList(foldEvents(before))[0];
+	expect(actionTarget(foldEvents(before), oldItem)?.ask?.line).toBe("A");
+	const moved = [...before, ev(3, "ask_move", "B", { n: 5 })];
+	expect(actionTarget(foldEvents(moved), oldItem)).toBeUndefined();
+});

@@ -534,10 +534,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	};
 	// 用户的决定先落账，再通过 OMP 原生 agent:// 定向交给负责人，不开主会话模型轮。
 	// 发起异步投递前先写一条 delivery(pending) 落盘，返回成功后写 sent 消除；失败写 failed。返回值是给用户看的一句（送到了为空）
-	const deliverDecision = async (line: string, key: string, label: string, answer: string, ctx: Ctx): Promise<string | undefined> => {
+	const deliverDecision = async (line: string, key: string, label: string, answer: string, ctx: Ctx, decisionId?: string): Promise<string | undefined> => {
 		const owner = readTable().tasks.get(line)?.agent; // 已关闭任务的提问也要送到它的负责人
 		if (!owner) return undefined; // 例：通用设置的批准由调度台自己处理，没有负责人
 		const sid = session ?? "";
+		const idField = decisionId ? { decision_id: decisionId } : {};
 		try {
 			const host = pi.pi;
 			const registry = host.AgentRegistry.global();
@@ -553,16 +554,16 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			}
 			const write = main.session.getToolByName("write");
 			if (!write || !main.session.getEnabledToolNames().includes("write")) throw new Error("OMP 未启用原生 write");
-			record({ sid, kind: "delivery", status: "pending", key, line, agent: owner, label, answer });
+			record({ sid, kind: "delivery", status: "pending", key, ...idField, line, agent: owner, label, answer });
 			const result = await write.execute(`desk-decision:${crypto.randomUUID()}`, {
 				path: `agent://${owner}`,
 				content: `用户决定 ${label}：\n${answer}`,
 			});
 			if (result.isError) throw new Error(resultText(result) || "OMP 未接收决定");
-			record({ sid, kind: "delivery", status: "sent", key, line, agent: owner, label });
+			record({ sid, kind: "delivery", status: "sent", key, ...idField, line, agent: owner, label });
 		} catch (err) {
 			logError(`决定 ${label} 未送达 ${owner}`, err);
-			record({ sid, kind: "delivery", status: "failed", key, line, agent: owner, label, answer, error: String((err as Error)?.message ?? err).slice(0, 200) });
+			record({ sid, kind: "delivery", status: "failed", key, ...idField, line, agent: owner, label, answer, error: String((err as Error)?.message ?? err).slice(0, 200) });
 			ctx.ui.notify(`决定 ${label} 已记录，但未送达 ${owner}；任务视图和任务卡上已标出，请转交`, "warning");
 			return `（未送达 ${owner}，已在任务视图和任务卡标出）`;
 		}
@@ -639,21 +640,25 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			}
 			const p = items[st.sel];
 			if (!p) return;
+			const refreshTo = (table: Table, key: string) => {
+				items = pendingList(table);
+				const idx = items.findIndex(x => x.key === key);
+				st = { ...st, sel: idx >= 0 ? idx : Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+			};
 			const l = readTable();
-			// 面板开着时这件可能已被答掉或撤回：按现在的任务表再确认一次，不在了就不记账
+			// 面板开着时这件可能已被答掉、改挂或撤回：按现在的任务表核对任务/事项/汇报路径，变化就不记账并刷新原卡
 			const target = actionTarget(l, p);
 			if (!target) {
-				ctx.ui.notify(`${keyLabel(p)} 已经处理或撤回了，这次没记`, "warning");
-				items = pendingList(l);
-				st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+				refreshTo(l, p.key);
+				const stillThere = items.some(x => x.key === p.key);
+				ctx.ui.notify(stillThere ? `${keyLabel(p)} 刚改挂或变更过，这次没记；看完新版再定` : `${keyLabel(p)} 已经处理或撤回了，这次没记`, "warning");
 				if (!items.length) return;
 				continue;
 			}
 			const ask = target.ask;
 			if ((act.t === "pick" || act.t === "done") && reportChanged(painted, p)) {
 				ctx.ui.notify(`${keyLabel(p)} 的汇报刚更新过，这次没记；看完新版再定`, "warning");
-				items = pendingList(l);
-				st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+				refreshTo(l, p.key);
 				continue;
 			}
 			if (act.t === "open") {
@@ -663,7 +668,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			} else if (act.t === "pick" && ask) {
 				await decideAsk(ask, act.option, ctx, verifiedOf(p));
 			} else if ((act.t === "pick" || act.t === "done") && p.n === undefined) {
-				// 事项上的「要你定」或「要你做」：没有提问编号，记成对这个事项的决定
+				// 事项上的「要你定」或「要你做」：没有提问编号，为每次拍板生成独立决定 ID，避免同事项再次拍板覆盖前一次未确认的投递
 				const answer = act.t === "done" ? "做完了" : act.option;
 				const verified = verifiedOf(p);
 				const version = verified
@@ -672,24 +677,24 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 						const { block } = blockOf(p.path);
 						return block && p.path ? { report: p.path, block_hash: block.hash, body_hash: block.bodyHash } : {};
 					})();
-				record({ sid: session ?? "", kind: "decision", line: p.task, date: today(), text: `${p.title} → ${answer}`, item: p.item, by: "operator", ...version });
-				await deliverDecision(p.task, p.key, `${p.task}/${p.item}`, answer, ctx);
+				const decisionId = `${p.task}/${p.item}#${crypto.randomUUID().slice(0, 8)}`;
+				record({ sid: session ?? "", kind: "decision", decision_id: decisionId, line: p.task, date: today(), text: `${p.title} → ${answer}`, item: p.item, by: "operator", ...version });
+				await deliverDecision(p.task, decisionId, `${p.task}/${p.item}`, answer, ctx, decisionId);
 			} else if (act.t === "text") {
 				const text = (await ctx.ui.input?.(`回 ${keyLabel(p)} ${p.title}`, "你的话原样转给主会话"))?.trim();
 				if (text && ask && p.options.some(o => o.option === text)) {
 					const latest = readTable();
 					const current = actionTarget(latest, p);
 					if (!current?.ask) {
-						ctx.ui.notify(`${keyLabel(p)} 已经处理或撤回了，这次没记`, "warning");
-						items = pendingList(latest);
-						st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+						refreshTo(latest, p.key);
+						const stillThere = items.some(x => x.key === p.key);
+						ctx.ui.notify(stillThere ? `${keyLabel(p)} 刚改挂或变更过，这次没记；看完新版再定` : `${keyLabel(p)} 已经处理或撤回了，这次没记`, "warning");
 						if (!items.length) return;
 						continue;
 					}
 					if (reportChanged(painted, p)) {
 						ctx.ui.notify(`${keyLabel(p)} 的汇报刚更新过，这次没记；看完新版再定`, "warning");
-						items = pendingList(latest);
-						st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+						refreshTo(latest, p.key);
 						continue;
 					}
 					await decideAsk(current.ask, text, ctx, verifiedOf(p));
@@ -995,7 +1000,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			after_remove: z.array(z.string()).optional().describe("Task dependencies to remove, by task name."),
 			status: z.string().optional().describe("Leave empty while in progress. 完成, 取消 and 不归我们 close the task."),
 			report: z.string().optional().describe("The owner's report file for the whole task (absolute path, or a path under the data dir such as lines/<task>/reports/task.md). Once a review of the whole task passes, the program posts its first lines to the operator verbatim."),
-			ack_decisions: z.array(z.string()).optional().describe("Keys of undelivered or pending-check operator decisions on this task (e.g. [\"#1\"]) to clear once verified or handed off."),
+			ack_decisions: z.array(z.string()).optional().describe("Keys of undelivered or pending-check operator decisions on this task (e.g. [\"#1\"] or [\"A/T2#a1b2c3d4\"]) to clear once verified or handed off."),
 		}),
 		async execute(_id: string, p: TaskParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);
@@ -1093,7 +1098,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			artifacts_remove: z.array(z.string()).optional().describe("Artifacts to detach (exactly as attached)."),
 			after_add: z.array(z.string()).optional().describe("Items that strictly block this item (hard dependencies only): T6 in the same task, or TaskName/T6 in another task."),
 			after_remove: z.array(z.string()).optional().describe("Item dependencies to remove (exactly as added)."),
-			ack_decisions: z.array(z.string()).optional().describe("Keys of undelivered or pending-check operator decisions on this task (e.g. [\"#1\"]) to clear once taken over or verified."),
+			ack_decisions: z.array(z.string()).optional().describe("Keys of undelivered or pending-check operator decisions on this task (e.g. [\"#1\"] or [\"A/T2#a1b2c3d4\"]) to clear once taken over or verified."),
 		}),
 		async execute(_id: string, p: UpdateParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);

@@ -130,12 +130,14 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	return { lines, hits, maxScroll, shown };
 }
 
-// 动作要落到的那件，按现在的任务表确认：已经不在待定里、或带编号的提问已关，返回 undefined（不记账）
+// 动作要落到的那件，按现在的任务表确认：已经不在待定里、带编号的提问已关、或归属（任务/事项/汇报路径/类型）刚变更过，返回 undefined（不记账）
 export function actionTarget(l: Table, p: Pending): { ask?: Ask } | undefined {
-	if (!pendingList(l).some(x => x.key === p.key)) return undefined;
+	const current = pendingList(l).find(x => x.key === p.key);
+	if (!current) return undefined;
+	if (current.task !== p.task || (current.item ?? "") !== (p.item ?? "") || (current.path ?? "") !== (p.path ?? "") || current.kind !== p.kind) return undefined;
 	if (p.n === undefined) return {};
 	const ask = l.asks.get(p.n);
-	return ask ? { ask } : undefined;
+	return ask && ask.line === p.task && (ask.item ?? "") === (p.item ?? "") && (ask.report ?? "") === (p.path ?? "") ? { ask } : undefined;
 }
 
 // 用户看到的那版汇报在拍板前被负责 agent 改了：不记账，刷新让他看新版再定。

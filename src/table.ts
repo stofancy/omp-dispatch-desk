@@ -223,7 +223,7 @@ export function moveAsk(ask: Ask, line: string, item: unknown): void {
 }
 
 // 投递记录按决定键追踪：pending（已落盘待确认回执）、failed（投递失败）、sent/ack（精确消除该条）
-const deliveryKey = (ev: Ev) => (typeof ev.key === "string" && ev.key) || String(ev.label ?? ev.ts);
+const deliveryKey = (ev: Ev) => (typeof ev.key === "string" && ev.key) || (typeof ev.decision_id === "string" && ev.decision_id) || String(ev.label ?? ev.ts);
 function upsertDelivery(l: Table, line: string, ev: Ev): void {
 	const key = deliveryKey(ev);
 	const list = (l.undelivered.get(line) ?? []).filter(u => deliveryKey(u) !== key);

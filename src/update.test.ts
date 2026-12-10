@@ -160,7 +160,7 @@ toolTest("取消任务前必须关掉或改挂没答的提问", `
 toolTest("提问改挂后归到新任务及指定事项，无效事项号会列出已有事项", `
 	await create();
 	await create("B");
-	await update({ task: "B", id: "T2", title: "核对结果", state: "等你" });
+	await update({ task: "B", id: "T2", title: "核对结果", state: "进行中" });
 	await open();
 	await assert.rejects(ask({ action: "move", n: 1, task: "B", item: "T9" }), /B has no item T9; items: T2/);
 	await ask({ action: "move", n: 1, task: "B", item: "T2" });
@@ -181,7 +181,7 @@ toolTest("已关闭任务不能再开提问或接收改挂", `
 `);
 
 toolTest("任务有未关事项时，开提问未指明事项才提示补挂", `
-	await update({ task: "A", id: "T1", title: "核对结果", state: "等你" });
+	await update({ task: "A", id: "T1", title: "核对结果", state: "进行中" });
 	const unlinked = await open();
 	assert.match(unlinked.content[0].text, /action=move n=1 item=<item id>/);
 	await assert.rejects(open({ item: "T9" }), /A has no item T9; items: T1/);
@@ -263,4 +263,32 @@ toolTest("外部 worker 需显式启用；只用 OMP 原生登记并返回实际
 	await assert.rejects(call({ harness: "agy", name: "Other", brief: "只读" }), /未启用/);
 	setOn("main", false);
 	await assert.rejects(call(), /dispatcher mode is off/);
+`);
+
+toolTest("tasktable_review：名字认不出时走真实 execute 也给正确格式", `
+	await task({ task: "A", agent: "TaskA", done_when: "x" });
+	const as = id => ({ ...ctx, agent: { id, kind: "sub" } });
+	const review = (id) => tools.get("tasktable_review").execute("id", { task: "A", verdict: "pass", evidence: "e" }, undefined, undefined, as(id));
+	await assert.rejects(review("TaskACodeReview"), /TaskAReview/);
+	await assert.rejects(review("TaskAReviewer"), /TaskAReview/);
+	await assert.rejects(review("Other"), /TaskAReview/);
+`);
+
+toolTest("tasktable_ask decide：对话里说「放行」也记终稿哈希，发件项变成已放行；说「不放行」不记", `
+	const { writeFileSync } = await import("node:fs");
+	const file = process.env.DISPATCH_DESK_HOME + "/draft.md";
+	writeFileSync(file, "终稿 A");
+	await task({ task: "A", agent: "TaskA", done_when: "x" });
+	const send = () => ask({ action: "send", task: "A", report: file, to: "C0123ABC", as: "Parker", check: "dictated" });
+	await send();
+	const n = readTable().lastAsk;
+	await ask({ action: "decide", n, text: "不放行" });
+	assert.equal(readTable().releases.has(n), false);
+	writeFileSync(file, "终稿 A2");
+	await send();
+	const m = readTable().lastAsk;
+	await ask({ action: "decide", n: m, text: "放行" });
+	const l = readTable();
+	assert.equal(l.releases.has(m), true);
+	assert.equal(l.releases.get(m).hash, l.sends.get(m).send.hash);
 `);

@@ -90,6 +90,8 @@ function side(r) {
 }
 
 // ---------- 总览 ----------
+// 汇报原文和核对、放行状态：和会话里的待定面板是同一份
+const pendLine = p => p ? `<div class="ln"><i>汇报</i> ${p.path ? fileLink({ path: p.path, name: "打开原文" }) : "（没有汇报文件）"} <span class="tagl">${esc(p.status)}</span></div>` : "";
 function askTicket(t, a) {
   const it = a.item && t.items.find(i => i.id === a.item);
   const read = it ? it.artifacts.filter(x => x.path || x.url).slice(0, 3) : [];
@@ -98,7 +100,7 @@ function askTicket(t, a) {
     return `<li class="${o.option === a.recommend ? "rec" : ""}"><button class="optb" data-copy="${esc(cmd)}" title="点击复制「${esc(cmd)}」"><b>${esc(o.option)}</b> → ${esc(o.consequence)}${o.option === a.recommend ? "（推荐）" : ""}</button></li>`;
   }).join("");
   const text = reply(a);
-  return `<article class="tk" data-scroll-ask="${a.n}"><div class="q"><b>${esc(a.text)}</b><span>#${a.n} · 拍板 · ${ago(a.opened)}</span></div>
+  return `<article class="tk" data-scroll-ask="${a.n}"><div class="q"><b>${esc(a.pend?.title ?? a.text)}</b><span>#${a.n} · ${a.send ? "待放行" : "拍板"} · ${ago(a.opened)}</span></div>${pendLine(a.pend)}
     ${it ? `<div class="ln"><i>关于</i> <button class="lk" data-item="${enc(t.name)}/${enc(it.id)}">${esc(it.id)} ${esc(it.title)}</button></div>` : ""}
     ${read.length ? `<div class="ln"><i>先看</i> ${read.map(x => fileLink(x)).join("　")}${it.artifacts.length > read.length ? ` <i>等 ${it.artifacts.length} 份</i>` : ""}</div>` : ""}
     ${a.background ? `<div class="ln"><i>背景</i> ${esc(a.background)}</div>` : ""}${opts ? `<ul class="opts">${opts}</ul>` : ""}
@@ -107,7 +109,7 @@ function askTicket(t, a) {
 }
 function itemTicket(t, i) {
   const read = (i.artifacts ?? []).filter(x => x.path || x.url).slice(0, 3);
-  return `<article class="tk" data-scroll-item="${keyOf(t.name, i.id)}"><div class="q"><b>${esc(i.title)}</b><span>${esc(i.id)} · 动手 · ${ago(i.updated)}</span></div>
+  return `<article class="tk" data-scroll-item="${keyOf(t.name, i.id)}"><div class="q"><b>${esc(i.pend?.title ?? i.title)}</b><span>${esc(i.id)} · 动手 · ${ago(i.updated)}</span></div>${pendLine(i.pend)}
     ${i.next ? `<div class="ln"><i>要你做的</i> ${esc(i.next)}</div>` : ""}
     ${read.length ? `<div class="ln"><i>先看</i> ${read.map(x => fileLink(x)).join("　")}${i.artifacts.length > read.length ? ` <i>等 ${i.artifacts.length} 份</i>` : ""}</div>` : ""}
     <div class="act"><button class="btn" data-item="${enc(t.name)}/${enc(i.id)}">看事项</button></div></article>`;
@@ -376,14 +378,12 @@ function pageDone() {
 
 // ---------- 任务页 ----------
 function gate(t) {
-  const { asks, items, outputs, review, reopened } = t.gate;
-  const rv = review === "task" ? "整任务审查通过" : review === "items" ? "完成事项均已审过" : "";
+  const { asks, items, outputs } = t.gate;
   const c = (ok, yes, no) => `<span class="gi ${ok ? "ok" : "no"}">${ok ? g("done", "满足") : `<i class="g" title="还差">○</i>`}${ok ? yes : no}</span>`;
   return `<div class="gatebar"><span class="gl">完成条件</span>
     ${c(!asks.length, "提问已关", `${asks.length} 个提问未关`)}
     ${c(!items.length, "事项已关", `${items.length} 个事项未关`)}
-    ${c(outputs, `正式产出 ${outputs} 份`, "缺正式产出")}
-    ${c(!!rv, rv, reopened ? "重开后需重审" : "缺通过审查")}</div>`;
+    ${c(outputs, `正式产出 ${outputs} 份`, "缺正式产出")}</div>`;
 }
 
 const askLine = a => `<div data-scroll-ask="${a.n}" class="ask${a.state === "open" ? " open" : ""}"><b>${esc(a.text)}</b><span class="m">#${a.n}${a.item ? ` · ${esc(a.item)}` : ""} · ${a.state === "open" ? ago(a.opened) : hm(a.closed)}</span>${a.outcome ? `<div class="a">→ ${esc(a.outcome)}</div>` : ""}${a.state === "open" ? copyBtn(a) : ""}</div>`;
@@ -904,7 +904,7 @@ async function copy(text) {
   toast(`已复制：${cut(text, 28)}`);
 }
 function pop(html) { const p = $("#pop"); p.hidden = !html; p.innerHTML = html ? `<div class="in">${html}</div>` : ""; }
-const help = () => `<h3>快捷键与说明</h3><dl><dt><kbd>/</kbd></dt><dd>搜索（任务、正式产出、事项、提问、过程产物）</dd><dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>总览 / 进度图 / 交付 / 开销</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在行之间下移 / 上移</dd><dt><kbd>Enter</kbd></dt><dd>打开选中的行</dd><dt><kbd>Esc</kbd></dt><dd>关抽屉 / 清搜索 / 清筛选 / 关浮层</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl><p class="note" style="margin-top:12px">看板只读：点击提问票上的任意选项或复制按钮，到会话粘贴发送即可。记完成四条件：提问已关、事项已关（含搁置）、至少一份正式产出、审查通过。</p>`;
+const help = () => `<h3>快捷键与说明</h3><dl><dt><kbd>/</kbd></dt><dd>搜索（任务、正式产出、事项、提问、过程产物）</dd><dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>总览 / 进度图 / 交付 / 开销</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在行之间下移 / 上移</dd><dt><kbd>Enter</kbd></dt><dd>打开选中的行</dd><dt><kbd>Esc</kbd></dt><dd>关抽屉 / 清搜索 / 清筛选 / 关浮层</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl><p class="note" style="margin-top:12px">看板只读：点击提问票上的任意选项或复制按钮，到会话粘贴发送即可。记完成四条件：提问已关、事项已关（含搁置）、至少一份正式产出、挂着的 PR 已合并或关闭。审查结论只显示，不是条件。</p>`;
 
 function clearSearch() { q = ""; $("#q").value = ""; }
 function go(hash) {

@@ -1,5 +1,5 @@
 import { type PrStatus, prLabel, taskPrs } from "./prs";
-import { type Ask, type Item, type State, type Table, type Task, GENERAL, TIDY_KINDS, blankTask, isDone, itemRef, localDay, needsReview, openTasks, stateOf, taskAsks, tidyItems } from "./table";
+import { type Ask, type Item, type State, type Table, type Task, GENERAL, TIDY_KINDS, blankTask, isDone, itemRef, localDay, isFinished, openTasks, stateOf, taskAsks, tidyItems } from "./table";
 
 // 认不出的旧写法按字面粗分，分不出的算进行中，账面仍会提醒整理。
 export type Kind = "you" | "blocked" | "waiting" | "review" | "active" | "parked" | "done" | "cancelled" | "notours";
@@ -195,7 +195,7 @@ export function holdStats(l: Table) {
 	return countHolds(l, liveTasks(l), pendingByTask(l).reduce((n, g) => n + g.asks.length + g.items.length, 0));
 }
 
-export const lacksOutput = (t: Task, outputsSince = "") => !t.outputs.length && needsReview(t.status) && (!outputsSince || !!t.closedAt && localDay(t.closedAt) >= outputsSince);
+export const lacksOutput = (t: Task, outputsSince = "") => !t.outputs.length && isFinished(t.status) && (!outputsSince || !!t.closedAt && localDay(t.closedAt) >= outputsSince);
 export interface Ref { task: string; id: string; url?: string }
 // 在途 PR：任务挂着、轮询记下的状态还是 open 的（没读到状态的不算在途，结束时会现查）。
 // items 为空 = 只在 watch / 产出里，没有事项在追：最后动静超过 PR_CHASE_DAYS 天就算催办到期
@@ -261,11 +261,11 @@ export function stats(l: Table, day: string, outputsSince = "", prStatus: Map<st
 		const task = t.name;
 		if (task !== GENERAL && isDone(t.status)) {
 			shut++;
-			if (needsReview(t.status) && t.closedAt && localDay(t.closedAt) === day) closedToday.push(t);
+			if (isFinished(t.status) && t.closedAt && localDay(t.closedAt) === day) closedToday.push(t);
 			const asks = taskAsks(l, task).length;
 			let items = 0;
 			for (const i of l.items.get(task)?.values() ?? []) if (!isClosedKind(itemKind(i))) items++;
-			if (asks || items) odd.push({ task, text: `${needsReview(t.status) ? "已记完成" : "任务已关闭"}，但还有 ${asks} 个提问、${items} 个事项没关` });
+			if (asks || items) odd.push({ task, text: `${isFinished(t.status) ? "已记完成" : "任务已关闭"}，但还有 ${asks} 个提问、${items} 个事项没关` });
 			if (lacksOutput(t, outputsSince)) odd.push({ task, text: "已记完成，还没登记正式产出" });
 		} else if (liveNames.has(task) && task !== GENERAL) {
 			const missed = l.unrecorded.get(task);

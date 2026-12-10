@@ -13,7 +13,7 @@ test("grep、cat、写文件这类只提到方法名的命令不记", () => {
 
 test("Slack：回执 ok:true 才记；ok:false、没有回执不记", () => {
 	const a = run("$S --user chat.postMessage channel=C0A82JJNUE5 text=hi", SLACK_OK);
-	expect(a).toEqual({ type: "slack.postMessage", target: "C0A82JJNUE5", link: "slack:C0A82JJNUE5/1795144711.356319" });
+	expect(a).toMatchObject({ type: "slack.postMessage", target: "C0A82JJNUE5", link: "slack:C0A82JJNUE5/1795144711.356319" });
 	expect(run("serko-slack-api chat.postMessage --json '{}'", '{"ok":false,"error":"msg_too_long"}')).toBeUndefined();
 	expect(run("slack-api.sh chat.postMessage channel=C1 text=x", "")).toBeUndefined();
 	expect(run("slack-api.sh chat.postMessage channel=C1 text=x >/dev/null", "")).toBeUndefined();

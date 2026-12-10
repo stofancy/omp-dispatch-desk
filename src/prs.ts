@@ -4,7 +4,7 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { PR_STATE } from "./paths";
-import { type Output, type Table, needsReview, stateOf } from "./table";
+import { type Output, type Table, isFinished, stateOf } from "./table";
 
 export interface PrRef { key: string; url: string; kind: "github" | "ado"; repo: string; number: number; org?: string; project?: string }
 export interface TaskPr extends PrRef { from: string[] } // 在哪儿挂着：事项号、watch、产出
@@ -148,7 +148,7 @@ export function prBlocker(name: string, status: string, pending: Pending[], now 
 				: "state unreadable";
 		return `${pr.url} (${what}; attached via ${pr.from.join(", ")})`;
 	}).join("; ");
-	const next = needsReview(status)
+	const next = isFinished(status)
 		? "Keep chasing them until they are merged or closed: an item in state 等别人 with waiting_who and chase."
 		: "Do not decide yourself what happens to these PRs. Register a question for the operator with tasktable_ask, one per PR, naming this task and the PR, with concrete options for that PR, for example: close it; move it to another open task (name the task and the item); move it to 日常 as an item in state 等别人 with a chase date. Act on the operator's answer, then close the task.";
 	return `${name} cannot close as ${status}: these PRs are not merged or closed yet: ${list}. A task stays open until its PRs are merged or closed, including PRs deliberately left unmerged. ${next}`;

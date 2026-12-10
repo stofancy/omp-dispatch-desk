@@ -12,6 +12,8 @@ import { type Sources, type Target, type WatchPlan, matchTask, observed, targetO
 import { type ItemHold, type Kind, ballOf, holdOfItem, holdOfTask, isClosedKind, itemIdle, kindOf, lacksOutput, liveTasks, stats, taskIdle } from "../src/derive";
 import { buildCostOverview } from "../src/cost";
 import { readPrStatus } from "../src/prs";
+import { pendingList } from "../src/pending";
+import { statusOf } from "../src/panel";
 
 export { type Kind, isClosedKind, kindOf } from "../src/derive";
 
@@ -149,7 +151,7 @@ type Rounds = [number, number];
 type Segment = [string, Kind];
 export interface BoardItem {
 	id: string; title: string; status: string; state?: string; kind: Kind; waitingOn: string; next?: string; chase?: string; pr?: string; source?: string; artifacts: Artifact[]; by?: string; updated: string; review?: Review;
-	segs: Segment[]; after: string[]; who: string[]; rounds: Rounds; hold: ItemHold; idle: boolean;
+	segs: Segment[]; after: string[]; who: string[]; rounds: Rounds; hold: ItemHold; idle: boolean; pend?: BoardPend;
 }
 interface BoardOutput extends Output { path?: string; url?: string }
 interface BoardLink extends Artifact { item: string }
@@ -165,7 +167,7 @@ export interface BoardTask {
 	files: BoardFile[]; links: BoardLink[]; closed: boolean; daily: boolean; unrecorded?: { at: string; agent: string; handback: string };
 	live: boolean; ball: "you" | "us" | "them" | "none"; mine: { asks: number[]; items: string[]; n: number }; born: string; closedAt?: string; reopens: number; rounds: Rounds;
 	outputs: BoardOutput[]; lacksOutput: boolean; after: string[]; hold: string[]; idle: boolean; proc: ProcessArtifact[];
-	gate: { asks: number[]; items: string[]; outputs: number; review: "" | "task" | "items"; reopened: boolean };
+	gate: { asks: number[]; items: string[]; outputs: number };
 }
 // 事项的产物：artifacts 字段挂的，加上旧事项 source、next 里写到的数据目录文件（兼容旧写法，和挂的合成同一份，不另开入口）。
 // path 有值 = 看板能打开的任务材料；url = 外链；都没有 = 只显示原文（文件已不在或不在任务材料里）
@@ -213,7 +215,8 @@ function processArtifacts(files: BoardFile[], links: BoardLink[], formal: Set<st
 }
 
 // 已关闭的也保留答复和对应事项；by=operator 表示由用户作答。
-export interface BoardAsk extends Ask { state: "open" | "closed"; itemTitle?: string; closed?: string; outcome?: string; by?: string; detail?: string }
+export interface BoardPend { status: string; path?: string; title: string }
+export interface BoardAsk extends Ask { pend?: BoardPend; state: "open" | "closed"; itemTitle?: string; closed?: string; outcome?: string; by?: string; detail?: string }
 const RECENT_ASKS = 8;
 
 function parse(lines: string[]): Ev[] {
@@ -264,10 +267,14 @@ export function buildBoard(lines: string[], day: string = today(), outputsSince 
 		}
 	}
 	const allAsks = [...askLog.values()].sort((a, b) => b.n - a.n);
+	// 待定的每一件和面板、常驻区是同一个对象：问题取自汇报开头的「要你定」块，带核对或放行状态和汇报文件
+	const pends = new Map(pendingList(l).map(p => [p.key, { status: statusOf(p), title: p.title, ...(p.path ? { path: p.path } : {}) }]));
 	const asksByTask = new Map<string, BoardAsk[]>();
 	for (const a of allAsks) {
 		const it = a.item ? l.items.get(a.line)?.get(a.item) : undefined;
 		if (it) a.itemTitle = it.title;
+		const pend = a.state === "open" ? pends.get(`#${a.n}`) : undefined;
+		if (pend) a.pend = pend;
 		const origin = askOrigins.get(a.n)!;
 		a.detail = askDetail(a.line, a.n) ?? (origin !== a.line ? askDetail(origin, a.n) : undefined);
 		let asks = asksByTask.get(a.line);
@@ -334,6 +341,7 @@ export function buildBoard(lines: string[], day: string = today(), outputsSince 
 				next: i.next, chase: i.chase, pr: i.pr, source: i.source, by: i.by, updated: i.updated, review: i.review,
 				segs: itemSegments(history[i.id]), after: i.after ?? [], who: i.waiting_who ?? [], rounds: itemRounds.get(i.id) ?? [0, 0],
 				hold: holdOfItem(l, name, i), idle: itemIdle(l, name, i),
+				...(pends.has(`${name}/${i.id}`) ? { pend: pends.get(`${name}/${i.id}`) } : {}),
 			});
 		}
 		const itemById = new Map(items.map(i => [i.id, i]));

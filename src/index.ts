@@ -6,11 +6,11 @@
 // - 每次请求末尾附规则（不写进会话历史，压缩丢不掉）：主会话收调度规则、常设约束和任务表摘要；任务的负责 agent 收常设约束、负责 agent 的规矩和任务卡；任务的审查者收常设约束、审查规则和任务卡；其他子代理只收常设约束。插件自带的规则和代码一起在进程启动时读，用户自己的规则文件每次现读。
 // - 外部消息：会话外的程序写进 inbox/new；每 5 秒认领一次，按任务登记的「要盯的外部输入」归到任务，合成一条消息叫醒主会话，由它交给负责 agent。
 // - 按层定模型：派出任务的负责 agent 时由程序指定模型（默认跟主会话一样）；它再派的帮手照 omp 自己的配置。
-// - 审查：任务要记成「完成」，任务表里得先有主会话另派的审查者记下的「通过」；事项记完成不拦，审不审由主会话按大小定。审查者在跑时，提醒负责 agent 先别把这份结果往外发。 挂着的 PR（watch、产出、事项的 pr/source/产物）没合并也没关时，完成、取消、不归我们都不收，有意不合的也不豁免；PR 轮询把每个 PR 的状态记进 state/pr.json，任务关了挂着的未合并 PR 照样轮询。
+// - 审查：主会话另派的审查者把结论记进任务表，只显示，不拦记完成。任务记完成只看机械条件：提问关了、事项关了、有正式产出。审查者在跑时，提醒负责 agent 先别把这份结果往外发。 挂着的 PR（watch、产出、事项的 pr/source/产物）没合并也没关时，完成、取消、不归我们都不收，有意不合的也不豁免；PR 轮询把每个 PR 的状态记进 state/pr.json，任务关了挂着的未合并 PR 照样轮询。
 // - 提问：登记提问时要写查过哪里，程序把这个任务已有的决定列给模型看。用户纠正后提议的规则也登记成提问。
 // - 看得见：每条回复上方画一行标头（回答、交出、交回、审查结果…），输入框上方固定显示等用户定的事、在跑的负责 agent、接收程序的故障、插件已更新待重启；状态栏数着接收程序拦下的无关消息。
 // - 不傻等：子代理写好了却被 omp 压着的交回由程序送达；子代理久未交回时叫醒主会话去看。
-// 远端写入自动记到任务表；给人看的视图里配上它之前用户最近的决定。除了审查那一条和挂着未合并 PR 的任务不许结束，不拦截任何操作。
+// 远端写入自动记到任务表；给人看的视图里配上它之前用户最近的决定。除了任务记完成的机械条件和挂着未合并 PR 的任务不许结束，不拦截任何操作。
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -26,10 +26,12 @@ import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow, readReviewing } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, logError, needsReview, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
+import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, isReviewerName, ownerOfReviewer, reviewStall, reviewerNameHint, logError, isFinished, openTasks, readTable, stateOf, takeover, taskOfAgent, taskOfReviewer, today, writeAtomic } from "./table";
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
-import { decidedFor, dueReports, handoff, readReport, renderViews, reportMessage, since, snapshot, taskCard } from "./views";
+import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
+import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, mouseAction, keyAction, keyLabel, paintPanel } from "./panel";
+import { BLOCK_FORMAT, askFile, decisionVersion, idsOf, receiptIds, pendingList, blockOf, decidedError, dueNotices, isOutbound, reconcile, readReport, writeAskFile } from "./pending";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
 
@@ -56,11 +58,14 @@ interface Ctx extends HarnessHost {
 		setStatus?(key: string, text: string | undefined): void;
 		setWidget?(key: string, lines: string[] | undefined, options?: { placement: "aboveEditor" | "belowEditor" }): void;
 		rerenderMessage?(timestamp: number): void;
+		custom?(factory: (tui: unknown, theme: unknown, keys: unknown, done: (v: unknown) => void) => unknown, options?: Record<string, unknown>): Promise<unknown>;
+		input?(title: string, placeholder?: string): Promise<string | undefined>;
+		editor?(title: string, prefill?: string): Promise<string | undefined>;
 	};
 }
-interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[] }
+interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; contract?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[] }
 const NEXT_MAX = 120; // 下一步只写一步；历史和证据放 source
-interface AskParams { action: "open" | "close" | "decide" | "move"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string }
+interface AskParams { action: "open" | "close" | "decide" | "move" | "send"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string; report?: string; to?: string; as?: string; check?: "pass" | "unfixed" | "none" | "dictated"; unfixed?: number; changes?: string; class?: string }
 // 登记提问缺了结构化字段：返回拒收原因（给模型看，英文），齐了返回 undefined
 export function askMissing(p: { background?: string; options?: AskOption[]; recommend?: string; why?: string }): string | undefined {
 	const gaps: string[] = [];
@@ -76,7 +81,7 @@ export function askMissing(p: { background?: string; options?: AskOption[]; reco
 // 不是用户发话引起的回合附在末尾：要用户定的事由程序画成卡片，模型不用在回复里复述
 export const WAKE_NOTE =
 	"<dispatch-desk-turn>本回合不是用户发话引起的：只记账、只输出一行。This turn was not started by the operator. Record what changed in the task table (open questions with tasktable_ask; they appear as cards above the operator's input box) and reply with a single line. Do not restate open questions or progress the operator is not waiting for.</dispatch-desk-turn>";
-interface ReviewParams { task: string; item?: string; verdict: "pass" | "fail"; evidence: string; findings?: string }
+interface ReviewParams { task: string; item?: string; verdict: "pass" | "fail"; evidence: string; findings?: string}
 interface TaskParams { task: string; agent?: string; title?: string; goal?: string; done_when?: string; report?: string; watch_add?: string[]; watch_remove?: string[]; output_add?: Output[]; output_remove?: string[]; after_add?: string[]; after_remove?: string[]; status?: string }
 type Input = Record<string, unknown>;
 
@@ -254,15 +259,20 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	};
 	const showStatus = (ctx: Ctx) => ctx.ui.setStatus?.(STATUS_KEY, isOn(session) ? status(ctx) : undefined);
 
-	// ---------- 审查通过的汇报：程序把汇报文件开头原样贴进主会话，主会话不改写 ----------
+	// ---------- 汇报和外发：登记了汇报就在会话里报一行（标未核对，核对结果到了再补一行），汇报本身不贴；没放行就发出的外发马上报 ----------
 	const deliverReports = () => {
 		const s = session;
 		if (!s || !isOn(s)) return;
 		const l = readTable();
 		if (l.lastInputSid && l.lastInputSid !== s && isOn(l.lastInputSid)) return; // 和外部消息一样：只交给最近发话的会话
-		for (const r of dueReports(l)) {
-			record({ sid: s, kind: "report_shown", line: r.task, ...(r.item ? { item: r.item } : {}), review_at: r.at });
-			pi.sendMessage({ customType: "dispatch-desk-report", content: reportMessage(r), display: true, attribution: "agent" }, { deliverAs: "nextTurn", triggerTurn: true });
+		if (!l.noticeFrom) {
+			record({ sid: s, kind: "notice", key: "start", hash: "" }); // 从现在起报；之前登记的汇报不补报
+			return;
+		}
+		for (const n of dueNotices(l)) {
+			// 先送再记：送出去了才算报过
+			pi.sendMessage({ customType: "dispatch-desk-report", content: `${n.row}\n${n.model}`, display: true, attribution: "agent" }, { deliverAs: n.urgent ? "steer" : "nextTurn", triggerTurn: true });
+			record({ sid: s, kind: "notice", key: n.key, hash: n.hash });
 		}
 	};
 
@@ -503,12 +513,112 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		if (!answers.length || leftover || new Set(numbers).size !== numbers.length || numbers.some(n => !l.asks.has(n))) return;
 		for (const m of answers) {
 			const ask = l.asks.get(Number(m[1]));
-			if (!ask) continue;
-			record({ sid: session ?? "", kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${m[2]}`, n: ask.n });
-			record({ sid: session ?? "", kind: "ask_close", line: ask.line, n: ask.n, outcome: m[2], by: "operator" });
-			applyWatchApproval(ask, m[2], session ?? "");
+			if (ask) decideAsk(ask, m[2]);
 		}
 	};
+	// 用户拍板（编号短答或面板里点选项）：记决定和拍的是哪一版，关掉提问
+	const decideAsk = (ask: Ask, answer: string) => {
+		const sid = session ?? "";
+		record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer) });
+		record({ sid, kind: "ask_close", line: ask.line, n: ask.n, outcome: answer, by: "operator" });
+		applyWatchApproval(ask, answer, sid);
+	};
+	// ---------- 待定面板：Alt+J 或 /待定；主会话在跑也能开 ----------
+	const openPanel = async (ctx: Ctx) => {
+		if (!isMain(ctx) || !on(ctx)) return ctx.ui.notify("调度器模式没开：先 /调度", "warning");
+		if (!ctx.ui.custom) return ctx.ui.notify("这个 omp 版本不支持自定义面板", "warning");
+		const { jsx, signal } = (await import("@oh-my-pi/pi-tui")) as unknown as { jsx(type: string, props: Record<string, unknown>): unknown; signal<T>(v: T): { (): T; update(f: (v: T) => T): void } };
+		const tick = signal(0);
+		let st: PanelState = { sel: 0, scroll: 0, full: false };
+		let painted: Painted | undefined;
+		let items = pendingList(readTable());
+		const seenAt = Date.now();
+		// 只在用户自己选到某件（打开时的第一件、按键或点击换到它）时记已读；拍完板自动落到下一件不算看过
+		const markRead = () => {
+			const p = items[st.sel];
+			const r = p?.path ? readReport(p.path) : undefined;
+			if (p?.path && r && readTable().reportsRead.get(p.path) !== r.hash) record({ sid: session ?? "", kind: "report_read", line: p.task, path: p.path, hash: r.hash });
+		};
+		if (countsAsRead("open", 0, 0)) markRead();
+		for (;;) {
+			const act = (await ctx.ui.custom((tui, _theme, _keys, done) => {
+				// canvas 按信号重画：paint 里读 tick，状态变了就加一；有 requestRender 也一起调
+				const redraw = () => {
+					tick.update(n => n + 1);
+					(tui as { requestRender?(): void } | undefined)?.requestRender?.();
+				};
+				const height = () => (st.full ? (process.stdout.rows ?? 40) - 3 : Math.min(24, Math.max(12, Math.floor((process.stdout.rows ?? 40) * 0.6))));
+				const apply = (r: ReturnType<typeof keyAction> | Hit) => {
+					if (!r) return false;
+					const before = st.sel;
+					if ("t" in r) {
+						if (r.t === "sel") st = { ...st, sel: r.i, scroll: 0 };
+						else return done(r), true; // 全屏切换和各种动作都交给外层：全屏要换打开方式重开
+					} else st = { ...st, ...r };
+					if (painted) st.scroll = Math.min(st.scroll, painted.maxScroll);
+					if (countsAsRead("user", before, st.sel)) markRead();
+					redraw();
+					return true;
+				};
+				return jsx("canvas", {
+					paint: (w: number) => {
+						tick();
+						const fresh = readTable().lastReply;
+						const extra = fresh && Date.parse(fresh) > seenAt ? "会话有新回复" : "";
+						painted = paintPanel(items, st, w, height(), extra);
+						return painted.lines;
+					},
+					onKey: (k: { id?: string } | string) => apply(keyAction(typeof k === "string" ? k : (k?.id ?? ""), items, st, Math.max(1, height() - 6))),
+					onMouse: (e: { row: number; col: number; button?: string; action?: string }) => {
+						return apply(mouseAction(e, painted, st.scroll) as Hit);
+					},
+				});
+			}, st.full ? { fullscreen: true, mouse: "click" } : { overlay: true, mouse: "click" })) as PanelAction | undefined;
+			if (!act || act.t === "close") return;
+			if (act.t === "full") {
+				st = { ...st, full: !st.full };
+				continue;
+			}
+			const p = items[st.sel];
+			if (!p) return;
+			const l = readTable();
+			// 面板开着时这件可能已被答掉或撤回：按现在的任务表再确认一次，不在了就不记账
+			const target = actionTarget(l, p);
+			if (!target) {
+				ctx.ui.notify(`${keyLabel(p)} 已经处理或撤回了，这次没记`, "warning");
+				items = pendingList(l);
+				st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+				if (!items.length) return;
+				continue;
+			}
+			const ask = target.ask;
+			if (act.t === "open") {
+				const text = p.path ? readReport(p.path)?.text : undefined;
+				if (text !== undefined) await ctx.ui.editor?.(`${p.task} 的汇报（只读，改了不保存）`, text);
+			} else if (act.t === "pick" && ask) {
+				decideAsk(ask, act.option);
+				tellMain(`${keyLabel(p)} ${p.task} · ${p.title} → ${act.option}`);
+			} else if ((act.t === "pick" || act.t === "done") && p.n === undefined) {
+				// 事项上的「要你定」或「要你做」：没有提问编号，记成对这个事项的决定
+				const answer = act.t === "done" ? "做完了" : act.option;
+				const { block } = blockOf(p.path);
+				record({ sid: session ?? "", kind: "decision", line: p.task, date: today(), text: `${p.title} → ${answer}`, item: p.item, by: "operator", ...(block && p.path ? { report: p.path, block_hash: block.hash, body_hash: block.bodyHash } : {}) });
+				tellMain(`${keyLabel(p)} ${p.task} · ${p.title} → ${answer}`);
+			} else if (act.t === "text") {
+				const text = (await ctx.ui.input?.(`回 ${keyLabel(p)} ${p.title}`, "你的话原样转给主会话"))?.trim();
+				if (text) pi.sendUserMessage(`${p.n !== undefined ? `${p.n} ` : `${p.task}/${p.item} `}${text}`, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+			}
+			items = pendingList(readTable());
+			st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+			if (!items.length) return ctx.ui.notify("等你的事都处理完了", "info");
+		}
+	};
+	// 面板里拍了板：主会话下一轮知道，由它转告负责 agent
+	const tellMain = (line: string) =>
+		pi.sendMessage({ customType: "dispatch-desk-report", content: `✅ 你在面板里拍了板：${line}\n[PANEL DECISION] The operator decided this in the pending panel; it is already recorded. Pass it to the task's owner agent (write agent://<owner>) and do not ask again.`, display: true, attribution: "agent" }, { deliverAs: "nextTurn", triggerTurn: true });
+	(pi as unknown as { registerShortcut?(key: string, o: { description: string; handler(ctx: Ctx): unknown }): void }).registerShortcut?.("alt+j", { description: "打开待定面板（等你定、等你做、待放行的外发）", handler: ctx => openPanel(ctx) });
+	pi.registerCommand("待定", { description: "打开待定面板（同 Alt+J）", handler: async (_a: string, ctx: Ctx) => openPanel(ctx) });
+
 	pi.on("input", async (e: { text?: string }, ctx: Ctx) => {
 		if (isMain(ctx) && on(ctx)) await recordInput(String(e.text ?? ""), ctx);
 	});
@@ -646,6 +756,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					reason: `agent://${task.agent} already owns ${task.name} and its session is on disk (parked after idling or an omp restart). Do not spawn a new owner: write agent://${task.agent} with your message instead; that revives it with its full history.`,
 				};
 		}
+		if (!task) {
+			const rt = taskOfReviewer(l, e.spawnKey);
+			const stall = rt ? reviewStall(l, rt.name) : undefined;
+			if (stall) return { block: true, reason: stall };
+		}
 		if (!task && !taskOfReviewer(l, e.spawnKey)) return;
 		// 放行的新负责 agent（同名、原会话文件不在；或带 -N 后缀）：任务已有历史就带交接包，直到它第一次记任务表
 		if (task && (l.items.get(task.name)?.size || l.actions.some(a => a.line === task.name) || l.decisions.some(d => d.line === task.name))) setFresh(ctx, e.spawnKey, true);
@@ -704,11 +819,20 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		const s = sessionOf(ctx);
 		if (!call || !s || !e.toolCallId) return;
 		pending.delete(e.toolCallId);
-		const actions = receiptsOf(call.toolName, call.args, resultText(e.result), !!e.isError);
+		const out = resultText(e.result);
+		const actions = receiptsOf(call.toolName, call.args, out, !!e.isError);
 		if (!actions.length) return; // 没有对方回的成功回执就不记
 		const by = isMain(ctx) ? "main" : (ctx.agent?.id ?? "subagent");
 		const line = by === "main" ? undefined : taskOfAgent(readTable(), by.split(".")[0])?.name;
-		for (const action of actions) record({ sid: s, kind: "action", line, ...action, by });
+		for (const { reply, ...action } of actions) {
+			record({ sid: s, kind: "action", line, ...action, by });
+			if (!isOutbound(action)) continue;
+			// 外发对账：只用对方系统回来的标识（频道、线程、链接、工单键），不解析命令文字。只报，不拦
+			const r = reconcile(readTable(), line ?? GENERAL, receiptIds({ ...action, reply }));
+			if (r.kind === "matched") record({ sid: s, kind: "matched", line, n: r.n, link: action.link });
+			else if (r.kind === "unreleased") record({ sid: s, kind: "unreleased", line, n: r.n, ...action, by });
+			else if (r.kind === "unmatched") record({ sid: s, kind: "unmatched", line, ...action, by });
+		}
 	});
 
 	// ---------- 任务表工具（调度器模式关着时报错） ----------
@@ -754,7 +878,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		name: "tasktable_task",
 		label: "Task table task",
 		description:
-			"Create or update a task: its owner agent, goal, completion criteria, watched inputs, formal outputs and dependencies. Only the fields you pass are changed. A new task needs agent and done_when; after creating it, spawn the owner with the task tool using exactly that agent name, so agent://<name> is this task's owner. Watched Slack, Feishu and PR links are read by the receivers, and new activity there is routed to this task; the result of this call says which of the entries you added no receiver can observe. To set status to 完成, answer or close all open questions, close all items, register at least one formal output, and have a passing task review or passing reviews of all completed items. Before setting status to 取消 or 不归我们, close or move unanswered questions with tasktable_ask; items, outputs and reviews do not block cancellation. Any of 完成, 取消 and 不归我们 is refused while a PR attached to the task (in watch, outputs, or an item's pr/source/artifacts, except items marked 不归我们) is not yet merged or closed; there is no exemption for PRs deliberately left unmerged. Formal outputs can still be registered after closing the task.",
+			"Create or update a task: its owner agent, goal, completion criteria, watched inputs, formal outputs and dependencies. Only the fields you pass are changed. A new task needs agent and done_when; after creating it, spawn the owner with the task tool using exactly that agent name, so agent://<name> is this task's owner. Watched Slack, Feishu and PR links are read by the receivers, and new activity there is routed to this task; the result of this call says which of the entries you added no receiver can observe. To set status to 完成, answer or close all open questions, close all items, register at least one formal output. Reviews are not a condition: whether a result was checked is shown on the board, not enforced. Before setting status to 取消 or 不归我们, close or move unanswered questions with tasktable_ask; items, outputs and reviews do not block cancellation. Any of 完成, 取消 and 不归我们 is refused while a PR attached to the task (in watch, outputs, or an item's pr/source/artifacts, except items marked 不归我们) is not yet merged or closed; there is no exemption for PRs deliberately left unmerged. Formal outputs can still be registered after closing the task.",
 		parameters: z.object({
 			task: z.string().describe("Task name, e.g. a ticket key like PROJ-123 or a short name."),
 			agent: z.string().optional().describe("Owner agent name, CamelCase ASCII (e.g. Proj123); unique among open tasks."),
@@ -792,7 +916,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				if (kind === "结论" && ref !== undefined) throw new Error("output_add kind 结论 does not take ref; put the conclusion in title");
 			}
 			if (p.status && isDone(p.status)) {
-				const blocker = needsReview(p.status)
+				const blocker = isFinished(p.status)
 					? doneBlocker(l, task, agent, p.done_when, { add: p.output_add, remove: p.output_remove })
 					: closeBlocker(l, task);
 				if (blocker) throw new Error(blocker);
@@ -810,7 +934,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				if (prBlock) throw new Error(prBlock);
 				// 等待 gh / az 期间另一会话可能追加了事项、提问或新 PR：写入前重读任务表再核一次
 				const l2 = readTable();
-				const recheck = needsReview(p.status)
+				const recheck = isFinished(p.status)
 					? doneBlocker(l2, task, p.agent ?? l2.tasks.get(task)?.agent, p.done_when, { add: p.output_add, remove: p.output_remove })
 					: closeBlocker(l2, task);
 				if (recheck) throw new Error(recheck);
@@ -867,6 +991,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			pr: z.string().optional().describe("PR link once one exists."),
 			source: z.string().optional().describe("Evidence link or place."),
 			report: z.string().optional().describe("The report file for this item, written for the reader named in the task's intent (absolute path, or a path under the data dir such as lines/<task>/reports/T3.md). Once this item's review passes, the program posts its first lines to the operator verbatim; nobody rewrites it."),
+			contract: z.string().optional().describe("The item's contract: what the reviewer judges it against (concrete checks and acceptance). It is shown on the task card and the review brief judges only against it; findings outside it are improvements, not blockers."),
 			artifacts_add: z.array(z.string()).optional().describe("Deliverables of this item to attach: files (absolute path or path under the data dir, normally <data_dir>/lines/<task>/...) or links. The board lists them on the item and on the task's artifacts page so the operator can open them; attach every deliverable here, not only in next or source."),
 			artifacts_remove: z.array(z.string()).optional().describe("Artifacts to detach (exactly as attached)."),
 			after_add: z.array(z.string()).optional().describe("Items that strictly block this item (hard dependencies only): T6 in the same task, or TaskName/T6 in another task."),
@@ -879,6 +1004,15 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const l = readTable();
 			const { error, ...fix } = checkItemState(p, l.items.get(line)?.get(p.id));
 			if (error) throw new Error(error);
+			const was = l.items.get(line)?.get(p.id);
+			if (stateOf(fix.status ?? p.status ?? was?.status ?? "", fix.state ?? p.state ?? (p.status === undefined ? was?.state : undefined)) === "等你") {
+				// 等你 = 要用户定或动手：汇报文件开头要有「要你定」或「要你做」块，卡片只显示块里的问题
+				const report = p.report ?? was?.report;
+				const { block, error: bad } = blockOf(report);
+				if (!block) throw new Error(`state 等你 needs a report file whose head says what the operator must decide or do: ${bad}.\n${BLOCK_FORMAT}`);
+				const again = block.kind === "decide" ? decidedError(l, block) : undefined;
+				if (again) throw new Error(again);
+			}
 			if (p.after_add?.length) {
 				const error = afterError(l, line, p.id, p.after_add);
 				if (error) throw new Error(error);
@@ -897,13 +1031,38 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		},
 	};
 
+	// 发件箱：登记终稿（程序算哈希）、发到哪、以谁的名义、事实核对结果；登记成一个提问，用户答「N 放行」才算放行
+	const registerSend = (p: AskParams, s: string, line: string, before: Table, item: string | undefined, ctx: Ctx) => {
+		const path = p.report?.trim();
+		const gaps = [!path && "report (the final draft file)", !p.to?.trim() && "to", !p.as?.trim() && "as", !p.check && "check"].filter(Boolean);
+		if (gaps.length) throw new Error(`send refused, missing: ${gaps.join(", ")}`);
+		if (!idsOf(p.to!).size) throw new Error("send refused: to has no identifier the program can match a receipt against. Give the Slack channel ID (C0123ABC) or thread link, the PR/page URL, or the ticket key (CNP-123)");
+		const draft = readReport(path as string);
+		if (!draft) throw new Error(`cannot read ${path}`);
+		if (p.check === "unfixed" && !(p.unfixed && p.unfixed > 0)) throw new Error("check=unfixed needs unfixed (how many defects are left)");
+		if (p.check !== "dictated" && p.check !== "none" && !p.changes?.trim()) throw new Error("changes is required: one line on what you changed after the cold read (「没改」 if nothing)");
+		const blocker = askBlocker(before, line);
+		if (blocker) throw new Error(blocker);
+		// 同一份终稿已经登记、还没发：不重复登记
+		for (const [n, x] of before.sends) if (!before.sent.has(n) && x.send.path === path && x.send.hash === draft.hash) return { content: [{ type: "text", text: `already in the outbox as ${n}` }] };
+		const n = before.lastAsk + 1;
+		const send = { to: p.to!.trim(), as: p.as!.trim(), path: path as string, hash: draft.hash, check: p.check!, ...(p.unfixed ? { unfixed: p.unfixed } : {}), ...(p.changes?.trim() ? { changes: p.changes.trim() } : {}), ...(p.class?.trim() ? { class: p.class.trim() } : {}) };
+		const options = [
+			{ option: "放行", consequence: "按这一版终稿发出；终稿再改要重新放行" },
+			...(send.class ? [{ option: "整类放行", consequence: `以后「${send.class}」这一类不再逐条等你放行` }] : []),
+			{ option: "不发", consequence: "不发，负责 agent 按你的话改或作罢" },
+		];
+		record({ sid: s, kind: "ask", line, n, text: p.text?.trim() || `发给 ${send.to}（以 ${send.as} 的名义）`, options, recommend: "放行", why: "终稿和核对结果见卡片", report: send.path, send, ...(item ? { item } : {}) }, ctx);
+		return { content: [{ type: "text", text: `outbox number ${n}. Do not send until the operator releases ${n}; the program records the release against this exact draft (any edit needs a new release).` }] };
+	};
+
 	const askTool = {
 		name: "tasktable_ask",
 		label: "Task table ask",
 		description:
 			"Questions and decisions for the operator. action=open registers a question and returns its number (use that number when asking); it needs checked, background, options (each with its consequence) and recommend with why, and is refused without them. The program shows open questions as cards above the operator's input box, built from these fields, so each must make sense on its own without this conversation. It returns what is already decided for that task so you can withdraw a question that is already answered. action=move changes where an unanswered question is attached; pass n, the target task if changing it, and item if changing or clearing the attachment. Closed tasks cannot receive questions. action=close closes a question that became moot. action=decide records a decision the operator stated in prose; pass n when it answers an open question, which also closes it. Replies made only of numbered answers like '1 做 2 不做' are recorded automatically; do not record them again.",
 		parameters: z.object({
-			action: z.enum(["open", "close", "decide", "move"]),
+			action: z.enum(["open", "close", "decide", "move", "send"]),
 			task: z.string().optional().describe(`Task name; open defaults to ${GENERAL}. For move, the target task; omit to keep the current task.`),
 			item: z.string().optional().describe("open or move: id of the item in the target task that this question is about (e.g. T10), so the board counts them as one. For move, use an empty string to clear the item or omit it to keep the current item id."),
 			text: z.string().optional().describe("open: the question, answerable in 1-2 words. decide: the decision in the operator's terms."),
@@ -914,6 +1073,13 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			why: z.string().optional().describe("open: why you recommend it, one sentence."),
 			n: z.number().optional().describe("close or move: number of an open question. decide: the question this decision answers, if any."),
 			outcome: z.string().optional().describe("close: answer or why it is moot."),
+			report: z.string().optional().describe("open: a report file that already opens with the 「要你定」 block (then options/recommend/why come from the block). send: the final draft file, exactly what will be sent."),
+			to: z.string().optional().describe("send: where it goes, with its exact identifier: Slack channel ID (e.g. C0123ABC) or thread link, PR URL, ticket key, page ID. The program matches the identifiers the remote system returns (Slack channel/thread, returned links, ticket key) against it: a send matching this item before release is reported as unreleased; a receipt with no matching identifier is listed as 「没法自动对账」 for the operator to check."),
+			as: z.string().optional().describe("send: whose name it goes out under (the operator, a bot, ...)."),
+			check: z.enum(["pass", "unfixed", "none", "dictated"]).optional().describe("send: the one cold-read fact check of the final draft: pass = no defects left; unfixed = defects you did not fix (give unfixed); none = not done; dictated = the operator dictated the text himself, no check needed."),
+			unfixed: z.number().optional().describe("send with check=unfixed: how many defects are left unfixed (list them in the draft file's notes)."),
+			changes: z.string().optional().describe("send: what you changed after the cold read, one line."),
+			class: z.string().optional().describe("send: a recurring kind of message (e.g. daily summary) the operator may release as a whole class."),
 		}),
 		async execute(_id: string, p: AskParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);
@@ -941,14 +1107,24 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				record({ sid: s, kind: "ask_move", line, n: p.n, ...(item === undefined ? {} : { item }) }, ctx);
 				return { content: [{ type: "text", text: `moved question ${p.n} to ${line}${item ? `/${item}` : ""}` }] };
 			}
+			if (p.action === "send") return registerSend(p, s, line, before, item, ctx);
 			if (!p.text) throw new Error("text is required");
 			if (p.action === "open") {
 				if (!p.checked?.trim()) throw new Error(`checked is required: say where you looked for an existing answer and what you found.\n${decidedFor(before, line, 0)}`);
-				const missing = askMissing(p);
-				if (missing) throw new Error(missing);
 				const n = before.lastAsk + 1;
-				const options = (p.options ?? []).map(o => ({ option: o.option.trim(), consequence: o.consequence.trim() }));
-				record({ sid: s, kind: "ask", line, n, text: p.text, checked: p.checked, background: p.background?.trim(), options, recommend: p.recommend?.trim(), why: p.why?.trim(), ...(item ? { item } : {}) }, ctx);
+				// 卡片和面板只从汇报文件开头的「要你定」块读：给了现成的汇报就校验它，只给了字段就由程序写成 lines/<任务>/asks/<编号>.md
+				let report = p.report?.trim();
+				if (!report) {
+					const missing = askMissing(p);
+					if (missing) throw new Error(missing);
+					report = askFile(line, n);
+					writeAskFile(report, { text: p.text, background: p.background?.trim(), options: (p.options ?? []).map(o => ({ option: o.option.trim(), consequence: o.consequence.trim() })), recommend: p.recommend?.trim(), why: p.why?.trim() });
+				}
+				const { block, error: bad } = blockOf(report);
+				if (!block || block.kind !== "decide") throw new Error(`question refused: ${bad ?? "the report opens with 「要你做」; a question needs 「要你定」"}.\n${BLOCK_FORMAT}`);
+				const again = decidedError(before, block);
+				if (again) throw new Error(again);
+				record({ sid: s, kind: "ask", line, n, text: block.question, checked: p.checked, background: p.background?.trim(), options: block.options, recommend: block.recommend, why: block.why, report, ...(item ? { item } : {}) }, ctx);
 				const decided = decidedFor(readTable(), line, n);
 				let hint = "";
 				if (!item) for (const i of items?.values() ?? []) {
@@ -958,7 +1134,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				}
 				return { content: [{ type: "text", text: `question number ${n}${decided ? `\n${decided}\nIf one of these already answers it, close ${n} now (action=close) instead of asking.` : ""}${hint}` }] };
 			}
-			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }) }, ctx);
+			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }), ...(ask ? decisionVersion(ask, p.text) : {}) }, ctx);
 			if (ask) record({ sid: s, kind: "ask_close", line, n: ask.n, outcome: p.text, by: "operator" });
 			return { content: [{ type: "text", text: "decision recorded" }] };
 		},
@@ -1023,7 +1199,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		name: "tasktable_review",
 		label: "Task table review",
 		description:
-			"Record the verdict of an independent review: of one item's result (pass item) or of the task as a whole (omit item). Only the reviewer the main session spawned for that task (a subagent named <owner agent>Review) can call it; the owner, its helpers and the main session cannot. A task can be closed as 完成 only with a passing review of the task as a whole, or when all its items are closed and every completed item has its own passing review. Marking an item 完成 is not gated.",
+			"Record the verdict of an independent review: of one item's result (pass item) or of the task as a whole (omit item). Only the reviewer the main session spawned for that task (a subagent named <owner agent>Review) can call it; the owner, its helpers and the main session cannot. The verdict is shown on the board and appended to the report; it does not gate closing the task.",
 		parameters: z.object({
 			task: z.string().describe("Task name, as on the task card."),
 			item: z.string().optional().describe("Item id inside the task (e.g. T6) when you reviewed one item's result; omit when you reviewed the task against its completion criteria."),
@@ -1036,7 +1212,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const id = ctx.agent?.id ?? "";
 			const l = readTable();
 			const t = ctx.agent?.kind === "sub" ? taskOfReviewer(l, id) : undefined;
-			if (!t || t.name !== p.task.trim()) throw new Error(`only the reviewer spawned by the main session for ${p.task} (a subagent named <owner agent>Review) can record its review`);
+			if (!t || t.name !== p.task.trim()) throw new Error(ctx.agent?.kind === "sub" && l.tasks.has(p.task.trim()) && !(isReviewerName(id) && ownerOfReviewer(id) === l.tasks.get(p.task.trim())?.agent) ? reviewerNameHint(l, id, p.task.trim()) : `only the reviewer spawned by the main session for ${p.task} (a subagent named <owner agent>Review) can record its review`);
 			const item = p.item?.trim();
 			if (item && !l.items.get(t.name)?.has(item)) throw new Error(`${t.name} has no item ${item}; items: ${[...(l.items.get(t.name)?.keys() ?? [])].join(", ") || "none"}`);
 			if (!p.evidence.trim()) throw new Error("evidence is required");

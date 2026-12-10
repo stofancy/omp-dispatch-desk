@@ -149,3 +149,28 @@ test("任务卡负责 agent 和主会话同一份：带本任务决定原文，�
 	expect(owner).toContain("补写");
 });
 
+test("未送达与待核对的用户决定同时对人类任务视图、主会话任务卡、负责 agent 任务卡和摘要可见", () => {
+	const l = foldEvents([
+		ev(0, "task", "A", { agent: "TaskA", done_when: "x" }),
+		ev(1, "delivery", "A", { status: "failed", key: "#1", agent: "TaskA", label: "#1（今天上线吗）", answer: "做", error: "会话离线" }),
+		ev(2, "delivery", "A", { status: "pending", key: "#2", agent: "TaskA", label: "#2（发公告吗）", answer: "先不" }),
+	]);
+	const t = l.tasks.get("A") as Task;
+	const humanView = renderTask(l, t, []);
+	const ownerCard = taskCard(t, l, "owner");
+	const mainCard = taskCard(t, l, "main");
+	const snap = snapshot([], l);
+	for (const text of [humanView, ownerCard, mainCard]) {
+		expect(text).toContain("未送达的用户决定");
+		expect(text).toContain("#1（今天上线吗）：做");
+		expect(text).toContain("送达结果待核对的用户决定");
+		expect(text).toContain("#2（发公告吗）：先不");
+		expect(text).toContain('ack_decisions=["#1"]');
+		expect(text).toContain('ack_decisions=["#2"]');
+	}
+	expect(ownerCard.startsWith(mainCard.replace("</task-card>", ""))).toBe(true);
+	expect(snap).toContain("Operator decisions needing delivery follow-up");
+	expect(snap).toContain("[#1] (A -> agent://TaskA) delivery failed");
+	expect(snap).toContain("[#2] (A -> agent://TaskA) delivery status unknown");
+});
+

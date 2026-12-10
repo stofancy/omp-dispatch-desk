@@ -126,3 +126,46 @@ test("面板拍板前汇报被改了：reportChanged 为真，不按旧画面记
 	fs.writeFileSync(f, "v2");
 	expect(reportChanged(painted, p)).toBe(true);
 });
+
+test("打开 A 版后文件改成 B 版再滚动重绘：快照哈希和正文不被覆写，reportChanged 仍为真", async () => {
+	const fs = require("node:fs");
+	const { pendingList } = await import("./pending");
+	const dir = fs.mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "panel-scroll-drift-"));
+	const f = `${dir}/r.md`;
+	const doc = (consequence: string, body: string) => [
+		"要你定：今天上线吗",
+		`- 做 → ${consequence}`,
+		"- 不做 → 下周再发",
+		"推荐：做（窗口今天关闭）",
+		"",
+		...Array.from({ length: 18 }, (_, i) => `第 ${i + 1} 行：${body}`),
+	].join("\n");
+	fs.writeFileSync(f, doc("A 版后果", "A 版正文"));
+	const ev = (kind: string, extra: Record<string, unknown>) => JSON.stringify({ ts: "2026-12-10T01:00:00.000Z", sid: "s", kind, line: "A", ...extra });
+	const items = pendingList(foldEvents([ev("ask", { n: 6, text: "今天上线吗", report: f })]));
+	const p = items[0];
+	const first = paintPanel(items, { sel: 0, scroll: 0, full: false }, 100, 12);
+	expect(reportChanged(first, p)).toBe(false);
+	// 同名选项「做」保留，但后果和正文改成 B 版；随后滚动重绘
+	fs.writeFileSync(f, doc("B 版高风险后果", "B 版正文"));
+	const scrolled = paintPanel(items, { sel: 0, scroll: 3, full: false }, 100, 12);
+	expect(scrolled.shown).toBe(first.shown);
+	expect(scrolled.lines.join("\n")).toContain("A 版后果");
+	expect(scrolled.lines.join("\n")).not.toContain("B 版正文");
+	expect(reportChanged(scrolled, p)).toBe(true);
+});
+
+test("提问迁移 A→B 且汇报文件未改：actionTarget 核对 task/item/path 后拒收旧快照", async () => {
+	const fs = require("node:fs");
+	const { pendingList } = await import("./pending");
+	const dir = fs.mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "panel-move-"));
+	const f = `${dir}/r.md`;
+	fs.writeFileSync(f, "要你定：今天上线吗\n- 做 → 上线\n- 不做 → 延后\n推荐：做（窗口关闭）\n\n正文\n");
+	const ev = (m: number, kind: string, line: string, extra: Record<string, unknown>) =>
+		JSON.stringify({ ts: new Date(Date.UTC(2026, 11, 10, 1, m)).toISOString(), sid: "s", kind, line, ...extra });
+	const before = [ev(0, "task", "A", { agent: "OwnerA", done_when: "x" }), ev(1, "task", "B", { agent: "OwnerB", done_when: "x" }), ev(2, "ask", "A", { n: 5, text: "今天上线吗", report: f })];
+	const oldItem = pendingList(foldEvents(before))[0];
+	expect(actionTarget(foldEvents(before), oldItem)?.ask?.line).toBe("A");
+	const moved = [...before, ev(3, "ask_move", "B", { n: 5 })];
+	expect(actionTarget(foldEvents(moved), oldItem)).toBeUndefined();
+});

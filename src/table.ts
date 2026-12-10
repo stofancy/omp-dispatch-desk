@@ -58,7 +58,7 @@ export interface Table {
 	sends: Map<number, { line: string; send: Send }>; // 发件箱登记过的每一件（提问关了也留着：放行绑的那一版终稿）
 	noticeFrom?: string; // 程序从这时起在会话里报新汇报；之前登记的汇报不补报
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
-	undelivered: Map<string, Ev[]>; // 任务 → 没送到负责人的用户决定；负责 agent 本人记账后清掉
+	undelivered: Map<string, Ev[]>; // 任务 → 未送达（failed）或待核对（pending）的用户决定；按决定键追踪，收到送达回执或显式确认后按条消除
 }
 
 export const localDay = (date: string | Date) => (typeof date === "string" ? new Date(date) : date).toLocaleDateString("sv-SE");
@@ -222,6 +222,36 @@ export function moveAsk(ask: Ask, line: string, item: unknown): void {
 	}
 }
 
+// 投递记录按决定键追踪：pending（已落盘待确认回执）、failed（投递失败）、sent/ack（精确消除该条）
+const deliveryKey = (ev: Ev) => (typeof ev.key === "string" && ev.key) || (typeof ev.decision_id === "string" && ev.decision_id) || String(ev.label ?? ev.ts);
+function upsertDelivery(l: Table, line: string, ev: Ev): void {
+	const key = deliveryKey(ev);
+	const list = (l.undelivered.get(line) ?? []).filter(u => deliveryKey(u) !== key);
+	list.push({ ...ev, key, status: ev.status === "pending" ? "pending" : "failed" });
+	l.undelivered.set(line, list);
+}
+function clearDelivery(l: Table, line: string, key: string): void {
+	const cur = l.undelivered.get(line);
+	if (!cur) return;
+	const next = cur.filter(u => deliveryKey(u) !== key);
+	if (next.length) l.undelivered.set(line, next);
+	else l.undelivered.delete(line);
+}
+function canAckDelivery(l: Table, line: string, u: Ev, by: string): boolean {
+	if (!by) return true;
+	if (by === "main" || by === "operator") return true;
+	return by === String(u.agent ?? "") || by === (l.tasks.get(line)?.agent ?? "");
+}
+function ackDeliveries(l: Table, line: string, raw: unknown, by: string): void {
+	const keys = new Set(strings(raw));
+	if (!keys.size) return;
+	const cur = l.undelivered.get(line);
+	if (!cur) return;
+	const next = cur.filter(u => !(keys.has(deliveryKey(u)) && canAckDelivery(l, line, u, by)));
+	if (next.length) l.undelivered.set(line, next);
+	else l.undelivered.delete(line);
+}
+
 function fold(l: Table, ev: Ev): void {
 	const line = String(ev.line ?? "");
 	switch (ev.kind) {
@@ -243,6 +273,7 @@ function fold(l: Table, ev: Ev): void {
 			t.watch = [...new Set([...t.watch, ...strings(ev.watch_add)])].filter(w => !removed.has(w));
 			if (ev.after_add !== undefined || ev.after_remove !== undefined) t.after = changedRefs(t.after, ev.after_add, ev.after_remove);
 			if (Array.isArray(ev.output_add) || Array.isArray(ev.output_remove)) t.outputs = changedOutputs(t.outputs, { add: ev.output_add as Output[] | undefined, remove: ev.output_remove as string[] | undefined });
+			if (ev.ack_decisions !== undefined) ackDeliveries(l, line, ev.ack_decisions, String(ev.by ?? ""));
 			break;
 		}
 		case "item": {
@@ -267,7 +298,8 @@ function fold(l: Table, ev: Ev): void {
 			byTask.set(id, next);
 			// 只有负责 agent 本人（或它的帮手）记账才清掉漏记提示；主会话或别人改事项不算
 			if (String(ev.by ?? "").split(".")[0] === l.unrecorded.get(line)?.agent) l.unrecorded.delete(line);
-			if (l.undelivered.get(line)?.some(u => u.agent === String(ev.by ?? "").split(".")[0])) l.undelivered.delete(line);
+			// 未送达/待核对的决定不随任意事项更新整任务清空，只在显式 ack_decisions 中按条核销
+			if (ev.ack_decisions !== undefined) ackDeliveries(l, line, ev.ack_decisions, String(ev.by ?? ""));
 			break;
 		}
 		case "ask": {
@@ -327,7 +359,11 @@ function fold(l: Table, ev: Ev): void {
 			l.unrecorded.set(line, ev);
 			break;
 		case "undelivered":
-			l.undelivered.set(line, [...(l.undelivered.get(line) ?? []), ev]);
+			upsertDelivery(l, line, { ...ev, status: "failed" });
+			break;
+		case "delivery":
+			if (ev.status === "sent" || ev.status === "ack") clearDelivery(l, line, deliveryKey(ev));
+			else upsertDelivery(l, line, ev);
 			break;
 	}
 }

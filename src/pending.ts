@@ -111,12 +111,12 @@ export const BLOCK_FORMAT = [
 	"不做会怎样：<consequence>",
 ].join("\n");
 
-export function blockOf(path: string | undefined): { block?: Block; error?: string; text?: string } {
+export function blockOf(path: string | undefined): { block?: Block; error?: string; text?: string; hash?: string } {
 	if (!path) return { error: "no report file registered" };
 	const r = readReport(path);
 	if (!r) return { error: `report file ${path} cannot be read` };
 	const b = parseBlock(r.text);
-	return "error" in b ? { error: b.error, text: r.text } : { block: b, text: r.text };
+	return "error" in b ? { error: b.error, text: r.text, hash: r.hash } : { block: b, text: r.text, hash: r.hash };
 }
 
 // 主会话用字段登记的提问：程序替它生成汇报文件（lines/<任务>/asks/<编号>.md），每次覆盖写（登记被拒后同一编号再登记，不会读到旧的）。
@@ -138,12 +138,18 @@ export function decidedError(l: Table, block: Block): string | undefined {
 	return `this exact 「要你定」 block was already decided${d.n ? ` as question ${d.n}` : ""} on ${d.ts.slice(0, 10)} (${d.text}). To ask something new, change the 「要你定」 block in the report.`;
 }
 
+export interface VerifiedVersion { report?: string; blockHash?: string; bodyHash?: string }
+
 // 拍板记下拍的是哪一版：「要你定」块的哈希和正文哈希；发件箱的「放行」记终稿哈希，「整类放行」记类别
-export function decisionVersion(ask: Ask, answer: string): Record<string, string> {
+export function decisionVersion(ask: Ask, answer: string, verified?: VerifiedVersion): Record<string, string> {
 	const out: Record<string, string> = {};
 	if (ask.report) {
-		const { block } = blockOf(ask.report);
-		if (block) Object.assign(out, { report: ask.report, block_hash: block.hash, body_hash: block.bodyHash });
+		if (verified?.blockHash && verified.bodyHash && (!verified.report || verified.report === ask.report)) {
+			Object.assign(out, { report: ask.report, block_hash: verified.blockHash, body_hash: verified.bodyHash });
+		} else {
+			const { block } = blockOf(ask.report);
+			if (block) Object.assign(out, { report: ask.report, block_hash: block.hash, body_hash: block.bodyHash });
+		}
 	}
 	const word = answer.trim();
 	// 只认整词：「不放行」「不同意」都不算放行
@@ -231,10 +237,14 @@ export interface Pending {
 	send?: Send;
 	release?: "released" | "changed" | "waiting";
 	opened: string;
+	reportHash?: string; // 构造待定项时读到的汇报全文哈希（空串表示当时不可读）；重绘沿用该快照
+	reportText?: string; // 同一次读取到的汇报原文；重绘保持选项和正文属于同一版
+	blockHash?: string; // 同一次解析到的「要你定」/「要你做」块哈希
+	bodyHash?: string; // 同一次解析到的块外正文哈希
 }
 
 function fromBlock(l: Table, base: Omit<Pending, "title" | "options" | "staleBody">, fallback: string): Pending {
-	const { block, error } = blockOf(base.path);
+	const { block, error, text, hash } = blockOf(base.path);
 	const last = base.path ? l.decidedBodies.get(base.path) : undefined;
 	return {
 		...base,
@@ -245,6 +255,8 @@ function fromBlock(l: Table, base: Omit<Pending, "title" | "options" | "staleBod
 		...(block?.kind === "do" ? { why: [block.where && `在哪：${block.where}`, block.ifNot && `不做会怎样：${block.ifNot}`].filter(Boolean).join("\n") } : {}),
 		staleBody: !!block && !!last && last.blockHash !== block.hash && last.bodyHash === block.bodyHash,
 		...(error ? { missing: error } : {}),
+		...(base.path ? { reportHash: hash ?? "", ...(text !== undefined ? { reportText: text } : {}) } : {}),
+		...(block ? { blockHash: block.hash, bodyHash: block.bodyHash } : {}),
 	};
 }
 
@@ -265,8 +277,18 @@ export function pendingList(l: Table): Pending[] {
 			...(a.send ? { send: a.send, release: releaseState(l, a.n, a.send) } : {}),
 		};
 		// 发件箱的选项（放行／不发）来自登记，终稿只是正文：不走「要你定」块解析
-		if (!a.report || a.send) out.push({ ...base, title: a.text, options: a.options ?? [], ...(a.recommend ? { recommend: a.recommend } : {}), ...(a.why ? { why: a.why } : {}), staleBody: false });
-		else out.push(fromBlock(l, base, a.text));
+		if (!a.report || a.send) {
+			const r = a.report ? readReport(a.report) : undefined;
+			out.push({
+				...base,
+				title: a.text,
+				options: a.options ?? [],
+				...(a.recommend ? { recommend: a.recommend } : {}),
+				...(a.why ? { why: a.why } : {}),
+				staleBody: false,
+				...(a.report ? { reportHash: r?.hash ?? "", ...(r ? { reportText: r.text } : {}) } : {}),
+			});
+		} else out.push(fromBlock(l, base, a.text));
 	}
 	for (const [task, byTask] of l.items) {
 		for (const i of byTask.values()) {

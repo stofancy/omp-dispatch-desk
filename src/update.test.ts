@@ -21,7 +21,8 @@ function toolTest(name: string, body: string) {
 			// 工具只在调度器模式的会话里注册：先让会话启动
 			const on = new Map();
 			const tools = new Map();
-			install({ zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool: t => tools.set(t.name, t), getSessionName: () => "调度" }, async () => ({ ok: true }));
+			const commands = new Map();
+			install({ zod, on: (e, f) => on.set(e, f), registerCommand: (n, c) => commands.set(n, c), registerTool: t => tools.set(t.name, t), getSessionName: () => "调度" }, async () => ({ ok: true }));
 			await on.get("session_start")({}, ctx);
 			const run = (name, p) => tools.get("tasktable_" + name).execute("id", p, undefined, undefined, ctx);
 			const task = p => run("task", p);
@@ -328,8 +329,10 @@ toolTest("终端纯编号短答不开主会话轮：不认领收件箱，消息�
 	assert.deepEqual(readdirSync(INBOX_NEW), ["0001-slack-a.json"]);
 `);
 
-toolTest("决定送不到负责人：记 undelivered，任务卡一直标着，负责人自己记账后清掉；已关闭任务的提问照样投给它的负责人", `
-	const { taskCard } = await import("./views");
+toolTest("决定送不到负责人：记 delivery(failed)，视图与主会话/负责人任务卡均可见，无关事项更新不误清，显式 ack_decisions 按条消除；已关闭任务的提问照样投给负责人", `
+	const { readFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { VIEWS, taskCard } = await import("./views");
 	await create();
 	await open({});
 	const n = [...readTable().asks.keys()][0];
@@ -337,7 +340,274 @@ toolTest("决定送不到负责人：记 undelivered，任务卡一直标着，�
 	await on.get("input")({ text: n + " 做" }, ctx); // 测试宿主没有 AgentRegistry：送不到
 	const l = readTable();
 	assert.equal(l.undelivered.get("A")?.length, 1);
-	assert.match(taskCard(l.tasks.get("A"), l), /未送达的用户决定.*今天上线吗.*：做/);
-	append({ sid: "s", kind: "item", line: "A", id: "T1", title: "x", state: "进行中", by: "A" }); // 负责人本人记账
+	assert.match(taskCard(l.tasks.get("A"), l, "owner"), /未送达的用户决定.*今天上线吗.*：做/);
+	assert.match(taskCard(l.tasks.get("A"), l, "main"), /未送达的用户决定.*今天上线吗.*：做/);
+	assert.match(readFileSync(join(VIEWS, "A.md"), "utf8"), /未送达或待核对的用户决定[\\s\\S]*今天上线吗.*：做/);
+	assert.match(readFileSync(join(VIEWS, "总览.md"), "utf8"), /未送达或待核对的用户决定[\\s\\S]*今天上线吗.*：做/);
+	// 负责人更新无关事项不清空未送达决定
+	await update({ task: "A", id: "T1", title: "无关进展", state: "进行中" });
+	assert.equal(readTable().undelivered.get("A")?.length, 1);
+	// 显式传 ack_decisions 后才消除该条
+	await task({ task: "A", ack_decisions: ["#" + n] });
+	assert.equal(readTable().undelivered.get("A"), undefined);
+`);
+
+toolTest("异步投递挂起期间：ask_close 与 delivery(pending) 已同步落盘，重启可见待核对；回执返回后写 sent 自动清除", `
+	const { readFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { VIEWS, snapshot } = await import("./views");
+	await create();
+	await open({});
+	let release;
+	const inFlight = new Promise(r => { release = r; });
+	const live = {
+		getSessionFile: () => "main.jsonl",
+		getEnabledToolNames: () => ["write"],
+		getToolByName: () => ({ execute: async () => inFlight }),
+	};
+	install({
+		zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool() {}, getSessionName: () => "调度",
+		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/A.jsonl" } }) } },
+	});
+	await on.get("session_start")({}, ctx);
+	const n = [...readTable().asks.keys()][0];
+	const pendingPromise = on.get("input")({ text: n + " 做" }, ctx);
+	// write.execute 尚未返回（模拟进程此时退出/崩溃）：账本已有 ask_close 和 delivery(pending)
+	const mid = readTable();
+	assert.equal(mid.asks.size, 0);
+	assert.equal(mid.undelivered.get("A")?.length, 1);
+	assert.equal(mid.undelivered.get("A")[0].status, "pending");
+	assert.match(readFileSync(join(VIEWS, "A.md"), "utf8"), /送达结果待核对的用户决定/);
+	assert.match(snapshot([], mid), /delivery status unknown/);
+	// 回执正常返回后写入 sent，pending 清除
+	release({});
+	await pendingPromise;
+	assert.equal(readTable().undelivered.get("A"), undefined);
+`);
+
+toolTest("面板端到端：A 版打开后文件改成 B 版，滚动重绘后点选以及 e 自己写输入同名选项均被拒收且不记账", `
+	const { writeFileSync } = await import("node:fs");
+	const { reportPath } = await import("./pending");
+	Bun.plugin({
+		name: "mock-pi-tui",
+		setup(build) {
+			build.module("@oh-my-pi/pi-tui", () => ({
+				exports: {
+					jsx: (_type, props) => props,
+					signal: v => {
+						let cur = v;
+						const s = () => cur;
+						s.update = fn => { cur = fn(cur); };
+						return s;
+					},
+				},
+				loader: "object",
+			}));
+		},
+	});
+	await create();
+	await open({});
+	const askBefore = [...readTable().asks.values()][0];
+	const file = reportPath(askBefore.report);
+	const doc = consequence => [
+		"要你定：今天上线吗",
+		"- 做 → " + consequence,
+		"- 不做 → 下周再发",
+		"推荐：做",
+		"理由：窗口今天关闭",
+		"",
+		...Array.from({ length: 16 }, (_, i) => "详情第 " + (i + 1) + " 行：" + consequence),
+	].join("\\n");
+	writeFileSync(file, doc("A 版后果"));
+
+	const notices = [];
+	const actions = [
+		// 第 1 次打开面板：先画 A 版 → 磁盘改成 B 版 → 滚动触发重绘 → 点选「做」（应被拦截）
+		async canvas => {
+			canvas.paint(100);
+			writeFileSync(file, doc("B 版后果"));
+			canvas.onKey({ id: "pageDown" });
+			canvas.paint(100);
+			return { t: "pick", option: "做" };
+		},
+		// 第 2 次（已刷新为 B 版）：打开面板选 e 自己写；在输入框等待时磁盘改成 C 版，用户输入同名选项「做」（应被拦截）
+		async canvas => {
+			canvas.paint(100);
+			return { t: "text" };
+		},
+		// 第 3 次：关闭面板
+		async () => ({ t: "close" }),
+	];
+	let step = 0;
+	ctx.ui = {
+		notify(msg) { notices.push(msg); },
+		async custom(factory) {
+			let resolved;
+			const node = factory({ requestRender() {} }, {}, {}, v => { resolved = v; });
+			const act = await actions[step++](node);
+			return resolved ?? act;
+		},
+		async input() {
+			writeFileSync(file, doc("C 版后果"));
+			return "做";
+		},
+	};
+	await commands.get("待定").handler("", ctx);
+	assert.equal(readTable().asks.size, 1, "两次版本漂移均未关闭提问");
+	assert.equal(readTable().decisions.length, 0, "两次版本漂移均未写入 decision");
+	assert.equal(notices.filter(m => m.includes("刚更新过")).length, 2, "pick 与 text 均触发版本漂移提示");
+`);
+
+toolTest("面板端到端：汇报文件未改、仅将提问从 A 迁移到 B 时，旧画面 pick 与 text 均不落账也不投递给 B", `
+	Bun.plugin({
+		name: "mock-pi-tui-move",
+		setup(build) {
+			build.module("@oh-my-pi/pi-tui", () => ({
+				exports: {
+					jsx: (_type, props) => props,
+					signal: v => {
+						let cur = v;
+						const s = () => cur;
+						s.update = fn => { cur = fn(cur); };
+						return s;
+					},
+				},
+				loader: "object",
+			}));
+		},
+	});
+	const sends = [];
+	const live = {
+		getSessionFile: () => "main.jsonl",
+		getEnabledToolNames: () => ["write"],
+		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
+	};
+	const hostCommands = new Map();
+	install({
+		zod, on: (e, f) => on.set(e, f), registerCommand: (n, c) => hostCommands.set(n, c), registerTool: t => tools.set(t.name, t), getSessionName: () => "调度",
+		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/" + id + ".jsonl" } }) } },
+	});
+	await on.get("session_start")({}, ctx);
+	await create("A");
+	await create("B");
+	await create("C");
+	await open({ task: "A" });
+	const n = [...readTable().asks.keys()][0];
+	const notices = [];
+	let step = 0;
+	ctx.ui = {
+		notify(msg) { notices.push(msg); },
+		async custom(factory) {
+			const node = factory({ requestRender() {} }, {}, {}, () => {});
+			node.paint(100);
+			if (step === 0) {
+				step++;
+				await ask({ action: "move", n, task: "B" }); // 文件未改，仅从 A 迁到 B
+				return { t: "pick", option: "做" };
+			}
+			if (step === 1) {
+				step++;
+				return { t: "text" };
+			}
+			return { t: "close" };
+		},
+		async input() {
+			await ask({ action: "move", n, task: "C" }); // 输入期间再从 B 迁到 C
+			return "做";
+		},
+	};
+	await hostCommands.get("待定").handler("", ctx);
+	assert.equal(readTable().asks.get(n)?.line, "C", "提问保持未关且归属最新任务 C");
+	assert.equal(readTable().decisions.length, 0, "旧画面未写入任何 decision");
+	assert.deepEqual(sends, [], "未向迁移后的负责人投递");
+	assert.equal(notices.filter(m => m.includes("刚改挂或变更过")).length, 2, "pick 与 text 均触发改挂刷新提示");
+`);
+
+toolTest("面板端到端：同一无编号事项先投递失败、再更新并拍板成功，第一条失败记录保留且可按独立 decision_id 单独核销", `
+	const { writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	Bun.plugin({
+		name: "mock-pi-tui-item-delivery",
+		setup(build) {
+			build.module("@oh-my-pi/pi-tui", () => ({
+				exports: {
+					jsx: (_type, props) => props,
+					signal: v => {
+						let cur = v;
+						const s = () => cur;
+						s.update = fn => { cur = fn(cur); };
+						return s;
+					},
+				},
+				loader: "object",
+			}));
+		},
+	});
+	let failNext = true;
+	const sends = [];
+	const live = {
+		getSessionFile: () => "main.jsonl",
+		getEnabledToolNames: () => ["write"],
+		getToolByName: () => ({
+			execute: async (_id, p) => {
+				if (failNext) return { isError: true, content: [{ type: "text", text: "owner busy" }] };
+				sends.push(p);
+				return {};
+			},
+		}),
+	};
+	const hostCommands = new Map();
+	install({
+		zod, on: (e, f) => on.set(e, f), registerCommand: (n, c) => hostCommands.set(n, c), registerTool: t => tools.set(t.name, t), getSessionName: () => "调度",
+		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/" + id + ".jsonl" } }) } },
+	});
+	await on.get("session_start")({}, ctx);
+	await create("A");
+	const report = join(process.env.DISPATCH_DESK_HOME, "item-t2.md");
+	writeFileSync(report, "要你定：第一轮怎么处理\\n- 方案甲 → 走甲\\n- 方案乙 → 走乙\\n推荐：方案甲（更快）\\n\\n第一轮正文\\n");
+	await update({ task: "A", id: "T2", title: "发版审批", state: "等你", report });
+	ctx.ui = {
+		notify() {},
+		async custom(factory) {
+			const node = factory({ requestRender() {} }, {}, {}, () => {});
+			node.paint(100);
+			return { t: "pick", option: "方案甲" };
+		},
+	};
+	// 第 1 次拍板：投递失败
+	await hostCommands.get("待定").handler("", ctx);
+	const afterFirst = readTable();
+	assert.equal(afterFirst.decisions.length, 1);
+	const firstId = afterFirst.decisions[0].decision_id;
+	assert.match(firstId, /^A\\/T2#[0-9a-f]{8}$/);
+	assert.equal(afterFirst.undelivered.get("A")?.length, 1);
+	assert.equal(afterFirst.undelivered.get("A")[0].key, firstId);
+	assert.equal(afterFirst.undelivered.get("A")[0].label, "A/T2");
+
+	// 负责人更新同一事项 T2（新一轮「等你」），第 2 次拍板投递成功
+	await new Promise(r => setTimeout(r, 5));
+	writeFileSync(report, "要你定：第二轮怎么处理\\n- 方案丙 → 走丙\\n- 方案丁 → 走丁\\n推荐：方案丙（稳妥）\\n\\n第二轮正文\\n");
+	await update({ task: "A", id: "T2", title: "发版审批", state: "等你", report });
+	failNext = false;
+	ctx.ui = {
+		notify() {},
+		async custom(factory) {
+			const node = factory({ requestRender() {} }, {}, {}, () => {});
+			node.paint(100);
+			return { t: "pick", option: "方案丙" };
+		},
+	};
+	await hostCommands.get("待定").handler("", ctx);
+	const afterSecond = readTable();
+	assert.equal(afterSecond.decisions.length, 2);
+	const secondId = afterSecond.decisions[1].decision_id;
+	assert.notEqual(secondId, firstId, "两次无编号决定拥有各自独立的 decision_id");
+	assert.deepEqual(sends, [{ path: "agent://A", content: "用户决定 A/T2：\\n方案丙" }]);
+	// 第 1 条失败记录仍保留，未被第 2 条的 pending/sent 覆盖或清除
+	assert.equal(afterSecond.undelivered.get("A")?.length, 1);
+	assert.equal(afterSecond.undelivered.get("A")[0].key, firstId);
+	assert.equal(afterSecond.undelivered.get("A")[0].answer, "方案甲");
+	// 单独核销第 1 条
+	await task({ task: "A", ack_decisions: [firstId] });
 	assert.equal(readTable().undelivered.get("A"), undefined);
 `);

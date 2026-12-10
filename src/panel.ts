@@ -12,7 +12,10 @@ export interface Painted { lines: string[]; hits: Hit[]; maxScroll: number }
 
 const LIST_MAX = 34;
 export const statusOf = (p: Pending): string => {
-	if (p.kind === "send" && p.send) return `${p.release === "released" ? "已放行" : p.release === "changed" ? "放行后终稿改过" : "待放行"} · ${checkLabel(p.send)}`;
+	if (p.kind === "send" && p.send) {
+		const differs = p.path && readReport(p.path)?.hash !== p.send.hash; // 登记后终稿被改过：放行绑的是登记的那一版，先提醒
+		return `${p.release === "released" ? "已放行" : p.release === "changed" ? "放行后终稿改过" : "待放行"}${differs && p.release !== "changed" ? " · ⚠ 终稿和登记版不同，放行的是登记版" : ""} · ${checkLabel(p.send)}`;
+	}
 	return [p.check, p.staleBody ? "正文未更新" : "", p.missing ? "汇报缺「要你定」块" : ""].filter(Boolean).join(" · ");
 };
 export const keyLabel = (p: Pending) => (p.n !== undefined ? `#${p.n}` : `${p.item ?? ""}`);
@@ -95,6 +98,13 @@ export function actionTarget(l: Table, p: Pending): { ask?: Ask } | undefined {
 
 // 只有左键按下才触发按钮：右键、中键不拍板
 export const isLeftPress = (e: { button?: string; action?: string }) => e.action === "press" && e.button === "left";
+// 鼠标事件翻成面板动作：滚轮滚正文，左键按下点到哪算哪，其余（右键、中键、松开）不动作
+export function mouseAction(e: { row: number; col: number; button?: string; action?: string }, painted: Painted | undefined, scroll: number): { scroll: number } | PanelAction | { t: "sel"; i: number } | { t: "full" } | undefined {
+	if (e.button === "wheel-down") return { scroll: scroll + 3 };
+	if (e.button === "wheel-up") return { scroll: Math.max(0, scroll - 3) };
+	if (!isLeftPress(e) || !painted) return undefined;
+	return hitAt(painted, e.row, e.col);
+}
 
 // 什么时候算用户看过选中的那份汇报：打开面板时的第一件，或用户用按键、点击换到的那件；拍完板自动落到下一件不算
 export type ReadCause = "open" | "user" | "after-action";

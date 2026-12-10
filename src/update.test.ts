@@ -273,3 +273,22 @@ toolTest("tasktable_review：名字认不出时走真实 execute 也给正确格
 	await assert.rejects(review("TaskAReviewer"), /TaskAReview/);
 	await assert.rejects(review("Other"), /TaskAReview/);
 `);
+
+toolTest("tasktable_ask decide：对话里说「放行」也记终稿哈希，发件项变成已放行；说「不放行」不记", `
+	const { writeFileSync } = await import("node:fs");
+	const file = process.env.DISPATCH_DESK_HOME + "/draft.md";
+	writeFileSync(file, "终稿 A");
+	await task({ task: "A", agent: "TaskA", done_when: "x" });
+	const send = () => ask({ action: "send", task: "A", report: file, to: "C0123ABC", as: "Parker", check: "dictated" });
+	await send();
+	const n = readTable().lastAsk;
+	await ask({ action: "decide", n, text: "不放行" });
+	assert.equal(readTable().releases.has(n), false);
+	writeFileSync(file, "终稿 A2");
+	await send();
+	const m = readTable().lastAsk;
+	await ask({ action: "decide", n: m, text: "放行" });
+	const l = readTable();
+	assert.equal(l.releases.has(m), true);
+	assert.equal(l.releases.get(m).hash, l.sends.get(m).send.hash);
+`);

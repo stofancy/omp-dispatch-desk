@@ -31,7 +31,7 @@ test("f 交给外层重开全屏；点按钮和列表落到对应动作", () => 
 	expect(keyAction("f", items, st, 5)).toEqual({ t: "full" });
 	const p = paintPanel(items, st, 100, 14);
 	const row = p.lines.length - 1;
-	const col = p.lines[row].indexOf("[ 2 乙");
+	const col = p.lines[row].replace(/\x1b\[[0-9;]*m/g, "").indexOf("[ 2 乙"); // 点击的列按屏幕上看得见的字算，不含颜色码
 	expect(hitAt(p, row, col + 1)).toEqual({ t: "pick", option: "乙" });
 	const listRow = p.lines.findIndex(l => l.includes("第二件"));
 	expect(hitAt(p, listRow, 1)).toEqual({ t: "sel", i: 1 });
@@ -68,4 +68,15 @@ test("mouseAction：右键、中键、松开不动作；左键按下才命中按
 	for (const button of ["right", "middle"]) expect(mouseAction({ ...at, button, action: "press" }, painted, 0)).toBeUndefined();
 	expect(mouseAction({ ...at, button: "left", action: "release" }, painted, 0)).toBeUndefined();
 	expect(mouseAction({ ...at, button: "wheel-down", action: "press" }, painted, 0)).toEqual({ scroll: 3 });
+});
+
+test("右栏分区：要你定、选项和后果、推荐和理由、背景依次出现，在汇报原文之前；推荐的按钮上色", () => {
+	const p: Pending = { ...base, key: "#3", kind: "decide", n: 3, title: "先修掉档吗", options: opts, recommend: "甲", why: "影响最大", background: "续上后掉到 sonnet" };
+	const plain = paintPanel([p], { sel: 0, scroll: 0, full: false }, 120, 40).lines.map(l => l.replace(/\x1b\[[0-9;]*m/g, "").split(" │ ")[1] ?? ""); // 只看右栏，左栏列表里也有标题
+	const at = (s: string) => plain.findIndex(l => l.includes(s));
+	const order = ["── 要你定", "先修掉档吗", "── 选项和后果", "→ a", "── 推荐和理由", "理由：影响最大", "── 背景", "续上后掉到 sonnet", "── 汇报原文"].map(at);
+	expect(order.every(i => i >= 0)).toBe(true);
+	expect([...order].sort((a, b) => a - b)).toEqual(order);
+	const raw = paintPanel([p], { sel: 0, scroll: 0, full: false }, 120, 40).lines.at(-1)!;
+	expect(raw).toContain("\x1b[1;30;46m[ 1 甲★ ]");
 });

@@ -27,13 +27,38 @@ export function buttonsOf(p: Pending): Array<{ label: string; act: PanelAction }
 	return out;
 }
 
-function reportLines(p: Pending, room: number): string[] {
-	const head = [`${p.task}${p.item ? ` / ${p.item}` : ""} · ${p.title}`, statusOf(p)];
-	if (p.send) head.push(`发到 ${p.send.to} · 以 ${p.send.as} 的名义${p.send.changes ? ` · 核对后改了：${p.send.changes}` : ""}`);
-	if (p.missing) head.push(`（${p.missing}）`);
-	if (p.recommend) head.push(`推荐：${p.recommend}`);
+// 右栏分区：标题 → 问题 → 选项和后果 → 推荐和理由 → 背景 → 汇报正文。前五区不看正文就能拍板
+const B = "\x1b[1m", D = "\x1b[2m", C = "\x1b[36m", Y = "\x1b[33m", R = "\x1b[0m";
+const section = (name: string, room: number) => `${D}── ${name} ${"─".repeat(Math.max(0, Math.min(room, 48) - width(name) - 4))}${R}`;
+export function reportLines(p: Pending, room: number): string[] {
+	const out: string[] = [];
+	const add = (s: string, style = "") => out.push(...wrap(s.replace(/\t/g, "  "), room).map(l => (style ? `${style}${l}${R}` : l)));
+	add(`${p.task}${p.item ? ` / ${p.item}` : ""}${p.n !== undefined ? ` · #${p.n}` : ""} · ${statusOf(p) || "未核对"}`, D);
+	out.push(section(p.kind === "do" ? "要你做" : p.kind === "send" ? "要你放行" : "要你定", room));
+	add(p.title, B);
+	if (p.send) add(`发到 ${p.send.to} · 以 ${p.send.as} 的名义${p.send.changes ? ` · 核对后改了：${p.send.changes}` : ""}`);
+	if (p.missing) add(`（${p.missing}）`, Y);
+	if (p.options.length) {
+		out.push(section("选项和后果", room));
+		p.options.forEach((o, i) => {
+			const star = o.option === p.recommend;
+			add(`${star ? "★" : " "} ${i + 1} ${o.option}`, star ? `${B}${C}` : B);
+			add(`    → ${o.consequence}`);
+		});
+	}
+	if (p.recommend || p.why) {
+		out.push(section(p.kind === "do" ? "在哪、不做会怎样" : "推荐和理由", room));
+		if (p.recommend) add(`推荐：${p.recommend}`, `${B}${C}`);
+		for (const l of (p.why ?? "").split("\n").filter(Boolean)) add(p.kind === "do" ? l : `理由：${l}`);
+	}
+	if (p.background) {
+		out.push(section("背景", room));
+		add(p.background);
+	}
+	out.push(section("汇报原文", room));
 	const text = p.path ? (readReport(p.path)?.text ?? `（读不到 ${p.path}）`) : "（没有汇报文件）";
-	return [...head, "─".repeat(Math.min(room, 40)), ...text.split("\n")].flatMap(s => wrap(s.replace(/\t/g, "  "), room));
+	for (const l of text.split("\n")) add(l);
+	return out;
 }
 
 export function paintPanel(items: Pending[], st: PanelState, w: number, h: number, extra = ""): Painted {
@@ -54,7 +79,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	let row = "";
 	const btnRows: Array<Array<{ from: number; to: number; act: PanelAction }>> = [[]];
 	for (const b of [...buttons, { label: "Esc 关", act: { t: "close" } as PanelAction }]) {
-		const cell = `[ ${b.label} ]`;
+		const cell = `[ ${b.label} ]`; // 宽度按纯文字算；上色在拼好后做
 		if (row && width(row) + 1 + width(cell) > cols) {
 			bottom.push(row);
 			row = "";
@@ -65,6 +90,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 		btnRows[btnRows.length - 1].push({ from, to: from + width(cell), act: b.act });
 	}
 	bottom.push(row);
+	const styled = (r: string) => r.replace(/\[ (\d [^\]]*?) \]/g, (_m, l: string) => `${l.endsWith("★") ? "\x1b[1;30;46m" : "\x1b[1;7m"}[ ${l} ]\x1b[0m`); // 推荐的选项青底，其余选项反白
 	const body = Math.max(3, h - 2 - bottom.length);
 	const left = Math.min(LIST_MAX, Math.floor(cols / 3));
 	const right = cols - left - 3;
@@ -78,12 +104,12 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 		const mark = i === st.sel ? "▶" : " ";
 		const cell = it ? clipTo(`${mark}${it.kind === "send" ? "✉" : it.kind === "do" ? "◆" : "?"} ${keyLabel(it)} ${it.title}`, left) : "";
 		if (it) hits.push({ row: lines.length, from: 0, to: left, act: { t: "sel", i } });
-		lines.push(`${pad(cell, left)} │ ${clipTo(report[scroll + r] ?? "", right)}`);
+		lines.push(`${pad(cell, left)} │ ${clipTo(report[scroll + r] ?? "", right)}\x1b[0m`);
 	}
 	lines.push("─".repeat(cols));
 	bottom.forEach((b, k) => {
 		for (const c of btnRows[k]) hits.push({ row: lines.length, ...c });
-		lines.push(b);
+		lines.push(styled(b));
 	});
 	return { lines, hits, maxScroll };
 }

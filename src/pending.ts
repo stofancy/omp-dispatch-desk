@@ -67,6 +67,8 @@ export function parseBlock(text: string): Block | { error: string } {
 		}
 	}
 	const block = lines.slice(start, end).map(s => s.trimEnd()).join("\n");
+	const opaque = opaqueRefs(block);
+	if (opaque.length) return { error: `the 「${head}」 block uses ${opaque.map(c => `「${c}」`).join(", ")}. ${OPAQUE_HINT}` };
 	const body = [...lines.slice(0, start), ...lines.slice(end)].join("\n");
 	const base = { question, options, hash: sha(block), bodyHash: sha(body) };
 	if (head === "要你做") {
@@ -88,6 +90,18 @@ export function parseBlock(text: string): Block | { error: string } {
 	if (gaps.length) return { error: `「要你定」 block missing ${gaps.join("; ")}` };
 	return { kind: "decide", ...base, recommend, why };
 }
+
+// 「要你定」块和提问字段要不看正文也读得懂：不许用只在正文里定义的代号（M1、H2、T5、A3 这类字母加数字）、
+// 也不许指向正文（见正文、见下文、§3）。工单号（CNP-1359）、PR 号（#32、!77710）不算代号
+const CODE = /(?<![A-Za-z0-9_\-#!/.])[A-Z]{1,2}\d{1,3}(?![A-Za-z0-9_\-])/g;
+const POINTER = /见正文|见下文|见上文|见后文|详见正文|§\s*\d|\bsee (?:below|above|the body)\b/i;
+export function opaqueRefs(text: string): string[] {
+	const out = new Set<string>(text.match(CODE) ?? []);
+	const p = POINTER.exec(text);
+	if (p) out.add(p[0]);
+	return [...out];
+}
+export const OPAQUE_HINT = "The operator reads the question, options and recommendation without the report body, so they must not use codes or section references defined elsewhere. Write out what each code means in plain words.";
 
 export const BLOCK_FORMAT = [
 	"The report must open (within its first lines) with a 「要你定」 block, ended by a blank line. For a decision:",
@@ -255,17 +269,29 @@ export const matchRelease = (l: Table, line: string, got: Set<string>) => {
 // 整类预先放行（定时简报这类）只管那一类登记的发送目标
 export const classReleased = (l: Table, line: string, hay: Set<string>) => [...l.classReleases].some(([k, r]) => k.startsWith(`${line}\0`) && sameTarget(r.to, hay));
 
-// 汇报的结论首段：跳过标题和空行，取第一段，最多 3 行；开头是「要你定」块的不取（面板里看）
+// 汇报的结论段原文：跳过标题、空行和开头的「要你定」「要你做」块，取第一段，整段照抄（最多 CONCLUSION_MAX 行，超出的标省略）
+const CONCLUSION_MAX = 12;
 export function conclusionOf(path: string): string[] {
 	const text = readReport(path)?.text;
 	if (!text) return [];
 	const out: string[] = [];
+	let inBlock = false;
 	for (const raw of text.split("\n")) {
-		const line = raw.trim();
-		if (!out.length && (!line || /^#/.test(line))) continue;
-		if (!line || /^(要你定|要你做)[:：]/.test(line)) break;
+		const line = raw.trimEnd();
+		if (!out.length) {
+			if (/^\s*(要你定|要你做)\s*[:：]/.test(line)) inBlock = true;
+			if (inBlock) {
+				if (!line.trim()) inBlock = false;
+				continue;
+			}
+			if (!line.trim() || /^\s*#/.test(line)) continue;
+		}
+		if (!line.trim()) break;
+		if (out.length === CONCLUSION_MAX) {
+			out.push("…（结论段更长，见原文）");
+			break;
+		}
 		out.push(line);
-		if (out.length === 3) break;
 	}
 	return out;
 }
@@ -292,7 +318,7 @@ export function dueNotices(l: Table): Notice[] {
 		const row = firstTime
 			? `📄 ${what} 的汇报：${title} · ${reviewed ? (reviewed.verdict === "pass" ? "核对通过" : "核对没过") : "未核对"} · ${reportPath(path)}`
 			: `📄 ${what} 的汇报核对结果：${reviewed?.verdict === "pass" ? "通过" : "没过"}（${reviewed?.by ?? "?"}）`;
-		const model = `[REPORT · task ${what} · ${reviewed ? `review ${reviewed.verdict}` : "unchecked"}] The program showed the operator the line above; the report itself is not pasted here (${reportPath(path)}). Do not paste, rewrite or summarise it. Add at most one line of your own starting with 「主会话：」 if it conflicts with a recorded decision or affects other tasks.`;
+		const model = `[REPORT · task ${what} · ${reviewed ? `review ${reviewed.verdict}` : "unchecked"}] The program showed the operator the line above; with the original text of the report's conclusion paragraph (${reportPath(path)}). Add at most one line of your own starting with 「主会话：」 if it conflicts with a recorded decision or affects other tasks.`;
 		const gist = firstTime ? conclusionOf(path) : [];
 		out.push({ key, hash, row: gist.length ? `${row}\n${gist.map(g => `  ${g}`).join("\n")}` : row, model });
 	};
@@ -335,6 +361,8 @@ export interface Pending {
 	title: string; // 块里的问题；没有块时退回登记的文字，并标 missing
 	path?: string;
 	recommend?: string;
+	why?: string; // 推荐的理由
+	background?: string; // 登记提问时写的背景
 	options: AskOption[];
 	check: Check;
 	staleBody: boolean; // 块换了新问题、正文还是拍板那一版
@@ -359,6 +387,8 @@ function fromBlock(l: Table, base: Omit<Pending, "title" | "options" | "staleBod
 		title: block?.question ?? fallback,
 		options: block?.options ?? [],
 		...(block?.recommend ? { recommend: block.recommend } : {}),
+		...(block?.why ? { why: block.why } : {}),
+		...(block?.kind === "do" ? { why: [block.where && `在哪：${block.where}`, block.ifNot && `不做会怎样：${block.ifNot}`].filter(Boolean).join("\n") } : {}),
 		staleBody: !!block && !!last && last.blockHash !== block.hash && last.bodyHash === block.bodyHash,
 		...(error ? { missing: error } : {}),
 	};
@@ -379,10 +409,11 @@ export function pendingList(l: Table): Pending[] {
 			...(a.report ? { path: a.report } : {}),
 			check: a.send ? ("未核对" as Check) : checkOf(item?.review, a.report),
 			opened: a.opened,
+			...(a.background ? { background: a.background } : {}),
 			...(a.send ? { send: a.send, release: releaseState(l, a.n, a.send) } : {}),
 		};
 		// 发件箱的选项（放行／不发）来自登记，终稿只是正文：不走「要你定」块解析
-		if (!a.report || a.send) out.push({ ...base, title: a.text, options: a.options ?? [], ...(a.recommend ? { recommend: a.recommend } : {}), staleBody: false });
+		if (!a.report || a.send) out.push({ ...base, title: a.text, options: a.options ?? [], ...(a.recommend ? { recommend: a.recommend } : {}), ...(a.why ? { why: a.why } : {}), staleBody: false });
 		else out.push(fromBlock(l, base, a.text));
 	}
 	for (const [task, byTask] of l.items) {

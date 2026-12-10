@@ -17,9 +17,13 @@ LIVE_WINDOW_S = 3600  # 往回看这么久找你最后说的话
 def slack_context(evs, api=None, me=None):
     """每条 Slack 消息的对话上下文：{operator_said, operator_minutes_before, started_by_operator}；读不到就是空的。同一段对话只读一次。"""
     if api is None:
-        if not CONFIG.get("slack"):
+        # 批次里没有 Slack 消息就不碰 slack_poll（它导入时读令牌文件）；读不到令牌也不挡分拣，按原消息继续
+        if not CONFIG.get("slack") or not any(e.get("source") == "slack" for e in evs):
             return [{} for _ in evs]
-        import slack_poll
+        try:
+            import slack_poll
+        except Exception:
+            return [{} for _ in evs]
         api, me = slack_poll.api, slack_poll.ME
     cache = {}
     out = []

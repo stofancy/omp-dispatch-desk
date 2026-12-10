@@ -474,9 +474,10 @@ export function logError(where: string, err: unknown): void {
 // 事项关了，它挂着的盯办跟着撤：任务登记的盯办里，只被已关闭事项（pr、source、artifacts 写着同一个链接）引用、没有未关闭事项引用的，不再交给接收程序
 export function liveWatch(l: Table, task: string, watch: string[]): string[] {
 	const items = [...(l.items.get(task)?.values() ?? [])];
-	const refs = (i: Item) => [i.pr, i.source, ...(i.artifacts ?? [])].filter((x): x is string => !!x).join("\n");
-	const closed = items.filter(i => isDone(i.status)).map(refs).join("\n");
-	const open = items.filter(i => !isDone(i.status)).map(refs).join("\n");
-	return watch.filter(w => !(closed.includes(w.trim()) && !open.includes(w.trim())));
+	// 整条链接精确比对：频道不因其下某条 thread 被关而撤，pull/3 不因 pull/30 被关而撤
+	const refs = (xs: Item[]) => new Set(xs.flatMap(i => [i.pr, i.source, ...(i.artifacts ?? [])]).filter((x): x is string => !!x).map(x => x.trim()));
+	const closed = refs(items.filter(i => isDone(i.status)));
+	const open = refs(items.filter(i => !isDone(i.status)));
+	return watch.filter(w => !(closed.has(w.trim()) && !open.has(w.trim())));
 }
 

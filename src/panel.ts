@@ -38,6 +38,12 @@ export function reportLines(p: Pending, room: number): string[] {
 	add(p.title, B);
 	if (p.send) add(`发到 ${p.send.to} · 以 ${p.send.as} 的名义`);
 	if (p.missing) add(`（${p.missing}）`, Y);
+	// 发件箱要审的是终稿本身：紧跟在发到谁后面，选项（放行/不发）放到后面和底部按钮
+	const text = p.path ? (readReport(p.path)?.text ?? `（读不到 ${p.path}）`) : "（没有汇报文件）";
+	if (p.kind === "send") {
+		out.push(section("终稿原文", room));
+		for (const l of text.split("\n")) add(l);
+	}
 	if (p.options.length) {
 		out.push(section("选项和后果", room));
 		p.options.forEach((o, i) => {
@@ -55,9 +61,10 @@ export function reportLines(p: Pending, room: number): string[] {
 		out.push(section("背景", room));
 		add(p.background);
 	}
-	out.push(section("汇报原文", room));
-	const text = p.path ? (readReport(p.path)?.text ?? `（读不到 ${p.path}）`) : "（没有汇报文件）";
-	for (const l of text.split("\n")) add(l);
+	if (p.kind !== "send") {
+		out.push(section("汇报原文", room));
+		for (const l of text.split("\n")) add(l);
+	}
 	return out;
 }
 
@@ -67,8 +74,11 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	const cols = Math.max(8, w);
 	const narrow = cols < 72;
 	const pad = (s: string, n: number) => s + " ".repeat(Math.max(0, n - width(s)));
-	const header = narrow ? `待定 ${Math.min(st.sel + 1, items.length)}/${items.length} · ↑↓ 换项 · PgUp/PgDn 翻 · f 全屏` : `待定 ${items.length} 件 · ↑↓ 选 · 数字或点按钮拍板 · PgUp/PgDn 翻 · f ${st.full ? "退出全屏" : "全屏"} · Esc 关${extra ? ` · ${extra}` : ""}`;
+	const fullKey = `f ${st.full ? "退出全屏" : "全屏"}`;
+	const head = narrow ? `待定 ${Math.min(st.sel + 1, items.length)}/${items.length} · ↑↓ 换项 · PgUp/PgDn 翻 · ` : `待定 ${items.length} 件 · ↑↓ 选 · 数字或点按钮拍板 · PgUp/PgDn 翻 · `;
+	const header = `${head}${fullKey}${narrow ? "" : " · Esc 关"}${extra ? ` · ${extra}` : ""}`;
 	lines.push(clipTo(header, cols));
+	if (width(head) < cols) hits.push({ row: 0, from: width(head), to: Math.min(cols, width(head) + width(fullKey)), act: { t: "full" } }); // 点顶栏的「全屏」切换
 
 	if (!items.length) {
 		lines.push("没有等你的事。");

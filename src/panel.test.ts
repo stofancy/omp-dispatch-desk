@@ -92,3 +92,25 @@ test("52×16 分屏把宽度留给决定，并保留可点的操作栏", () => {
 	const hit = painted.hits.find(h => h.act.t === "pick")!;
 	expect(hitAt(painted, hit.row, hit.from)).toEqual({ t: "pick", option: opts[0].option });
 });
+
+test("顶栏：宽屏点「全屏」切换；窄屏全屏时写「退出全屏」，主会话有新回复照样提示", () => {
+	const p: Pending = { ...base, key: "#3", kind: "decide", n: 3, title: "t", options: opts };
+	const wide = paintPanel([p], { sel: 0, scroll: 0, full: false }, 120, 20, "会话有新回复");
+	const col = Bun.stringWidth(wide.lines[0].split("f 全屏")[0]);
+	expect(hitAt(wide, 0, col + 1)).toEqual({ t: "full" });
+	const narrow = paintPanel([p], { sel: 0, scroll: 0, full: true }, 70, 20, "会话有新回复").lines[0];
+	expect(narrow).toContain("f 退出全屏");
+	expect(narrow).toContain("会话有新回复");
+});
+
+test("发件箱：终稿原文紧跟在发到谁之后，在选项和后果之前", () => {
+	const dir = require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "panel-send-"));
+	const f = `${dir}/draft.md`;
+	require("node:fs").writeFileSync(f, "Hi Kyle，PR 可以合并了。");
+	const p: Pending = { ...base, key: "#4", kind: "send", n: 4, title: "发给 Kyle", options: [{ option: "放行", consequence: "发出" }, { option: "不发", consequence: "不发" }], path: f, send: { to: "DM Kyle", as: "Parker", path: f, hash: "h", check: "none" } };
+	const plain = paintPanel([p], { sel: 0, scroll: 0, full: false }, 52, 30).lines.map(l => l.replace(/\x1b\[[0-9;]*m/g, ""));
+	const at = (s: string) => plain.findIndex(l => l.includes(s));
+	expect(at("发到 DM Kyle")).toBeLessThan(at("PR 可以合并了"));
+	expect(at("PR 可以合并了")).toBeLessThan(at("── 选项和后果"));
+	expect(at("── 汇报原文")).toBe(-1);
+});

@@ -88,3 +88,56 @@ test("拆简单命令：引号、$( )、( ) 里面的分隔符不算；引号没
 	expect(commands(`echo "it's fine" | wc -l`).map(s => s.trim())).toEqual([`echo "it's fine"`, "wc -l"]);
 	expect(commands("echo don't | wc; ls")).toEqual(["echo don't | wc; ls"]);
 });
+
+test("bash 里跑的 MCP 写命令：成功回执才记；读命令、报错、非零退出不记", () => {
+	const ok = '{"data":{"commentId":"123","self":"https://serko.atlassian.net/rest/api/3/issue/1/comment/123"}}';
+	expect(run("mcp__atlassian_addoreditjiraissuecomment CNP-1 -j @c.json", ok)).toMatchObject({ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "https://serko.atlassian.net/rest/api/3/issue/1/comment/123" });
+	// 多段（管道、循环、连写）里的写命令分不清输出归谁：不记成功（436）
+	expect(run("cat x | mcp__ado_repo_pull_request_thread_write --action create", '{"id":7}')).toBeUndefined();
+	expect(run("mcp__ado_repo_pull_request_thread_write --action create", '{"id":7}')?.target).toBe("mcp__ado_repo_pull_request_thread_write");
+	expect(run("mcp__atlassian_getjiraissue CNP-1", ok)).toBeUndefined();
+	expect(run("mcp__atlassian_editjiraissue CNP-1 -j x", '{"error":"forbidden"}')).toBeUndefined();
+	expect(run("mcp__atlassian_editjiraissue CNP-1 -j x", "unknown flag\n[exit code 2]")).toBeUndefined();
+	expect(run("mcp__atlassian_editjiraissue CNP-1 -j x", ok, true)).toBeUndefined();
+	expect(run("echo mcp__atlassian_editjiraissue", ok)).toBeUndefined();
+});
+
+test("bash 里的 MCP 写命令：--help、循环、包装、几条连写、一成一败、各家命名", () => {
+	const ok = '{"data":{"id":"1"}}';
+	const targets = (command: string, out: string) => receiptsOf("bash", { command }, out, false).map(a => a.target);
+	const help = 'Usage:\n  mcp__atlassian_editjiraissue <cloudId> <key>\nExample: -j \'{"Story Points": 8}\'';
+	expect(targets("mcp__atlassian_editjiraissue --help", help)).toEqual([]);
+	expect(targets("mcp__atlassian_editjiraissue -h", help)).toEqual([]);
+	expect(targets("for k in A B; do mcp__atlassian_editjiraissue c $k -j x; done", ok + ok)).toEqual([]);
+	expect(targets("timeout 60 mcp__atlassian_transitionjiraissue c A -j x", ok)).toEqual(["mcp__atlassian_transitionjiraissue"]);
+	expect(targets("mcp__atlassian_editjiraissue c A -j x && mcp__ado_wiki_upsert_page -j y", ok + ok)).toEqual([]);
+	// 一条写失败（纯文本报错）、后面的读命令打出 JSON：整次不记
+	expect(targets("mcp__atlassian_editjiraissue c A -j x; mcp__atlassian_getjiraissue c A", 'Error: {"error":true,"statusCode":403}\n' + ok)).toEqual([]);
+	expect(targets("mcp__atlassian_editjiraissue A; mcp__atlassian_getjiraissue c A", "mcp__atlassian_editjiraissue: missing required argument `cloudId`\n" + ok)).toEqual([]);
+	expect(targets("timeout -k 5 60 mcp__atlassian_editjiraissue c A -j x", ok)).toEqual(["mcp__atlassian_editjiraissue"]);
+	expect(targets("mcp__atlassian_executewrite c -j '{\"name\":\"uploadAttachmentToJiraIssue\"}'", ok)).toEqual([]);
+	expect(targets(`mcp__atlassian_addoreditjiraissuecomment c CNP-1 --commentBody "use uploadAttachmentToJiraIssue first"`, ok)).toEqual(["mcp__atlassian_addoreditjiraissuecomment"]);
+	for (const read of ["mcp__miro_image_get_upload_url", "mcp__miro_canvas_get_html_upload_url", "mcp__miro_table_get_latest_update_history", "mcp__miro_user_who_am_i"]) expect(targets(`${read} x`, ok)).toEqual([]);
+	for (const write of ["mcp__miro_board_share", "mcp__miro_comment_resolve", "mcp__github_fork_repository", "mcp__github_request_copilot_review"]) expect(targets(`${write} x`, ok)).toEqual([write]);
+});
+
+test("回执链接只取结构化字段或单独成行的链接：正文里的链接不算", () => {
+	const jira = JSON.stringify({ data: { message: "Comment added to CNP-1266 successfully", commentId: "363520", body: "PR: [x](https://dev.azure.com/serko/serko-enterprise/_git/serko-enterprise-b4b/pullrequest/77329)" } });
+	expect(receiptsOf("bash", { command: "mcp__atlassian_addoreditjiraissuecomment c CNP-1266 --commentBody x" }, jira, false).map(a => a.link)).toEqual([""]);
+	const page = JSON.stringify({ data: { id: "1", body: "see https://serko.atlassian.net/browse/CNP-1", url: "https://serko.atlassian.net/wiki/spaces/X/pages/111" } });
+	expect(receiptsOf("bash", { command: "mcp__atlassian_updateconfluencecontent c 111" }, page, false).map(a => a.link)).toEqual(["https://serko.atlassian.net/wiki/spaces/X/pages/111"]);
+	const slack = JSON.stringify({ ok: true, channel: "C0777XYZ", ts: "1700000001.000100", message: { text: "see https://serko.slack.com/archives/C0123ABC/p1700000000123456" } });
+	expect(receiptsOf("bash", { command: "slack-api.sh chat.postMessage channel=C0777XYZ text=x" }, slack, false).map(a => [a.target, a.link])).toEqual([["C0777XYZ", "slack:C0777XYZ/1700000001.000100"]]);
+	// gh：只认单独成行的链接；输出里夹在句子中的不算
+	expect(receiptsOf("bash", { command: "gh pr comment 32 -b x" }, "posted, see https://github.com/o/r/pull/33 for context\n", false)).toEqual([]);
+});
+
+test("单命令边界：多段调用不给 link 和 reply；单条写入给", () => {
+	const gj = '{"key":"CNP-1166","self":"https://serko.atlassian.net/rest/api/3/issue/2"}\n{"data":{"commentId":"1"}}';
+	const multi = receiptsOf("bash", { command: "mcp__atlassian_getjiraissue CNP-1166; mcp__atlassian_addoreditjiraissuecomment CNP-1165 --commentBody x" }, gj, false);
+	expect(multi).toEqual([]); // 读命令的 JSON 不能让写命令看起来成功
+	const one = receiptsOf("bash", { command: "mcp__atlassian_addoreditjiraissuecomment CNP-1165 --commentBody x" }, '{"data":{"commentId":"1","self":"https://serko.atlassian.net/rest/api/3/issue/1/comment/1"}}', false);
+	expect(one[0].link).toContain("/comment/1");
+	expect(one[0].reply).toBeDefined();
+	expect(receiptsOf("bash", { command: "gh pr view 33 --comments; gh pr comment 32 --body x" }, "https://github.com/o/r/pull/33\nhttps://github.com/o/r/pull/32#issuecomment-9", false).map(a => a.link)).toEqual([""]);
+});

@@ -11,7 +11,7 @@ export interface RuleSettings {
 	max_asks: number; // 一次最多问几件
 	away_hours: number; // 用户隔多久再发话算「离开后回来」；0 = 不提示
 	owner_model: string; // 任务的负责 agent 用什么模型（模型名或 @角色）；空 = 跟主会话一样
-	stall_minutes: number; // 子代理多久没交回就叫醒主会话去看一眼（之后每次翻倍）；0 = 不叫
+	stall_minutes: number; // 子代理多久没交回就提示用户并标在固定区（提示之后每次间隔翻倍，不叫醒主会话）；0 = 不提示
 	inbox_quiet_seconds: number; // 马上送的消息：对方停这么久没再发就送
 	inbox_max_seconds: number; // 马上送的消息：对方一直在发，最多等这么久
 	inbox_dm_minutes: number; // 私信：最早一条等这么久成批送（带「紧急」等字样的马上送）

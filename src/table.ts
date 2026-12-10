@@ -1,6 +1,6 @@
 // 任务表：全局一份只追加的事件日志 tasks/events.jsonl。所有状态都从事件折叠出来。
 // 事件里的字段名 line 就是任务名（沿用旧数据的字段名）。
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { type Stats, appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ERRLOG, TASKS } from "./paths";
 
@@ -148,6 +148,46 @@ export function tidyItems(l: Table, task: string, day: string): Tidy[] {
 }
 export const EVENTS = join(TASKS, "events.jsonl");
 
+const TABLE_LOCK = join(TASKS, ".lock");
+const lockWait = new Int32Array(new SharedArrayBuffer(4));
+const lockStat = () => statSync(TABLE_LOCK, { throwIfNoEntry: false });
+const sameLock = (a: Stats, b: Stats | undefined) => !!b && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
+
+function reapTableLock(stale: Stats): void {
+	try {
+		// 同一过期版本只由一个进程回收。创建标记会更新目录时间，回收进程若退出，标记也会过期。
+		mkdirSync(join(TABLE_LOCK, `.reap-${stale.mtimeMs}`));
+		if (!sameLock(stale, lockStat())) return;
+		const retired = `${TABLE_LOCK}-${crypto.randomUUID()}`;
+		renameSync(TABLE_LOCK, retired);
+		rmSync(retired, { recursive: true, force: true });
+	} catch (err) {
+		if (!["EEXIST", "ENOENT"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
+	}
+}
+
+// 只包住同步的编号分配和追加。进程被中断后，十秒前留下的锁可回收。
+export function withTableLock<T>(fn: () => T): T {
+	mkdirSync(TASKS, { recursive: true });
+	for (;;) {
+		try {
+			mkdirSync(TABLE_LOCK);
+			break;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+			const lock = lockStat();
+			if (lock && Date.now() - lock.mtimeMs > 10_000) reapTableLock(lock);
+			Atomics.wait(lockWait, 0, 0, 5 + Math.random() * 10);
+		}
+	}
+	const held = statSync(TABLE_LOCK);
+	try {
+		return fn();
+	} finally {
+		if (sameLock(held, lockStat())) rmSync(TABLE_LOCK, { recursive: true, force: true });
+	}
+}
+
 let cache: { key: string; table: Table } | undefined;
 
 export function foldEvents(rawLines: Iterable<string>): Table {
@@ -238,6 +278,7 @@ function clearDelivery(l: Table, line: string, key: string): void {
 	else l.undelivered.delete(line);
 }
 function canAckDelivery(l: Table, line: string, u: Ev, by: string): boolean {
+	if (by === "direct:other") return false;
 	if (!by) return true;
 	if (by === "main" || by === "operator") return true;
 	return by === String(u.agent ?? "") || by === (l.tasks.get(line)?.agent ?? "");

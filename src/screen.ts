@@ -1,7 +1,8 @@
 // 屏幕上给用户看的东西，和主会话自己看不到的子代理状态：
 // - 每条回复上方的标头（heads.ts 出文字，这里记住哪条回复画哪一行）；
-// - 输入框上方的固定区：等用户的事每件一行（Alt+J 打开面板看全文）、在跑的负责 agent、接收程序的故障、插件已更新待重启；
-// - 子代理写好了却被 omp 压着的交回、久未交回的子代理：由这里叫醒主会话（agents.ts）；
+// - 输入框上方的固定区：等用户的事每件一行（Alt+J 打开面板看全文）、在跑的负责 agent、久未交回的负责 agent、接收程序的故障、插件已更新待重启；
+// - 子代理写好了却被 omp 压着的交回：由这里送达并叫醒主会话（agents.ts）；
+// - 久未交回的子代理：只提示用户并标在固定区（跑了多久、最近一步），不送进会话、不起模型回合；
 // - 哪些任务正在被审查：写给负责 agent 那一侧，审查出结论前先不把结果发出去。
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
@@ -49,6 +50,7 @@ const LOADED = codeStamp();
 interface Job { id: string; type?: string; agentId?: string; startTime?: number }
 interface Rows { render(width: number): string[] }
 interface Ui {
+	notify?(message: string, level: "info" | "warning" | "error"): void;
 	setWidget?(key: string, content: string[] | (() => Rows) | undefined, options?: { placement: "aboveEditor" | "belowEditor" }): void;
 	rerenderMessage?(timestamp: number): void;
 }
@@ -58,7 +60,7 @@ export interface ScreenDeps {
 	session(): string | undefined;
 	sessionDir(): string | undefined; // 主会话的子代理会话文件所在目录
 	userTurn(): boolean; // 这一轮是用户发话引起的
-	send(message: Message): void; // 给主会话送一条消息并叫醒它
+	send(message: Message): void; // 给主会话送一条消息并叫醒它：只用于被 omp 压着的交回
 }
 
 export const width = (s: string): number => (globalThis as { Bun?: { stringWidth(s: string): number } }).Bun?.stringWidth(s) ?? s.length;
@@ -163,8 +165,9 @@ export function createScreen(deps: ScreenDeps) {
 	let current: Fault[] = []; // 现在显示给用户、写给模型的故障
 	let offered = new Set<string>(); // 最近一次写给模型时标成「新出现」的：它回了话才算告诉过
 
-	// ---------- 久未交回 ----------
+	// ---------- 久未交回：提示用户、标在固定区，不叫醒主会话 ----------
 	const nextStall = new Map<string, number>(); // 任务的这一次运行 → 下一次到多少分钟提醒
+	let stalled = new Set<string>(); // 现在算久未交回的运行（每拍重算）：固定区单独标出
 	const heldSent = new Map<string, number>(); // 子代理 → 程序替它送达的最近一条交回是什么时候写的
 
 	// ---------- 插件已更新待重启、正在被审查的任务 ----------
@@ -175,8 +178,16 @@ export function createScreen(deps: ScreenDeps) {
 	const widget = (ui: Ui, jobs: Job[]) => {
 		const l = readTable();
 		const tail: string[] = [];
-		const busy = jobs.map(j => describe(l, j)).filter((s): s is string => !!s);
+		const busy: string[] = [];
+		const slow: string[] = [];
+		for (const j of jobs) {
+			const late = stalled.has(runKey(j));
+			const row = describe(l, j, late);
+			if (row) (late ? slow : busy).push(row);
+		}
 		if (busy.length) tail.push(`🏃 在跑：${busy.join("；")}`);
+		for (const row of slow.slice(0, 3)) tail.push(`⏱ 久未交回：${row}`);
+		if (slow.length > 3) tail.push(`… 另有 ${slow.length - 3} 个`);
 		if (current.length) tail.push(`⚠️ ${current.map(f => f.text).join("；")}`);
 		if (stale) tail.push("🔄 插件已更新：重启会话（omp -c）后生效");
 		const groups = pendingList(l);
@@ -192,15 +203,21 @@ export function createScreen(deps: ScreenDeps) {
 		const dir = deps.sessionDir();
 		return dir ? lastStep(join(dir, `${agent}.jsonl`)) : undefined;
 	};
+	const runKey = (j: Job) => `${j.id}:${j.startTime}`;
+	// 最近一步，给人看的一句；late（久未交回）时带上这一步已经多久
+	const doingOf = (step: Step | undefined, late: boolean, now = Date.now()): string => {
+		if (!step) return "";
+		const since = late ? `（${span(minutes(now - step.since))}前${step.ended ? "" : "开始"}）` : "";
+		if (step.ended) return `已写完交回${since}，它后台还有活在跑`;
+		return step.what ? (late ? `最近一步「${step.what}」${since}` : step.what) : "";
+	};
 	// 一个在跑的子代理，给人看的一句：哪个任务、跑了多久、在做什么。不是任务的负责 agent 或审查者的不说
-	function describe(l: Table, j: Job): string | undefined {
+	function describe(l: Table, j: Job, late = false): string | undefined {
 		const agent = j.agentId ?? j.id;
 		const task = j.type === "task" && !agent.includes(".") ? taskOfJob(l, agent) : undefined;
 		if (!task) return undefined;
-		const ran = j.startTime ? span(minutes(Date.now() - j.startTime)) : "";
-		const step = stepOf(agent);
-		const doing = step?.ended ? "已写完交回，它后台还有活在跑" : (step?.what ?? "");
-		return [task, ran, doing].filter(Boolean).join(" · ");
+		const ran = j.startTime ? `${late ? "已跑 " : ""}${span(minutes(Date.now() - j.startTime))}` : "";
+		return [task, ran, doingOf(stepOf(agent), late)].filter(Boolean).join(" · ");
 	}
 
 	return {
@@ -307,34 +324,30 @@ export function createScreen(deps: ScreenDeps) {
 					});
 				}
 			}
-			// 久未交回：到点叫醒主会话去看一眼，之后每次翻倍
+			// 久未交回：到点提示用户一次（之后每次间隔翻倍），固定区一直标着它跑了多久、最近一步是什么。
+			// 只动屏幕：不往会话里送消息，不起模型回合；要不要去催由用户定（Alt+A 进 Agent Hub 直接跟它说）
 			const every = settings().stall_minutes;
 			const live = new Set<string>();
+			const late = new Set<string>();
 			for (const j of jobs) {
 				const agent = j.agentId ?? j.id;
 				const task = j.type === "task" && !agent.includes(".") && j.startTime ? taskOfJob(l, agent) : undefined;
 				if (!task || !j.startTime) continue;
-				const key = `${j.id}:${j.startTime}`;
+				const key = runKey(j);
 				live.add(key);
 				const ran = minutes(now - j.startTime);
-				const due = nextStall.get(key) ?? every;
-				if (every <= 0 || ran < due) continue;
+				if (every <= 0 || ran < every) continue;
 				const step = stepOf(agent);
 				// 它这一轮已经写完、那条交回程序也送达了：主会话手里有东西可处理，不算久未交回
 				if (step?.ended && (heldSent.get(agent) ?? 0) >= step.since) continue;
+				late.add(key);
+				const due = nextStall.get(key) ?? every;
+				if (ran < due) continue;
 				nextStall.set(key, due * 2);
-				const doing = step?.ended
-					? `It finished its last turn ${minutes(now - step.since)} min ago but still has a background job or helper running, which keeps omp from reporting it as done.`
-					: step?.what
-						? `Last step: "${step.what}", started ${minutes(now - step.since)} min ago.`
-						: "";
-				deps.send({
-					customType: "dispatch-desk-stall",
-					content: `[NO HAND-BACK · agent://${agent} (task ${task}) has been running for ${ran} min without handing back] ${doing} Look at what it is doing (read history://${agent}). If it is stuck or waiting on something slow, write agent://${agent} to make it report progress, stop the background work, or change approach. Tell the operator only if they are waiting on this task or it needs them; otherwise reply with one short line.`,
-					display: true,
-					attribution: "agent",
-				});
+				const doing = doingOf(step, true, now);
+				ui.notify?.(`⏱ ${task} 的负责 agent（${agent}）已跑 ${span(ran)}没交回${doing ? `：${doing}` : ""}。Alt+A 可以直接看它、催它`, "warning");
 			}
+			stalled = late;
 			for (const key of nextStall.keys()) if (!live.has(key)) nextStall.delete(key);
 			for (const agent of heldSent.keys()) if (!jobs.some(j => (j.agentId ?? j.id) === agent)) heldSent.delete(agent);
 

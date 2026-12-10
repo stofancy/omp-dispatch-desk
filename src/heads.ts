@@ -166,8 +166,7 @@ export function rowFor(l: Table, customType: string, content: string): string | 
 		return `📨 外部消息 ${lines.length} 条：${[...others, ...reminders.map(r => `提醒 ${r}`)].join("；")}`;
 	}
 	if (customType === "dispatch-desk-report") {
-		const what = /\[REPORT · task ([^·\]]+?) ·/.exec(content)?.[1]?.trim() ?? "?";
-		return `📄 ${what} 的汇报（审查已通过，程序原样贴出；展开看全文开头）`;
+		return content.split("\n")[0]; // 第一行就是给用户看的那一行（未核对、核对结果、没放行的外发）
 	}
 	const t = triggersOf({ role: "custom", customType, content })[0];
 	if (!t || t.kind === "inbox" || !t.agent) return undefined;

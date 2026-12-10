@@ -230,6 +230,7 @@ export function taskCard(t: Task, l?: Table, role: CardRole = "owner"): string {
 		`任务：${t.name}${t.title ? ` ${t.title}` : ""}`,
 		`目标：${t.goal || "（没登记）"}`,
 		`完成判据：${t.doneWhen || "（没登记）"}`,
+		...(l ? [...(l.items.get(t.name)?.values() ?? [])].filter(i => i.contract && !isDone(i.status)).map(i => `事项 ${i.id} 的合同（审查只对它判，合同外的发现记可改进）：${i.contract}`) : []),
 		...taskDetails(t),
 		`盯的外部输入：${t.watch.length ? t.watch.join("；") : "（无）"}`,
 		...(decided.length ? [`用户对这个任务已定的事（最近 ${decided.length} 条，原文）：`, ...decided.map(d => `- ${String(d.date ?? d.ts.slice(0, 10))}：${tail(String(d.text), DECISION_MAX)}`)] : []),
@@ -243,52 +244,16 @@ export function taskCard(t: Task, l?: Table, role: CardRole = "owner"): string {
 function failedReviews(l: Table, t: Task): string[] {
 	const out: string[] = [];
 	const block = (what: string, r: Review) => out.push(`### ${what}（${r.by}，${when(r.at)}）`, r.findings || "（没写发现）");
-	if (t.review?.verdict === "fail" && !isDone(t.status)) block("整个任务", t.review);
-	for (const i of l.items.get(t.name)?.values() ?? []) if (i.review?.verdict === "fail" && !isDone(i.status)) block(`[${i.id}] ${i.title}`, i.review);
-	return out;
-}
-
-// 汇报文件：相对路径按数据目录算；读不到返回 undefined
-export const reportPath = (path: string) => (isAbsolute(path) ? path : join(HOME, path));
-export function readReport(path: string): { text: string; hash: string } | undefined {
-	try {
-		const text = readFileSync(reportPath(path), "utf8");
-		return { text, hash: createHash("sha256").update(text).digest("hex") };
-	} catch {
-		return undefined;
-	}
-}
-
-// 审查通过、还没贴给用户的汇报：通过时记下的路径和内容哈希要和现在一致（通过后改了文件或换了路径，就等新的审查，不贴）
-export interface DueReport { task: string; item?: string; path: string; by: string; at: string; text: string }
-export function dueReports(l: Table): DueReport[] {
-	const out: DueReport[] = [];
-	const check = (task: string, item: string | undefined, current: string | undefined, r: Review | undefined, shown: string | undefined) => {
-		if (!current || r?.verdict !== "pass" || !r.report || !r.reportHash || shown === r.at || r.report !== current) return;
-		const now = readReport(current);
-		if (now?.hash === r.reportHash) out.push({ task, ...(item ? { item } : {}), path: current, by: r.by, at: r.at, text: now.text });
+	// 每个审查者各留一份：并行审查同一件互不覆盖；某个审查者最近一次是不通过的才带
+	// 不通过的发现要等负责 agent 改过（事项或汇报更新晚于那次不通过）、之后又有人审通过，才不再带；晚到的并行通过不抹掉别人的未修阻断
+	const fails = (rs: Record<string, Review> | undefined, updated: string | undefined) => {
+		const all = Object.values(rs ?? {});
+		const lastPass = all.filter(r => r.verdict === "pass").map(r => r.at).sort().at(-1) ?? "";
+		return all.filter(r => r.verdict === "fail" && !(updated && updated > r.at && lastPass > updated)).sort((a, b) => a.at.localeCompare(b.at));
 	};
-	for (const t of l.tasks.values()) {
-		check(t.name, undefined, t.report, t.review, t.reportShown);
-		for (const i of l.items.get(t.name)?.values() ?? []) check(t.name, i.id, i.report, i.review, i.reportShown);
-	}
+	if (!isDone(t.status)) for (const r of fails(t.reviews, t.reportAt)) block("整个任务", r);
+	for (const i of l.items.get(t.name)?.values() ?? []) if (!isDone(i.status)) for (const r of fails(i.reviews, i.updated)) block(`[${i.id}] ${i.title}`, r);
 	return out;
-}
-
-export const REPORT_HEAD_LINES = 12;
-// 汇报开头：用审查通过的那一版内容，跳过开头的空行，取前 12 行，原样不改
-export function reportMessage(r: DueReport): string {
-	const lines = r.text.split("\n");
-	const start = lines.findIndex(s => s.trim());
-	const head = start < 0 ? "（汇报文件是空的）" : lines.slice(start, start + REPORT_HEAD_LINES).join("\n").trimEnd();
-	const what = `${r.task}${r.item ? ` / ${r.item}` : ""}`;
-	return [
-		`[REPORT · task ${what} · review passed by ${r.by}] Delivered by the program, verbatim: the first ${REPORT_HEAD_LINES} lines of the owner's report. The operator already sees it on screen. Do not rewrite, summarise or repeat it; add at most one line of your own starting with 「主会话：」 (your judgement, a conflict with a recorded decision, or what it means for other tasks).`,
-		"────",
-		head,
-		"────",
-		`全文：${reportPath(r.path)}`,
-	].join("\n");
 }
 
 // 交接包：原来的负责 agent 会话没了（文件被删、换了主会话），只能新派时注入给新的那个。

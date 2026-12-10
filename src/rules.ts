@@ -71,7 +71,7 @@ export function renderRules(template: string, s: RuleSettings): string {
 		wake_lines: String(s.wake_lines),
 		max_asks: String(s.max_asks),
 		cold_read: s.cold_read
-			? "\n- 发给别人的消息，发出前用 `completion()` 低档单次调用冷读：只给原文和读者角色，让它答「这是什么、要我做什么、哪句看不懂」；答不上来就重写。"
+			? "\n- 冷读并进出稿，只做一轮：终稿写完，用 `completion()` 低档单次调用，只给原文和读者角色，让它列出缺陷（哪句看不懂、哪个事实没出处、哪里替人表态），不要结论、不来回。你改掉能改的，登记发件箱时附核对结果（`check`：通过 / 有几条没改）和一行「改了什么」（`changes`）。"
 			: "",
 	};
 	return template.replace(/\{\{(\w+)\}\}/g, (all, key: string) => values[key] ?? all);

@@ -1,6 +1,6 @@
 // 屏幕上给用户看的东西，和主会话自己看不到的子代理状态：
 // - 每条回复上方的标头（heads.ts 出文字，这里记住哪条回复画哪一行）；
-// - 输入框上方的固定区：等用户定的事、在跑的负责 agent、接收程序的故障、插件已更新待重启；
+// - 输入框上方的固定区：等用户的事每件一行（Alt+J 打开面板看全文）、在跑的负责 agent、接收程序的故障、插件已更新待重启；
 // - 子代理写好了却被 omp 压着的交回、久未交回的子代理：由这里叫醒主会话（agents.ts）；
 // - 哪些任务正在被审查：写给负责 agent 那一侧，审查出结论前先不把结果发出去。
 import { createHash } from "node:crypto";
@@ -12,7 +12,8 @@ import { type Fault, faults, readHealth } from "./health";
 import { HEADS, HELD, PLUGIN_ROOT, REVIEWING, WATCH_PLAN } from "./paths";
 import { settings } from "./rules";
 import { sources } from "./setup";
-import { pendingByTask, type PendingGroup } from "./derive";
+import { pendingCards } from "./panel";
+import { pendingList } from "./pending";
 import { type Table, logError, openItems, openTasks, ownerOfReviewer, readTable, taskOfReviewer, writeAtomic } from "./table";
 import type { Monitoring } from "./views";
 import { observed, watchPlan } from "./watch";
@@ -21,7 +22,6 @@ import { planWatching, readPrStatus } from "./prs";
 const WIDGET_KEY = "dispatch-desk";
 const HELD_GRACE_MS = 15_000; // 子代理写完交回后这么久 omp 还没送，就由程序送
 const HEADS_KEPT = 400;
-const ASK_CARD_MAX = 6; // 卡片最多画几件，其余看看板
 const STAMP_EVERY_MS = 60_000;
 
 // 插件自己的代码和自带的规则算一个指纹（测试文件不算）。进程启动时记下；之后对不上，就是磁盘上的插件已经更新、这个进程还在跑旧的
@@ -71,9 +71,9 @@ export interface ScreenDeps {
 	send(message: Message): void; // 给主会话送一条消息并叫醒它
 }
 
-const width = (s: string): number => (globalThis as { Bun?: { stringWidth(s: string): number } }).Bun?.stringWidth(s) ?? s.length;
+export const width = (s: string): number => (globalThis as { Bun?: { stringWidth(s: string): number } }).Bun?.stringWidth(s) ?? s.length;
 const cols = () => process.stdout.columns ?? 100;
-function clipTo(s: string, max: number): string {
+export function clipTo(s: string, max: number): string {
 	if (width(s) <= max) return s;
 	let out = s;
 	while (out.length > 1 && width(out) > max - 1) out = out.slice(0, -1);
@@ -83,7 +83,7 @@ const minutes = (ms: number) => Math.max(0, Math.round(ms / 60_000));
 const span = (min: number) => (min < 60 ? `${min} 分钟` : `${Math.floor(min / 60)} 小时${min % 60 ? ` ${min % 60} 分` : ""}`);
 
 // 按宽度折行（按显示宽度，中文算两格）
-function wrap(s: string, max: number): string[] {
+export function wrap(s: string, max: number): string[] {
 	const out: string[] = [];
 	let rest = s;
 	while (width(rest) > max) {
@@ -93,45 +93,6 @@ function wrap(s: string, max: number): string[] {
 		rest = rest.slice(cut);
 	}
 	out.push(rest);
-	return out;
-}
-
-// 提问和单独等用户动手的事项按任务合并，和看板「总览」用同一组数据。
-export function askCards(groups: PendingGroup[], cols: number): string[] {
-	if (!groups.length) return [];
-	const w = Math.max(20, cols - 1);
-	const total = groups.reduce((n, g) => n + g.asks.length + g.items.length, 0);
-	const first = groups.find(g => g.asks.length)?.asks[0];
-	const reply = first ? ` · 拍板的回复「编号 选项」，如「${first.n} ${first.recommend ?? first.options?.[0]?.option ?? "做"}」` : "";
-	const out = [clipTo(`⏳ 等你 ${total} 件${reply}`, w)];
-	const indent = (prefix: string, text: string, lines = 3) => {
-		const room = Math.max(10, w - width(prefix));
-		const body = wrap(text.replace(/\s+/g, " "), room);
-		const kept = body.slice(0, lines);
-		if (body.length > lines) kept[lines - 1] = clipTo(`${kept[lines - 1]}…`, room);
-		return kept.map((s, i) => `${i ? " ".repeat(width(prefix)) : prefix}${s}`);
-	};
-	let drawn = 0;
-	for (const g of groups) {
-		if (drawn >= ASK_CARD_MAX) break;
-		out.push(clipTo(`┌ ${g.task}${g.title ? ` ${g.title}` : ""} · ${g.asks.length + g.items.length} 件`, w));
-		for (const a of g.asks) {
-			if (drawn >= ASK_CARD_MAX) break;
-			drawn++;
-			out.push(...indent(`│ #${a.n} `, a.text, 2));
-			if (a.background) out.push(...indent("│    背景：", a.background));
-			for (const o of a.options ?? []) out.push(...indent(`│    ${o.option === a.recommend ? "★" : "·"} ${o.option} → `, o.consequence, 2));
-			if (a.recommend) out.push(...indent("│    推荐：", `${a.recommend}${a.why ? `（${a.why}）` : ""}`, 2));
-		}
-		for (const i of g.items) {
-			if (drawn >= ASK_CARD_MAX) break;
-			drawn++;
-			out.push(...indent("│ ◆ ", `${i.id} ${i.title}（等你动手）`, 2));
-			if (i.next) out.push(...indent("│    ", i.next, 2));
-		}
-		out.push("└");
-	}
-	if (total > drawn) out.push(clipTo(`   … 还有 ${total - drawn} 件，见看板「总览」`, w));
 	return out;
 }
 
@@ -232,13 +193,13 @@ export function createScreen(deps: ScreenDeps) {
 		if (busy.length) tail.push(`🏃 在跑：${busy.join("；")}`);
 		if (current.length) tail.push(`⚠️ ${current.map(f => f.text).join("；")}`);
 		if (stale) tail.push("🔄 插件已更新：重启会话（omp -c）后生效");
-		const groups = pendingByTask(l);
+		const groups = pendingList(l);
 		const next = JSON.stringify([groups, tail]);
 		if (next === shown) return;
 		shown = next;
 		if (!groups.length && !tail.length) return ui.setWidget?.(WIDGET_KEY, undefined, { placement: "aboveEditor" });
 		// 画成行对象：按实际宽度折行，不受字符串数组 10 行的限制
-		ui.setWidget?.(WIDGET_KEY, () => ({ render: (w: number) => [...askCards(groups, w), ...tail.map(s => clipTo(s, Math.max(20, w - 1)))] }), { placement: "aboveEditor" });
+		ui.setWidget?.(WIDGET_KEY, () => ({ render: (w: number) => [...pendingCards(groups, w), ...tail.map(s => clipTo(s, Math.max(20, w - 1)))] }), { placement: "aboveEditor" });
 	};
 
 	const stepOf = (agent: string): Step | undefined => {

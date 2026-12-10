@@ -11,6 +11,10 @@ export interface Action {
 export function isSingleCommand(cmd: string): boolean {
 	const t = cmd.trim();
 	if (/<<|\$\(|`/.test(t) || /^[({]/.test(t) || /^(for|while|until|if|case)\b/.test(t)) return false;
+	// 引号外的单个 &（后台运行，shell 当两条命令）：&&、>&、&>、|& 都不是这个意思，前三种在别处处理，|& 当管道
+	const bare = t.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "''").replace(/\\./g, "");
+	if (/(?<![&>|])&(?![&>])/.test(bare.replace(/\d*>&\d*-?/g, ""))) return false;
+	if (/\|&/.test(bare)) return false;
 	return commands(t).filter(c => c.trim()).length === 1;
 }
 

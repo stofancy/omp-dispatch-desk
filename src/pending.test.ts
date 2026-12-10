@@ -201,3 +201,28 @@ test("Review9 探针：回执原样带 message.text、body、fields 时，正文
 	const g8 = receiptIds({ type: "mcp", target: "mcp__atlassian_editjiraissue", link: "" }, p8);
 	expect(["CNP-1165", "CNP-1166", "CNP-1000"].map(k => sameTarget(k, g8))).toEqual([true, false, false]);
 });
+
+test("单命令边界：Q1–Q7 多段命令一律不给标识（❔）；各路径单条真实写入给标识", async () => {
+	const { receiptsOf } = await import("./remote");
+	const run = (cmd: string, out: string) => receiptsOf("bash", { command: cmd }, out, false).map(a => receiptIds(a));
+	const J = JSON.stringify;
+	const none = (cmd: string, out: string) => {
+		const r = run(cmd, out);
+		for (const g of r) expect([...g].filter(x => x !== "")).toEqual([]);
+	};
+	none("gh pr view 33 --comments; gh pr comment 32 --body x", "x\nhttps://github.com/o/r/pull/33\n--\nhttps://github.com/o/r/pull/32#issuecomment-9");
+	none("cat body.md; gh pr comment 32 -F body.md", "https://github.com/o/r/pull/33\n\nhttps://github.com/o/r/pull/32#issuecomment-9");
+	none("gh api repos/o/r/issues/33/comments; gh api -X POST repos/o/r/issues/32/comments -f body=y", `${J([{ html_url: "https://github.com/o/r/issues/33#issuecomment-5" }])}\n${J({ html_url: "https://github.com/o/r/issues/32#issuecomment-6" })}`);
+	const rg = J({ ok: true, channel: "C0123ABC", message: { thread_ts: "1700000000.123456" } });
+	const pm = J({ ok: true, channel: "C0777XYZ", ts: "1700000006.000001" });
+	none("slack-api.sh reactions.get channel=C0123ABC; slack-api.sh chat.postMessage channel=C0777XYZ text=y", `${rg}\n${pm}`);
+	none("slack-api.sh chat.getPermalink channel=C0123ABC; slack-api.sh chat.postMessage channel=C0777XYZ text=y", `${J({ ok: true, channel: "C0123ABC", permalink: "https://serko.slack.com/archives/C0123ABC/p1700000000123456" })}\n${pm}`);
+	none("mcp__atlassian_getjiraissue CNP-1166; mcp__atlassian_addoreditjiraissuecomment CNP-1165 --commentBody x", `${J({ key: "CNP-1166", self: "https://serko.atlassian.net/rest/api/3/issue/2" })}\n${J({ data: { message: "ok", commentId: "1" } })}`);
+	// 正例：单条真实写入
+	const [g] = run("gh pr comment 32 -b hi", "https://github.com/o/r/pull/32#issuecomment-9\n");
+	expect(sameTarget("https://github.com/o/r/pull/32", g)).toBe(true);
+	const [ga] = run("gh api -X POST repos/o/r/issues/32/comments -f body=y", J({ html_url: "https://github.com/o/r/issues/32#issuecomment-6", body: "see https://github.com/o/r/pull/33" }));
+	expect([sameTarget("https://github.com/o/r/pull/32", ga), sameTarget("https://github.com/o/r/pull/33", ga)]).toEqual([true, false]);
+	const [gs] = run("slack-api.sh chat.postMessage channel=C0777XYZ thread_ts=1700000000.123456 text=x", J({ ok: true, channel: "C0777XYZ", ts: "1700000002.000200", message: { text: "x", thread_ts: "1700000000.123456" } }));
+	expect(sameTarget("https://serko.slack.com/archives/C0777XYZ/p1700000000123456", gs)).toBe(true);
+});

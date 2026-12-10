@@ -245,13 +245,14 @@ function failedReviews(l: Table, t: Task): string[] {
 	const out: string[] = [];
 	const block = (what: string, r: Review) => out.push(`### ${what}（${r.by}，${when(r.at)}）`, r.findings || "（没写发现）");
 	// 每个审查者各留一份：并行审查同一件互不覆盖；某个审查者最近一次是不通过的才带
-	const fails = (rs: Record<string, Review> | undefined) => {
+	// 不通过的发现要等负责 agent 改过（事项或汇报更新晚于那次不通过）、之后又有人审通过，才不再带；晚到的并行通过不抹掉别人的未修阻断
+	const fails = (rs: Record<string, Review> | undefined, updated: string | undefined) => {
 		const all = Object.values(rs ?? {});
-		const lastPass = all.filter(r => r.verdict === "pass").map(r => r.at).sort().at(-1) ?? ""; // 之后有人审通过了，更早的不通过不再带
-		return all.filter(r => r.verdict === "fail" && r.at > lastPass).sort((a, b) => a.at.localeCompare(b.at));
+		const lastPass = all.filter(r => r.verdict === "pass").map(r => r.at).sort().at(-1) ?? "";
+		return all.filter(r => r.verdict === "fail" && !(updated && updated > r.at && lastPass > updated)).sort((a, b) => a.at.localeCompare(b.at));
 	};
-	if (!isDone(t.status)) for (const r of fails(t.reviews)) block("整个任务", r);
-	for (const i of l.items.get(t.name)?.values() ?? []) if (!isDone(i.status)) for (const r of fails(i.reviews)) block(`[${i.id}] ${i.title}`, r);
+	if (!isDone(t.status)) for (const r of fails(t.reviews, t.reportAt)) block("整个任务", r);
+	for (const i of l.items.get(t.name)?.values() ?? []) if (!isDone(i.status)) for (const r of fails(i.reviews, i.updated)) block(`[${i.id}] ${i.title}`, r);
 	return out;
 }
 

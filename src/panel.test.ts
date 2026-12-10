@@ -51,3 +51,11 @@ test("已读只算打开时的第一件和用户自己换到的那件；拍板�
 	expect(countsAsRead("user", 1, 1)).toBe(false);
 	expect(countsAsRead("after-action", 0, 1)).toBe(false);
 });
+
+test("只有左键按下才触发按钮：右键、中键、松开都不算", async () => {
+	const { isLeftPress } = await import("./panel");
+	expect(isLeftPress({ action: "press", button: "left" })).toBe(true);
+	expect(isLeftPress({ action: "press", button: "right" })).toBe(false);
+	expect(isLeftPress({ action: "press", button: "middle" })).toBe(false);
+	expect(isLeftPress({ action: "release", button: "left" })).toBe(false);
+});

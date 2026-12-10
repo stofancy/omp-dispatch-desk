@@ -30,7 +30,7 @@ import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutput
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
-import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, hitAt, keyAction, keyLabel, paintPanel } from "./panel";
+import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, isLeftPress, hitAt, keyAction, keyLabel, paintPanel } from "./panel";
 import { BLOCK_FORMAT, askFile, decisionVersion, idsOf, receiptIds, pendingList, blockOf, decidedError, dueNotices, isOutbound, reconcile, readReport, writeAskFile } from "./pending";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
@@ -572,7 +572,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					onMouse: (e: { row: number; col: number; button?: string; action?: string }) => {
 						if (e.button === "wheel-down") return apply({ scroll: st.scroll + 3 });
 						if (e.button === "wheel-up") return apply({ scroll: Math.max(0, st.scroll - 3) });
-						if (e.action !== "press" || !painted) return false;
+						if (!isLeftPress(e) || !painted) return false;
 						return apply(hitAt(painted, e.row, e.col) as Hit);
 					},
 				});
@@ -1137,7 +1137,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				}
 				return { content: [{ type: "text", text: `question number ${n}${decided ? `\n${decided}\nIf one of these already answers it, close ${n} now (action=close) instead of asking.` : ""}${hint}` }] };
 			}
-			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }), ...(ask && !ask.send ? decisionVersion(ask, "") : {}) }, ctx);
+			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }), ...(ask ? decisionVersion(ask, p.text) : {}) }, ctx);
 			if (ask) record({ sid: s, kind: "ask_close", line, n: ask.n, outcome: p.text, by: "operator" });
 			return { content: [{ type: "text", text: "decision recorded" }] };
 		},

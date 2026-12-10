@@ -138,8 +138,8 @@ export function decisionVersion(ask: Ask, answer: string): Record<string, string
 	const word = answer.trim();
 	// 只认整词：「不放行」「不同意」都不算放行
 	if (ask.send && (word === "放行" || word === "发" || (word === "整类放行" && ask.send.class))) {
-		const now = readReport(ask.send.path);
-		if (now) out.release_hash = now.hash;
+		// 放行绑登记时的终稿哈希，不重读磁盘：登记后文件被改成别的稿，releaseState 会读出「放行后终稿改过」，不会给没看过的那版盖章
+		out.release_hash = ask.send.hash;
 		if (word === "整类放行" && ask.send.class) Object.assign(out, { release_class: ask.send.class, release_to: ask.send.to });
 	}
 	return out;
@@ -237,13 +237,13 @@ export function sameTarget(to: string, got: Set<string>): boolean {
 // 放行了 → sent；对上了一件还没放行（或放行后改过）的 → unreleased（真的抢先发了）；回执没标识或对不上任何一件 → unmatched（要人看一眼，不算没放行）
 export type Reconcile = { kind: "sent"; n: number } | { kind: "unreleased"; n: number } | { kind: "class" } | { kind: "unmatched" };
 export function reconcile(l: Table, line: string, got: Set<string>): Reconcile {
-	let early: number | undefined;
-	for (const [n, { line: at, send }] of l.sends) {
-		if (l.sent.has(n) || at !== line || !sameTarget(send.to, got)) continue;
-		if (releaseState(l, n, send) === "released") return { kind: "sent", n };
-		early ??= n;
+	// 同任务同目标有不止一件没发的：回执分不出是哪一件，进 ❔；只有唯一候选才记账
+	const cands = [...l.sends].filter(([n, { line: at, send }]) => !l.sent.has(n) && at === line && sameTarget(send.to, got));
+	if (cands.length > 1) return { kind: "unmatched" };
+	if (cands.length === 1) {
+		const [n, { send }] = cands[0];
+		return releaseState(l, n, send) === "released" ? { kind: "sent", n } : { kind: "unreleased", n };
 	}
-	if (early !== undefined) return { kind: "unreleased", n: early };
 	if (classReleased(l, line, got)) return { kind: "class" };
 	return { kind: "unmatched" };
 }
@@ -365,7 +365,8 @@ export function pendingList(l: Table): Pending[] {
 			opened: a.opened,
 			...(a.send ? { send: a.send, release: releaseState(l, a.n, a.send) } : {}),
 		};
-		if (!a.report) out.push({ ...base, title: a.text, options: a.options ?? [], ...(a.recommend ? { recommend: a.recommend } : {}), staleBody: false });
+		// 发件箱的选项（放行／不发）来自登记，终稿只是正文：不走「要你定」块解析
+		if (!a.report || a.send) out.push({ ...base, title: a.text, options: a.options ?? [], ...(a.recommend ? { recommend: a.recommend } : {}), staleBody: false });
 		else out.push(fromBlock(l, base, a.text));
 	}
 	for (const [task, byTask] of l.items) {

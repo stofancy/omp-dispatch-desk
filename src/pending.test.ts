@@ -231,3 +231,35 @@ test("单命令边界：Q1–Q7 多段命令一律不给标识（❔）；各路
 	const [gs] = run("slack-api.sh chat.postMessage channel=C0777XYZ thread_ts=1700000000.123456 text=x", J({ ok: true, channel: "C0777XYZ", ts: "1700000002.000200", message: { text: "x", thread_ts: "1700000000.123456" } }));
 	expect(sameTarget("https://serko.slack.com/archives/C0777XYZ/p1700000000123456", gs)).toBe(true);
 });
+
+test("PR 评论修复：发件箱面板有放行／不发按钮；放行绑登记时哈希；同目标多件进 ❔；自然语言放行也记哈希", () => {
+	const dir = mkdtempSync(join(tmpdir(), "fix-"));
+	try {
+		const file = join(dir, "d.md");
+		writeFileSync(file, "稿 A"); // 纯 Markdown 终稿，没有「要你定」块
+		const { createHash } = require("node:crypto");
+		const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+		const send = { to: "C0123ABC", as: "P", path: file, hash: sha("稿 A"), check: "pass" };
+		const opts = [{ option: "放行", consequence: "发出" }, { option: "不发", consequence: "不发" }];
+		const base = [ev(0, "ask", "A", { n: 1, text: "发给 #c", options: opts, recommend: "放行", report: file, send })];
+		// 1) 面板里发件项带按钮
+		expect(pendingList(foldEvents(base))[0].options.map(o => o.option)).toEqual(["放行", "不发"]);
+		// 2) TOCTOU：显示 A 稿后文件被改成 B，再放行：记的是登记时的 A 哈希，不是 B，放行不算数
+		writeFileSync(file, "稿 B");
+		const ask = foldEvents(base).asks.get(1)!;
+		expect(decisionVersion(ask, "放行").release_hash).toBe(sha("稿 A"));
+		const l = foldEvents([...base, ev(1, "decision", "A", { n: 1, text: "放行", ...decisionVersion(ask, "放行") })]);
+		expect(pendingList(l)[0].release).toBe("changed");
+		// 3) 自然语言放行（tasktable_ask decide）走同一个 decisionVersion，text 是整词「放行」时记哈希
+		expect(decisionVersion(ask, "放行")).toHaveProperty("release_hash");
+		expect(decisionVersion(ask, "不放行")).not.toHaveProperty("release_hash");
+		// 4) 同任务同目标两件没发：回执分不出是哪件 → ❔
+		writeFileSync(file, "稿 A");
+		const two = foldEvents([...base, ev(1, "ask", "A", { n: 2, text: "再发", report: file, send: { ...send, hash: sha("稿 A") }, options: opts })]);
+		expect(reconcile(two, "A", new Set(["slack:C0123ABC"]))).toEqual({ kind: "unmatched" });
+		// 只有一件时照常：未放行 → unreleased
+		expect(reconcile(foldEvents(base), "A", new Set(["slack:C0123ABC"]))).toEqual({ kind: "unreleased", n: 1 });
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});

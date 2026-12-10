@@ -93,6 +93,9 @@ export function actionTarget(l: Table, p: Pending): { ask?: Ask } | undefined {
 	return ask ? { ask } : undefined;
 }
 
+// 只有左键按下才触发按钮：右键、中键不拍板
+export const isLeftPress = (e: { button?: string; action?: string }) => e.action === "press" && e.button === "left";
+
 // 什么时候算用户看过选中的那份汇报：打开面板时的第一件，或用户用按键、点击换到的那件；拍完板自动落到下一件不算
 export type ReadCause = "open" | "user" | "after-action";
 export const countsAsRead = (cause: ReadCause, before: number, after: number) => cause === "open" || (cause === "user" && before !== after);

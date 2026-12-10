@@ -147,7 +147,7 @@ test("任务卡三方同一份：带本任务决定原文和没通过的审查�
 	expect(taskCard(t, l, "main")).toBe(reviewer);
 	expect(owner.startsWith(reviewer.replace("</task-card>", ""))).toBe(true);
 	expect(owner).toContain("补写");
-	const passed = foldEvents([ev(0, "task", "A", { agent: "TaskA", done_when: "x" }), ev(1, "item", "A", { id: "T1", title: "结论" }), ev(2, "review", "A", { item: "T1", verdict: "fail", by: "R", evidence: "e", findings: "旧发现" }), ev(3, "review", "A", { item: "T1", verdict: "pass", by: "R2", evidence: "e" })]);
+	const passed = foldEvents([ev(0, "task", "A", { agent: "TaskA", done_when: "x" }), ev(1, "item", "A", { id: "T1", title: "结论" }), ev(2, "review", "A", { item: "T1", verdict: "fail", by: "R", evidence: "e", findings: "旧发现" }), ev(3, "item", "A", { id: "T1", next: "改了" }), ev(4, "review", "A", { item: "T1", verdict: "pass", by: "R2", evidence: "e" })]);
 	expect(taskCard(passed.tasks.get("A") as Task, passed, "owner")).not.toContain("旧发现");
 });
 

@@ -141,26 +141,26 @@ test("对账只看对方回来的标识：线程回复、Confluence 页面、PR 
 	const thread = "https://serko.slack.com/archives/C0123ABC/p1700000000123456";
 	// Slack 线程回复：回执里 channel 在顶层、thread_ts 在 message 里；正文 text 里贴了别的频道链接
 	const reply = JSON.stringify({ ok: true, channel: "C0123ABC", ts: "1700000001.000100", message: { text: "see https://serko.slack.com/archives/C0777XYZ/p1", thread_ts: "1700000000.123456" } });
-	expect(sameTarget(thread, receiptIds({ type: "slack.postMessage", target: "C0123ABC", link: "" }, reply))).toBe(true);
-	expect(sameTarget("https://serko.slack.com/archives/C0777XYZ/p1", receiptIds({ type: "slack.postMessage", target: "C0123ABC", link: "" }, reply))).toBe(false);
+	expect(sameTarget(thread, receiptIds({ ...{ type: "slack.postMessage", target: "C0123ABC", link: "" }, reply: reply }))).toBe(true);
+	expect(sameTarget("https://serko.slack.com/archives/C0777XYZ/p1", receiptIds({ ...{ type: "slack.postMessage", target: "C0123ABC", link: "" }, reply: reply }))).toBe(false);
 	// 顶层消息对不上登记的线程
 	const top = JSON.stringify({ ok: true, channel: "C0123ABC", ts: "1700000002.000100", message: { text: `follow-up of ${thread}` } });
-	expect(sameTarget(thread, receiptIds({ type: "slack.postMessage", target: "C0123ABC", link: "" }, top))).toBe(false);
+	expect(sameTarget(thread, receiptIds({ ...{ type: "slack.postMessage", target: "C0123ABC", link: "" }, reply: top }))).toBe(false);
 	// Confluence：返回的 _links.webui；正文 body 里提到别的页面不算
 	const page = JSON.stringify({ id: "123456789", body: { storage: { value: "see /pages/999999/x" } }, _links: { base: "https://serko.atlassian.net/wiki", webui: "/spaces/CNP/pages/123456789/Title" } });
-	const got = receiptIds({ type: "mcp", target: "mcp__atlassian_updateconfluencecontent", link: "" }, page);
+	const got = receiptIds({ ...{ type: "mcp", target: "mcp__atlassian_updateconfluencecontent", link: "" }, reply: page });
 	expect(sameTarget("https://serko.atlassian.net/wiki/spaces/CNP/pages/123456789/Title", got)).toBe(true);
 	expect(sameTarget("https://serko.atlassian.net/wiki/spaces/CNP/pages/999999/X", got)).toBe(false);
 	// GitHub 评论：html_url；ADO PR 评论线程：_links 里的 pullrequest 链接
 	const gh = JSON.stringify({ id: 1, html_url: "https://github.com/stofancy/omp-dispatch-desk/pull/32#issuecomment-1", body: "see #33 https://github.com/stofancy/omp-dispatch-desk/pull/33" });
-	expect(sameTarget("https://github.com/stofancy/omp-dispatch-desk/pull/32", receiptIds({ type: "mcp", target: "mcp__github_add_issue_comment", link: "" }, gh))).toBe(true);
-	expect(sameTarget("https://github.com/stofancy/omp-dispatch-desk/pull/33", receiptIds({ type: "mcp", target: "mcp__github_add_issue_comment", link: "" }, gh))).toBe(false);
+	expect(sameTarget("https://github.com/stofancy/omp-dispatch-desk/pull/32", receiptIds({ ...{ type: "mcp", target: "mcp__github_add_issue_comment", link: "" }, reply: gh }))).toBe(true);
+	expect(sameTarget("https://github.com/stofancy/omp-dispatch-desk/pull/33", receiptIds({ ...{ type: "mcp", target: "mcp__github_add_issue_comment", link: "" }, reply: gh }))).toBe(false);
 	// Jira 评论：回执里只有 key 时按 key 对；正文提到别的工单不算
 	const jira = JSON.stringify({ key: "CNP-1165", commentId: "368507", commentBody: "see CNP-1166" });
-	const jg = receiptIds({ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "" }, jira);
+	const jg = receiptIds({ ...{ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "" }, reply: jira });
 	expect([sameTarget("CNP-1165", jg), sameTarget("CNP-1166", jg), sameTarget("CNP-116", jg)]).toEqual([true, false, false]);
 	// 回执没有任何标识（只回了 commentId）：归「没法自动对账」，不算没放行
-	const bare = receiptIds({ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "" }, JSON.stringify({ commentId: "1" }));
+	const bare = receiptIds({ ...{ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "" }, reply: JSON.stringify({ commentId: "1" }) });
 	expect(bare.size).toBe(0);
 	const send = { to: "CNP-1165", as: "Parker", path: "/nonexistent", hash: "h", check: "pass" };
 	const l = foldEvents([ev(0, "ask", "A", { n: 1, text: "发", send })]);
@@ -173,7 +173,7 @@ test("对账只看对方回来的标识：线程回复、Confluence 页面、PR 
 
 test("Review9 探针：回执原样带 message.text、body、fields 时，正文和嵌套字段里的目标都不算", async () => {
 	const { receiptsOf } = await import("./remote");
-	const ids = (tool: string, args: Record<string, unknown>, out: string) => receiptsOf(tool, args, out, false).map(a => receiptIds(a, out));
+	const ids = (tool: string, args: Record<string, unknown>, out: string) => receiptsOf(tool, args, out, false).map(a => receiptIds(a));
 	// P1：发到 C0777XYZ，正文链接到 C0123ABC
 	const p1 = JSON.stringify({ ok: true, channel: "C0777XYZ", ts: "1700000001.000100", message: { text: "follow-up of <https://serko.slack.com/archives/C0123ABC/p1700000000123456>", ts: "1700000001.000100" } });
 	const [g1] = ids("bash", { command: "slack-api.sh chat.postMessage channel=C0777XYZ text=..." }, p1);
@@ -185,20 +185,20 @@ test("Review9 探针：回执原样带 message.text、body、fields 时，正文
 	// P9：同一次调用先读历史（带别的 permalink）再发
 	const p9 = `${JSON.stringify({ ok: true, messages: [{ text: "x", permalink: "https://serko.slack.com/archives/C0123ABC/p1700000000123456" }] })}\n${JSON.stringify({ ok: true, channel: "C0777XYZ", ts: "1700000003.000300" })}`;
 	const [g9] = ids("bash", { command: "slack-api.sh conversations.replies channel=C0777XYZ ts=1; slack-api.sh chat.postMessage channel=C0777XYZ text=x" }, p9);
-	expect([sameTarget("C0123ABC", g9), sameTarget("C0777XYZ", g9)]).toEqual([false, true]);
+	expect([sameTarget("C0123ABC", g9), sameTarget("C0777XYZ", g9)]).toEqual([false, false]); // 多段命令不给标识 → ❔
 	// P5：gh 单独成行的链接；命令正文里写的 #33 不算
 	const [g5] = ids("bash", { command: "gh pr comment 32 --body 'see https://github.com/stofancy/omp-dispatch-desk/pull/33'" }, "https://github.com/stofancy/omp-dispatch-desk/pull/32#issuecomment-1\n");
 	expect([sameTarget("https://github.com/stofancy/omp-dispatch-desk/pull/32", g5), sameTarget("https://github.com/stofancy/omp-dispatch-desk/pull/33", g5)]).toEqual([true, false]);
 	// P6 / CNP-1266 真实形状：Jira 评论回执只有 data.message、commentId、body，正文里的工单和 PR 都不算 → 没有标识
 	const p6 = JSON.stringify({ data: { message: "Comment added to CNP-1266 successfully", commentId: "363520", body: "PR: [x](https://dev.azure.com/serko/serko-enterprise/_git/serko-enterprise-b4b/pullrequest/77329) see https://serko.atlassian.net/browse/CNP-1166", appliedContentFormat: "markdown" } });
-	expect([...receiptIds({ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "" }, p6)]).toEqual([]);
+	expect([...receiptIds({ ...{ type: "mcp", target: "mcp__atlassian_addoreditjiraissuecomment", link: "" }, reply: p6 })]).toEqual([]);
 	// P7：data 层的 _links.webui 算；renderedBody、version.by.self 不算
 	const p7 = JSON.stringify({ data: { id: "1", renderedBody: "<a href='https://serko.atlassian.net/wiki/spaces/X/pages/222/T'>", version: { message: "edit", by: { self: "https://serko.atlassian.net/wiki/spaces/X/pages/333/U" } }, _links: { webui: "/spaces/X/pages/111/T" } } });
-	const g7 = receiptIds({ type: "mcp", target: "mcp__atlassian_updateconfluencecontent", link: "" }, p7);
+	const g7 = receiptIds({ ...{ type: "mcp", target: "mcp__atlassian_updateconfluencecontent", link: "" }, reply: p7 });
 	expect([sameTarget("https://serko.atlassian.net/wiki/spaces/X/pages/111/T", g7), sameTarget("https://serko.atlassian.net/wiki/spaces/X/pages/222/T", g7), sameTarget("https://serko.atlassian.net/wiki/spaces/X/pages/333/U", g7)]).toEqual([true, false, false]);
 	// P8：editjiraissue 回执的 fields（parent、issuelinks）不算目标
 	const p8 = JSON.stringify({ key: "CNP-1165", self: "https://serko.atlassian.net/rest/api/3/issue/1", fields: { issuelinks: [{ outwardIssue: { key: "CNP-1166" } }], parent: { key: "CNP-1000" } } });
-	const g8 = receiptIds({ type: "mcp", target: "mcp__atlassian_editjiraissue", link: "" }, p8);
+	const g8 = receiptIds({ ...{ type: "mcp", target: "mcp__atlassian_editjiraissue", link: "" }, reply: p8 });
 	expect(["CNP-1165", "CNP-1166", "CNP-1000"].map(k => sameTarget(k, g8))).toEqual([true, false, false]);
 });
 

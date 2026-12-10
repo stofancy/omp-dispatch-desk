@@ -230,6 +230,7 @@ export function taskCard(t: Task, l?: Table, role: CardRole = "owner"): string {
 		`任务：${t.name}${t.title ? ` ${t.title}` : ""}`,
 		`目标：${t.goal || "（没登记）"}`,
 		`完成判据：${t.doneWhen || "（没登记）"}`,
+		...(l ? [...(l.items.get(t.name)?.values() ?? [])].filter(i => i.contract && !isDone(i.status)).map(i => `事项 ${i.id} 的合同（审查只对它判，合同外的发现记可改进）：${i.contract}`) : []),
 		...taskDetails(t),
 		`盯的外部输入：${t.watch.length ? t.watch.join("；") : "（无）"}`,
 		...(decided.length ? [`用户对这个任务已定的事（最近 ${decided.length} 条，原文）：`, ...decided.map(d => `- ${String(d.date ?? d.ts.slice(0, 10))}：${tail(String(d.text), DECISION_MAX)}`)] : []),
@@ -243,8 +244,14 @@ export function taskCard(t: Task, l?: Table, role: CardRole = "owner"): string {
 function failedReviews(l: Table, t: Task): string[] {
 	const out: string[] = [];
 	const block = (what: string, r: Review) => out.push(`### ${what}（${r.by}，${when(r.at)}）`, r.findings || "（没写发现）");
-	if (t.review?.verdict === "fail" && !isDone(t.status)) block("整个任务", t.review);
-	for (const i of l.items.get(t.name)?.values() ?? []) if (i.review?.verdict === "fail" && !isDone(i.status)) block(`[${i.id}] ${i.title}`, i.review);
+	// 每个审查者各留一份：并行审查同一件互不覆盖；某个审查者最近一次是不通过的才带
+	const fails = (rs: Record<string, Review> | undefined) => {
+		const all = Object.values(rs ?? {});
+		const lastPass = all.filter(r => r.verdict === "pass").map(r => r.at).sort().at(-1) ?? ""; // 之后有人审通过了，更早的不通过不再带
+		return all.filter(r => r.verdict === "fail" && r.at > lastPass).sort((a, b) => a.at.localeCompare(b.at));
+	};
+	if (!isDone(t.status)) for (const r of fails(t.reviews)) block("整个任务", r);
+	for (const i of l.items.get(t.name)?.values() ?? []) if (!isDone(i.status)) for (const r of fails(i.reviews)) block(`[${i.id}] ${i.title}`, r);
 	return out;
 }
 

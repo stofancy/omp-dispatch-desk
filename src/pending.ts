@@ -212,27 +212,15 @@ function topIds(v: unknown, out: Set<string>) {
 		}
 	}
 }
-export function receiptIds(action: { type?: unknown; target?: unknown; link?: unknown }, output: string): Set<string> {
+export function receiptIds(action: { type?: unknown; target?: unknown; link?: unknown; reply?: unknown }): Set<string> {
 	const out = new Set<string>();
-	// 回执记下的目标和链接只取自回复的结构化字段或 gh 单独成行的链接（remote.ts 不再对原文跑链接正则）
+	// 目标和链接来自 remote.ts 选定的那一条回复（单条命令调用才有）；reply 是同一条回复的 JSON，不扫整段输出
 	for (const id of idsOf(`${String(action.target ?? "")} ${String(action.link ?? "")}`)) out.add(id);
-	for (const o of jsonObjects(output)) topIds(o, out);
-	return out;
-}
-// 输出里能解析的 JSON 对象（逐行或整段）
-function jsonObjects(text: string): unknown[] {
-	const out: unknown[] = [];
-	const tryParse = (s: string) => {
+	if (typeof action.reply === "string") {
 		try {
-			out.push(JSON.parse(s));
-			return true;
-		} catch {
-			return false;
-		}
-	};
-	const body = text.replace(/^<<\w+>>.*<<\w+>>\s*$/gm, "").trim();
-	if (tryParse(body)) return out;
-	for (const line of body.split("\n")) if (/^\s*[{[]/.test(line)) tryParse(line.trim());
+			topIds(JSON.parse(action.reply), out);
+		} catch {}
+	}
 	return out;
 }
 

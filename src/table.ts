@@ -7,7 +7,7 @@ import { ERRLOG, TASKS } from "./paths";
 export const GENERAL = "日常"; // 不属于任何任务的事
 
 export type Ev = { ts: string; sid: string; kind: string; line?: string; [k: string]: unknown };
-export interface Review { verdict: "pass" | "fail"; by: string; at: string; evidence: string; findings: string; report?: string; reportHash?: string } // report/reportHash：审查通过时登记的汇报文件和它当时内容的哈希
+export interface Review { verdict: "pass" | "fail"; by: string; blockerClass?: string; at: string; evidence: string; findings: string; report?: string; reportHash?: string } // report/reportHash：审查通过时登记的汇报文件和它当时内容的哈希
 export const OUTPUT_KINDS = ["文档", "PR", "消息", "结论"] as const;
 export type OutputKind = (typeof OUTPUT_KINDS)[number];
 export interface Output { kind: OutputKind; title: string; ref?: string }
@@ -15,7 +15,7 @@ export interface OutputChange { add?: Output[]; remove?: string[] }
 // 事项的固定状态；status 是可选的补充说明，写成「状态（说明）」。搁置 = 有意放着、不在等谁；不归我们 = 别人在跟，我们不做（关闭，不用审查）
 export const STATES = ["进行中", "等你", "等别人", "卡住", "待审查", "搁置", "完成", "取消", "不归我们"] as const;
 export type State = (typeof STATES)[number];
-export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; waiting_who?: string[]; after?: string[]; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; review?: Review; report?: string; reportAt?: string } // reportAt：登记汇报文件的时间
+export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; waiting_who?: string[]; after?: string[]; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; review?: Review; report?: string; reportAt?: string; contract?: string; reviews?: Record<string, Review> } // reportAt：登记汇报文件的时间；contract：这个事项的合同，审查只对它判；reviews：每个审查者最近一次的结论
 // 提问的结构化字段：背景（读者不看会话也懂）、选项（每项带后果）、推荐和理由。旧数据没有，只有问题本身
 export interface AskOption { option: string; consequence: string }
 export interface Ask { n: number; line: string; text: string; opened: string; item?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; watchPending?: { task: string; entries: string[] }; report?: string; send?: Send } // report：这件事的汇报文件（开头是「要你定」块）；send：发件箱里的一件
@@ -35,6 +35,7 @@ export interface Task {
 	closedAt?: string;
 	reopens?: number;
 	review?: Review; // 最近一次审查的结论：只显示，不拦记完成
+	reviews?: Record<string, Review>; // 每个审查者最近一次的结论：并行审查互不覆盖
 	report?: string; // 负责 agent 登记的汇报文件（整个任务的）：登记后程序在会话里报一行，标未核对
 	reportAt?: string; // 登记汇报文件的时间
 }
@@ -62,6 +63,7 @@ export interface Table {
 	unreleased: Ev[]; // 回执对上了发件箱里还没放行的那件：抢先发了，马上报给用户
 	unmatched: Ev[]; // 回执没有标识或对不上发件箱任何一件：要人看一眼，不算没放行
 	noticeFrom?: string; // 程序从这时起在会话里报新汇报；之前登记的汇报不补报
+	reviewRuns: Map<string, { cls: string; streak: number }>; // 「任务/事项」→ 同一类阻断连续不通过的轮数；通过、改合同后清掉
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
 }
 
@@ -152,7 +154,7 @@ export const EVENTS = join(TASKS, "events.jsonl");
 let cache: { key: string; table: Table } | undefined;
 
 export function foldEvents(rawLines: Iterable<string>): Table {
-	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sent: new Set(), sends: new Map(), unreleased: [], unmatched: [], unrecorded: new Map() };
+	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sent: new Set(), sends: new Map(), unreleased: [], unmatched: [], reviewRuns: new Map(), unrecorded: new Map() };
 	for (const raw of rawLines) {
 		if (!raw.trim()) continue;
 		try {
@@ -235,6 +237,7 @@ function fold(l: Table, ev: Ev): void {
 				if (typeof v === "string") t[field] = v;
 			}
 			if (typeof ev.report === "string") t.reportAt = ev.ts;
+			if (typeof ev.done_when === "string") l.reviewRuns.delete(`${line}/`); // 改了任务的完成判据 = 改了合同
 			const done = isDone(t.status);
 			if (wasDone && !done) {
 				t.review = undefined; // 重新打开的任务：之前的审查结论不再显示
@@ -249,11 +252,23 @@ function fold(l: Table, ev: Ev): void {
 		}
 		case "review": {
 			// 带事项号的是这个事项的审查，不带的是整个任务的审查
-			const review: Review = { verdict: ev.verdict === "pass" ? "pass" : "fail", by: String(ev.by ?? ""), at: ev.ts, evidence: String(ev.evidence ?? ""), findings: String(ev.findings ?? ""), ...(typeof ev.report === "string" ? { report: ev.report } : {}), ...(typeof ev.report_hash === "string" ? { reportHash: ev.report_hash } : {}) };
+			const review: Review = { verdict: ev.verdict === "pass" ? "pass" : "fail", by: String(ev.by ?? ""), ...(typeof ev.blocker_class === "string" && ev.blocker_class ? { blockerClass: ev.blocker_class } : {}), at: ev.ts, evidence: String(ev.evidence ?? ""), findings: String(ev.findings ?? ""), ...(typeof ev.report === "string" ? { report: ev.report } : {}), ...(typeof ev.report_hash === "string" ? { reportHash: ev.report_hash } : {}) };
 			if (typeof ev.item === "string" && ev.item) {
 				const item = l.items.get(line)?.get(ev.item);
-				if (item) item.review = review;
-			} else taskOf(l, line).review = review;
+				if (item) {
+					item.review = review;
+					(item.reviews ??= {})[review.by] = review;
+				}
+			} else {
+				const t = taskOf(l, line);
+				t.review = review;
+				(t.reviews ??= {})[review.by] = review;
+			}
+			// 同一事项同一类阻断连续不通过：数轮数；通过就清
+			const key = `${line}/${typeof ev.item === "string" ? ev.item : ""}`;
+			const prev = l.reviewRuns.get(key);
+			if (review.verdict === "pass" || !review.blockerClass) l.reviewRuns.delete(key);
+			else l.reviewRuns.set(key, { cls: review.blockerClass, streak: prev?.cls === review.blockerClass ? prev.streak + 1 : 1 });
 			break;
 		}
 		case "item": {
@@ -263,7 +278,8 @@ function fold(l: Table, ev: Ev): void {
 			if (!byTask) l.items.set(line, (byTask = new Map()));
 			const next: Item = { ...(byTask.get(id) ?? { line, id, title: id, status: "" }), updated: ev.ts };
 			const wasDone = isDone(next.status);
-			for (const f of ["title", "status", "state", "waiting_on", "next", "chase", "pr", "source", "by", "report"] as const) {
+			if (typeof ev.contract === "string" && ev.contract !== next.contract) l.reviewRuns.delete(`${line}/${id}`); // 改了合同：重新数
+			for (const f of ["title", "status", "state", "waiting_on", "next", "chase", "pr", "source", "by", "report", "contract"] as const) {
 				const v = ev[f];
 				if (typeof v === "string") next[f] = v;
 			}
@@ -401,6 +417,23 @@ export function taskOfAgent(l: Table, name: string): Task | undefined {
 const REVIEWER_NAME = /^(.+)Review\d*(?:-\d+)?$/;
 export const ownerOfReviewer = (name: string): string | undefined => REVIEWER_NAME.exec(name)?.[1];
 export const isReviewerName = (name: string) => REVIEWER_NAME.test(name);
+
+// (d) 同一事项同一类阻断连续 2 轮不通过：不再派第 3 次审查，要主会话先改合同（改了 done_when 或事项的 contract 就重新数）
+export function reviewStall(l: Table, task: string): string | undefined {
+	for (const [key, r] of l.reviewRuns) {
+		if (!key.startsWith(`${task}/`) || r.streak < 2) continue;
+		const item = key.slice(task.length + 1);
+		return `${task}${item ? `/${item}` : ""} failed review twice in a row on the same class of blocker (${r.cls}). Do not dispatch a third review. Change the contract first: tasktable_${item ? `update ${item} contract=…` : "task done_when=…"} says what counts as a blocker and what is only an improvement; then dispatch the reviewer again.`;
+	}
+	return undefined;
+}
+
+// (e) 审查者名字认不出时给出正确写法，不直接拒收
+export function reviewerNameHint(l: Table, id: string, task: string): string {
+	const owner = l.tasks.get(task)?.agent || "<owner agent>";
+	const m = /^(.*?)review/i.exec(id);
+	return `the name "${id}" is not recognised as ${task}'s reviewer. A reviewer is a subagent the main session spawned under the name ${owner}Review (${owner}Review2 for the next round); ${m && m[1] && m[1] !== owner ? `its prefix "${m[1]}" is not the owner agent ${owner}` : "check spelling and capitalisation (Review)"}. Respawn it under that name.`;
+}
 
 // 这个子代理是哪个未完成任务的审查者：主会话派出的（一层，名字里没有点）、名字对得上、自己又不是哪个任务的负责 agent
 export function taskOfReviewer(l: Table, id: string): Task | undefined {

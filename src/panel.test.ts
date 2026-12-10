@@ -59,3 +59,13 @@ test("只有左键按下才触发按钮：右键、中键、松开都不算", as
 	expect(isLeftPress({ action: "press", button: "middle" })).toBe(false);
 	expect(isLeftPress({ action: "release", button: "left" })).toBe(false);
 });
+
+test("mouseAction：右键、中键、松开不动作；左键按下才命中按钮；滚轮滚正文", async () => {
+	const { mouseAction } = await import("./panel");
+	const painted = { lines: [], maxScroll: 9, hits: [{ row: 3, from: 0, to: 10, act: { t: "pick", option: "放行" } }] } as never;
+	const at = { row: 3, col: 2 };
+	expect(mouseAction({ ...at, button: "left", action: "press" }, painted, 0)).toEqual({ t: "pick", option: "放行" });
+	for (const button of ["right", "middle"]) expect(mouseAction({ ...at, button, action: "press" }, painted, 0)).toBeUndefined();
+	expect(mouseAction({ ...at, button: "left", action: "release" }, painted, 0)).toBeUndefined();
+	expect(mouseAction({ ...at, button: "wheel-down", action: "press" }, painted, 0)).toEqual({ scroll: 3 });
+});

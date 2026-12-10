@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { pendingByTask } from "./derive";
-import { afterError, afterHint, agentTaken, askBlocker, checkItemState, closeBlocker, doneBlocker, foldEvents, isDone, isReviewerName, isFinished, liveWatch, openTasks, takeover, taskOfAgent, taskOfReviewer, tidyItems } from "./table";
+import { afterError, afterHint, agentTaken, askBlocker, checkItemState, closeBlocker, doneBlocker, foldEvents, isDone, isFinished, liveWatch, openTasks, stateOf, takeover, taskOfAgent, tidyItems } from "./table";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -52,17 +52,11 @@ test("负责 agent 的名字：别的未完成任务在用就算被占；自己�
 	expect(agentTaken(l, "Old", "C")).toBe(false);
 });
 
-test("审查者的名字对到它审的任务：带序号、被 omp 加了后缀的都认；负责 agent、它的帮手、已完成任务的审查者不认", () => {
-	const l = foldEvents([
-		ev("task", "PROJ-1", { agent: "Proj1", done_when: "x" }),
-		ev("item", "OLD-12", { id: "T1", status: "进行中" }),
-		ev("task", "DONE", { agent: "DoneOne", done_when: "x", status: "完成" }),
-	]);
-	for (const id of ["Proj1Review", "Proj1Review2", "Proj1Review-2"]) expect(taskOfReviewer(l, id)?.name).toBe("PROJ-1");
-	expect(taskOfReviewer(l, "Old12Review")?.name).toBe("OLD-12");
-	for (const id of ["Proj1", "Proj1.Proj1Review", "DoneOneReview", "StrangerReview", ""]) expect(taskOfReviewer(l, id)).toBeUndefined();
-	expect(["Proj1Review", "XReview3", "XReview-2"].map(isReviewerName)).toEqual([true, true, true]);
-	expect(["Proj1", "Reviewer", "ReviewBot"].map(isReviewerName)).toEqual([false, false, false]);
+test("旧数据里的「待审查」按进行中算：状态认得出、不进需要整理；新记的待审查拒收", () => {
+	const l = foldEvents([ev("task", "A", { agent: "TaskA", done_when: "x" }), ev("item", "A", { id: "T1", state: "待审查", status: "待审查" }), ev("item", "A", { id: "T2", status: "待审查（等复审）" })]);
+	for (const id of ["T1", "T2"]) expect(stateOf(l.items.get("A")!.get(id)!.status, l.items.get("A")!.get(id)!.state)).toBe("进行中");
+	expect(tidyItems(l, "A", "2026-11-18").filter(x => x.kind === "badState")).toEqual([]);
+	expect(checkItemState({ state: "待审查" }).error).toContain("Fixed states");
 });
 
 test("记成完成之前：没登记负责 agent 或判据的不行；审查不再是条件", () => {
@@ -74,17 +68,15 @@ test("记成完成之前：没登记负责 agent 或判据的不行；审查不�
 	expect(blocker([base, fail])).toBeUndefined();
 });
 
-test("事项的审查记在事项上，不算整个任务的；重新打开的事项，之前的通过不算数", () => {
+test("旧数据里的审查事件不再折叠：事项、任务上都没有审查结论，也不影响记完成", () => {
 	const events = [
-		ev("task", "A", { agent: "TaskA", done_when: "x" }),
-		ev("item", "A", { id: "T1", status: "待审查" }),
-		ev("review", "A", { item: "T1", verdict: "pass", by: "TaskAReview", evidence: "e" }),
+		ev("task", "A", { agent: "TaskA", done_when: "x", output_add: [{ kind: "结论", title: "t" }] }),
 		ev("item", "A", { id: "T1", status: "完成" }),
+		ev("review", "A", { item: "T1", verdict: "fail", by: "TaskAReview", evidence: "e", findings: "f" }),
 	];
 	const l = foldEvents(events);
-	expect(l.items.get("A")?.get("T1")?.review?.verdict).toBe("pass");
-	expect(l.tasks.get("A")?.review).toBeUndefined();
-	expect(foldEvents([...events, ev("item", "A", { id: "T1", status: "进行中" })]).items.get("A")?.get("T1")?.review).toBeUndefined();
+	expect("review" in (l.items.get("A")?.get("T1") ?? {})).toBe(false);
+	expect(doneBlocker(l, "A")).toBeUndefined();
 });
 
 test("事项都关闭、有正式产出就能记完成：事项审没审过、任务重开过都不影响", () => {
@@ -192,7 +184,6 @@ test("负责 agent 名字带 omp 同名重派的 -N 后缀：精确对不上时�
 	expect(taskOfAgent(l, "Cnp1168Owner-13")?.name).toBe("A");
 	expect(taskOfAgent(l, "Fix-2")?.name).toBe("B");
 	expect(taskOfAgent(l, "Other-2")).toBeUndefined();
-	expect(taskOfReviewer(l, "Cnp1168OwnerReview-2")?.name).toBe("A");
 });
 
 test("待定按任务合并：任务按最早一件提问排，任务内按编号；结构化字段折进提问，关掉的不在", () => {

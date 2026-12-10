@@ -4,7 +4,6 @@ export interface Action {
 	type: string; // slack.postMessage、git push、pr create、gh api、mcp …
 	target: string; // 频道、仓库+分支、PR……
 	link: string; // 回执里的链接；没有就空
-	reply?: string; // 对账用：单条命令那次调用里最后一个顶层回复的原文（只在内存里传给 receiptIds，不进事件）
 }
 
 // 对账的硬边界：只有「一条命令」的 bash 调用才给标识。多段（; && || | 换行、循环、heredoc、$( )、子 shell）分不清输出归哪条命令，一律不给标识
@@ -100,7 +99,7 @@ function slackReceipt(cmd: string, out: string): Action | undefined {
 	const channel = typeof ok.channel === "string" ? ok.channel : String(ok.channel && (ok.channel as { id?: string }).id ? (ok.channel as { id: string }).id : "");
 	const ts = typeof ok.ts === "string" ? ok.ts : typeof ok.message_ts === "string" ? ok.message_ts : "";
 	// 只用回复里的 channel 和 ts；不在输出里搜 permalink（正文和同一次调用里读出来的历史都会带别的链接）
-	return { type, target: channel, link: channel && ts ? `slack:${channel}/${ts}` : "", reply: JSON.stringify(ok) };
+	return { type, target: channel, link: channel && ts ? `slack:${channel}/${ts}` : "" };
 }
 
 // 本地路径正向识别：/、./、../、file://、~ 开头；其余（host:path、ssh://、https://）都当远端
@@ -175,7 +174,7 @@ function mcpBashReceipts(cmd: string, out: string): Action[] {
 	// 多段命令分不清输出归哪条写命令（读命令的 JSON 会让没执行的写命令看起来成功）：不记成功。单条命令取最后一个顶层回复
 	if (!isSingleCommand(cmd) || writes.size !== 1) return [];
 	const last = replies.at(-1) as Record<string, unknown>;
-	return [...writes].map(target => ({ type: "mcp", target, link: topLink(last) ?? "", reply: JSON.stringify(last) }));
+	return [...writes].map(target => ({ type: "mcp", target, link: topLink(last) ?? "" }));
 }
 
 const LINK_FIELD = /^(html_url|url|self|href|permalink|link)$/i;

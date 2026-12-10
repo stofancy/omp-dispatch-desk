@@ -1,7 +1,7 @@
 // 待定面板（Alt+J 或 /待定）：左边是等你的每一件，右边是它的汇报原文，下面是可点的选项。
 // 画成 pi-tui 的 canvas 节点并以 mouse:"click" 打开：面板自己收鼠标，不依赖 tui.mouse 设置；主会话在跑也能打开。
 // 这里只管画和把按键、点击翻成动作；记账由 index.ts 做
-import { type Pending, checkLabel, pendingList, readReport } from "./pending";
+import { type Pending, pendingList, readReport } from "./pending";
 import type { Ask, Table } from "./table";
 import { clipTo, width, wrap } from "./screen";
 
@@ -14,9 +14,9 @@ const LIST_MAX = 34;
 export const statusOf = (p: Pending): string => {
 	if (p.kind === "send" && p.send) {
 		const differs = p.path && readReport(p.path)?.hash !== p.send.hash; // 登记后终稿被改过：放行绑的是登记的那一版，先提醒
-		return `${p.release === "released" ? "已放行" : p.release === "changed" ? "放行后终稿改过" : "待放行"}${differs && p.release !== "changed" ? " · ⚠ 终稿和登记版不同，放行的是登记版" : ""} · ${checkLabel(p.send)}`;
+		return `${p.release === "released" ? "已放行" : p.release === "changed" ? "放行后终稿改过" : "待放行"}${differs && p.release !== "changed" ? " · ⚠ 终稿和登记版不同，放行的是登记版" : ""}`;
 	}
-	return [p.check, p.staleBody ? "正文未更新" : "", p.missing ? "汇报缺「要你定」块" : ""].filter(Boolean).join(" · ");
+	return [p.staleBody ? "正文未更新" : "", p.missing ? "汇报缺「要你定」块" : ""].filter(Boolean).join(" · ");
 };
 export const keyLabel = (p: Pending) => (p.n !== undefined ? `#${p.n}` : `${p.item ?? ""}`);
 // 选中这一件时下面的按钮：拍板和发件是块里的选项，动手是「做完了」；都能自己写
@@ -33,10 +33,10 @@ const section = (name: string, room: number) => `${D}── ${name} ${"─".repe
 export function reportLines(p: Pending, room: number): string[] {
 	const out: string[] = [];
 	const add = (s: string, style = "") => out.push(...wrap(s.replace(/\t/g, "  "), room).map(l => (style ? `${style}${l}${R}` : l)));
-	add(`${p.task}${p.item ? ` / ${p.item}` : ""}${p.n !== undefined ? ` · #${p.n}` : ""} · ${statusOf(p) || "未核对"}`, D);
+	add(`${p.task}${p.item ? ` / ${p.item}` : ""}${p.n !== undefined ? ` · #${p.n}` : ""}${statusOf(p) ? ` · ${statusOf(p)}` : ""}`, D);
 	out.push(section(p.kind === "do" ? "要你做" : p.kind === "send" ? "要你放行" : "要你定", room));
 	add(p.title, B);
-	if (p.send) add(`发到 ${p.send.to} · 以 ${p.send.as} 的名义${p.send.changes ? ` · 核对后改了：${p.send.changes}` : ""}`);
+	if (p.send) add(`发到 ${p.send.to} · 以 ${p.send.as} 的名义`);
 	if (p.missing) add(`（${p.missing}）`, Y);
 	if (p.options.length) {
 		out.push(section("选项和后果", room));

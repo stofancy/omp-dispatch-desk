@@ -10,7 +10,6 @@ export interface RuleSettings {
 	wake_lines: number; // 不是用户发话引起的回合（子代理交回、外部消息叫醒）的回复行数上限
 	max_asks: number; // 一次最多问几件
 	away_hours: number; // 用户隔多久再发话算「离开后回来」；0 = 不提示
-	cold_read: boolean; // 对外消息发出前冷读
 	owner_model: string; // 任务的负责 agent 用什么模型（模型名或 @角色）；空 = 跟主会话一样
 	stall_minutes: number; // 子代理多久没交回就叫醒主会话去看一眼（之后每次翻倍）；0 = 不叫
 	inbox_quiet_seconds: number; // 马上送的消息：对方停这么久没再发就送
@@ -26,7 +25,6 @@ const DEFAULTS: RuleSettings = {
 	wake_lines: 5,
 	max_asks: 3,
 	away_hours: 2,
-	cold_read: true,
 	owner_model: "",
 	stall_minutes: 15,
 	inbox_quiet_seconds: 60,
@@ -53,7 +51,6 @@ export function settings(reportErrors = true): RuleSettings {
 		wake_lines: num("wake_lines"),
 		max_asks: num("max_asks"),
 		away_hours: num("away_hours"),
-		cold_read: typeof raw.cold_read === "boolean" ? raw.cold_read : DEFAULTS.cold_read,
 		owner_model: typeof raw.owner_model === "string" ? raw.owner_model.trim() : DEFAULTS.owner_model,
 		stall_minutes: num("stall_minutes"),
 		inbox_quiet_seconds: num("inbox_quiet_seconds"),
@@ -70,9 +67,6 @@ export function renderRules(template: string, s: RuleSettings): string {
 		report_lines: String(s.report_lines),
 		wake_lines: String(s.wake_lines),
 		max_asks: String(s.max_asks),
-		cold_read: s.cold_read
-			? "\n- 冷读并进出稿，只做一轮：终稿写完，用 `completion()` 低档单次调用，只给原文和读者角色，让它列出缺陷（哪句看不懂、哪个事实没出处、哪里替人表态），不要结论、不来回。你改掉能改的，登记发件箱时附核对结果（`check`：通过 / 有几条没改）和一行「改了什么」（`changes`）。"
-			: "",
 	};
 	return template.replace(/\{\{(\w+)\}\}/g, (all, key: string) => values[key] ?? all);
 }

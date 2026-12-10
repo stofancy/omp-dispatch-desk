@@ -9,12 +9,12 @@ import { join } from "node:path";
 import { type Step, dueHandbacks, lastStep } from "./agents";
 import { type Trigger, headLabel, headLine, rowFor, tailTriggers } from "./heads";
 import { type Fault, faults, readHealth } from "./health";
-import { HEADS, HELD, PLUGIN_ROOT, REVIEWING, WATCH_PLAN } from "./paths";
+import { HEADS, HELD, PLUGIN_ROOT, WATCH_PLAN } from "./paths";
 import { settings } from "./rules";
 import { sources } from "./setup";
 import { pendingCards } from "./panel";
 import { pendingList } from "./pending";
-import { type Table, liveWatch, logError, openItems, openTasks, ownerOfReviewer, readTable, taskOfReviewer, writeAtomic } from "./table";
+import { type Table, liveWatch, logError, openItems, openTasks, readTable, writeAtomic } from "./table";
 import type { Monitoring } from "./views";
 import { observed, watchPlan } from "./watch";
 import { planWatching, readPrStatus } from "./prs";
@@ -45,16 +45,6 @@ export function codeStamp(root = PLUGIN_ROOT): string {
 }
 const LOADED = codeStamp();
 
-// 主会话那一侧写、负责 agent 那一侧读：这个会话里哪些任务正在被审查（任务名 → 审查者、开始时间）
-export type Reviewing = Record<string, { by: string; since: number }>;
-export function readReviewing(session: string | undefined): Reviewing {
-	if (!session) return {};
-	try {
-		return JSON.parse(readFileSync(join(REVIEWING, `${session}.json`), "utf8")) as Reviewing;
-	} catch {
-		return {};
-	}
-}
 
 interface Job { id: string; type?: string; agentId?: string; startTime?: number }
 interface Rows { render(width: number): string[] }
@@ -122,10 +112,9 @@ export function messageRow(message: { customType?: string; content?: unknown }, 
 	};
 }
 
-// 子代理是哪个任务的：负责 agent 或审查者；都不是返回 undefined
+// 子代理是哪个任务的负责 agent；不是返回 undefined
 function taskOfJob(l: Table, agent: string): string | undefined {
-	const named = (name: string) => openTasks(l).find(t => t.agent === name)?.name;
-	return named(agent) ?? named(ownerOfReviewer(agent) ?? "");
+	return openTasks(l).find(t => t.agent === agent)?.name;
 }
 
 export function createScreen(deps: ScreenDeps) {
@@ -183,7 +172,6 @@ export function createScreen(deps: ScreenDeps) {
 	// ---------- 插件已更新待重启、正在被审查的任务 ----------
 	let stale = false;
 	let stampAt = 0;
-	let reviewingWritten: string | undefined;
 
 	let shown = "";
 	const widget = (ui: Ui, jobs: Job[]) => {
@@ -214,7 +202,7 @@ export function createScreen(deps: ScreenDeps) {
 		const ran = j.startTime ? span(minutes(Date.now() - j.startTime)) : "";
 		const step = stepOf(agent);
 		const doing = step?.ended ? "已写完交回，它后台还有活在跑" : (step?.what ?? "");
-		return [ownerOfReviewer(agent) && !openTasks(l).some(t => t.agent === agent) ? `${task} 的审查` : task, ran, doing].filter(Boolean).join(" · ");
+		return [task, ran, doing].filter(Boolean).join(" · ");
 	}
 
 	return {
@@ -356,32 +344,11 @@ export function createScreen(deps: ScreenDeps) {
 				stampAt = now;
 				stale = codeStamp() !== LOADED;
 			}
-			// 正在跑的审查者：写给负责 agent 那一侧，审查出结论前它先不把这份结果发出去（见 index.ts 的 context）
-			if (session) {
-				const reviewing: Reviewing = {};
-				for (const j of jobs) {
-					const agent = j.agentId ?? j.id;
-					const t = j.type === "task" ? taskOfReviewer(l, agent) : undefined;
-					if (t) reviewing[t.name] = { by: agent, since: j.startTime ?? now };
-				}
-				const next = JSON.stringify(reviewing);
-				if (next !== reviewingWritten) {
-					try {
-						mkdirSync(REVIEWING, { recursive: true });
-						writeAtomic(join(REVIEWING, `${session}.json`), next);
-						reviewingWritten = next;
-					} catch (err) {
-						logError("reviewing", err);
-					}
-				}
-			}
-
 			widget(ui, jobs);
 		},
-		// 关掉调度器模式、换了会话：把固定区撤掉；下一拍按这个会话重写审查状态
+		// 关掉调度器模式、换了会话：把固定区撤掉
 		clear(ui: Ui) {
 			shown = "";
-			reviewingWritten = undefined;
 			ui.setWidget?.(WIDGET_KEY, undefined);
 		},
 	};

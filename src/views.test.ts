@@ -70,7 +70,7 @@ test("摘要里：坏了的接收程序分两段，新出现的让模型说一�
 	});
 	expect(text).toContain("(NEW: tell the operator once, in your next reply; do not try to fix them):\n- Slack 实时推送已 15 小时没正常工作\nReceivers still not working");
 	expect(text).toContain("do not repeat it, except when you say you are waiting for something that arrives through one of them):\n- 提醒有一部分一直读不到（x）");
-	expect(text).toContain("| watching 2 (1 of them no source can observe) |");
+	expect(text).toContain("| watching 2 (1 of them no source can observe)\n");
 	expect(text).toContain('Agents running (1): TaskA (A, running 16 min, last step "Waiting for upload" since 3 min ago)');
 	expect(snapshot([], l)).not.toContain("Receivers");
 });
@@ -130,7 +130,7 @@ test("摘要的等你件数合并提问和事项，不重复计入提问指向�
 	expect(snapshot([], l)).toContain("Waiting on the operator (2):\n[1] (A) 今天上线吗\n[T2] (A) 打开记录\n");
 });
 
-test("任务卡三方同一份：带本任务决定原文和没通过的审查发现原文；只有负责 agent 的那份附补写；审查通过后发现不再出现", () => {
+test("任务卡负责 agent 和主会话同一份：带本任务决定原文，没有审查发现；只有负责 agent 的那份附补写；旧数据里的审查事件不进卡", () => {
 	const l = foldEvents([
 		ev(0, "task", "A", { agent: "TaskA", done_when: "x" }),
 		ev(0, "decision", "A", { text: "范围只看 checkout" }),
@@ -141,13 +141,11 @@ test("任务卡三方同一份：带本任务决定原文和没通过的审查�
 	]);
 	const t = l.tasks.get("A") as Task;
 	const owner = taskCard(t, l, "owner");
-	const reviewer = taskCard(t, l, "reviewer");
-	for (const s of ["范围只看 checkout", "阻断：第 3 行没有出处"]) expect(reviewer).toContain(s);
-	expect(reviewer).not.toContain("别的任务的决定");
-	expect(taskCard(t, l, "main")).toBe(reviewer);
-	expect(owner.startsWith(reviewer.replace("</task-card>", ""))).toBe(true);
+	const main = taskCard(t, l, "main");
+	expect(main).toContain("范围只看 checkout");
+	expect(main).not.toContain("别的任务的决定");
+	expect(owner).not.toContain("阻断：第 3 行没有出处");
+	expect(owner.startsWith(main.replace("</task-card>", ""))).toBe(true);
 	expect(owner).toContain("补写");
-	const passed = foldEvents([ev(0, "task", "A", { agent: "TaskA", done_when: "x" }), ev(1, "item", "A", { id: "T1", title: "结论" }), ev(2, "review", "A", { item: "T1", verdict: "fail", by: "R", evidence: "e", findings: "旧发现" }), ev(3, "item", "A", { id: "T1", next: "改了" }), ev(4, "review", "A", { item: "T1", verdict: "pass", by: "R2", evidence: "e" })]);
-	expect(taskCard(passed.tasks.get("A") as Task, passed, "owner")).not.toContain("旧发现");
 });
 

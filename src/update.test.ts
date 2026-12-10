@@ -88,19 +88,20 @@ toolTest("给已关闭任务补登记整频道监听不会开出提问", `
 	assert.equal(l.asks.size, 0);
 `);
 
-toolTest("已关闭任务的纠正规则提议归日常，关闭纠正可一并关闭提问", `
+toolTest("纠正只记下来，不再要规则提议、不开提问；已关闭任务的纠正归日常；关闭旧数据里带规则提问的纠正时提问一并关", `
 	await create();
 	await task({ task: "A", status: "取消" });
-	append({ sid: "main", kind: "correction", line: "A", n: 1, text: "旧纠正" });
-	const rule = "发之前请确认";
-	await run("correction", { action: "record", task: "A", text: "你没先确认", rule });
-	await run("correction", { action: "record", n: 1, rule });
-	const l = readTable();
-	assert.deepEqual([...l.asks.values()].map(a => a.line), ["日常", "日常"]);
-	for (const n of [1, 2]) await run("correction", { action: "close", n });
-	assert.equal(readTable().asks.size, 0);
+	await run("correction", { action: "record", task: "A", text: "你没先确认" });
+	let l = readTable();
+	assert.equal(l.asks.size, 0);
+	assert.equal(l.corrections.get(1).line, "日常");
+	append({ sid: "main", kind: "correction", line: "日常", n: 2, text: "旧纠正", rule: "r", ask: 9 });
+	append({ sid: "main", kind: "ask", line: "日常", n: 9, text: "规则提议：r" });
+	await run("correction", { action: "close", n: 2 });
+	l = readTable();
+	assert.equal(l.asks.size, 0);
+	assert.equal(l.corrections.has(2), false);
 `);
-
 toolTest("挂着未合并 PR 的任务记不成完成、取消、不归我们；同次撤下 watch 后能取消；PR 合并后能完成", `
 	const { mkdirSync, writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
@@ -265,21 +266,27 @@ toolTest("外部 worker 需显式启用；只用 OMP 原生登记并返回实际
 	await assert.rejects(call(), /dispatcher mode is off/);
 `);
 
-toolTest("tasktable_review：名字认不出时走真实 execute 也给正确格式", `
-	await task({ task: "A", agent: "TaskA", done_when: "x" });
-	const as = id => ({ ...ctx, agent: { id, kind: "sub" } });
-	const review = (id) => tools.get("tasktable_review").execute("id", { task: "A", verdict: "pass", evidence: "e" }, undefined, undefined, as(id));
-	await assert.rejects(review("TaskACodeReview"), /TaskAReview/);
-	await assert.rejects(review("TaskAReviewer"), /TaskAReview/);
-	await assert.rejects(review("Other"), /TaskAReview/);
+toolTest("派活和转交给负责 agent：缺交付物、验收条件、汇报格式任何一项就拒收；写全了放行；不是负责 agent 的不管", `
+	await create("A");
+	const call = (toolName, input) => on.get("tool_call")({ toolName, input }, ctx);
+	const full = "原话\\n交付物：报告\\n验收条件：测试都过\\n汇报格式：一段结论";
+	const r1 = await call("write", { path: "agent://A", content: "原话\\n交付物：报告" });
+	assert.equal(r1.block, true);
+	assert.match(r1.reason, /验收条件/);
+	assert.match(r1.reason, /汇报格式/);
+	assert.equal(await call("write", { path: "agent://A", content: full }), undefined);
+	assert.equal(await call("write", { path: "agent://Other", content: "hi" }), undefined);
+	const r2 = await call("task", { context: "交付物：x\\n验收条件：y", tasks: [{ name: "A", task: "做" }] });
+	assert.match(r2.reason, /汇报格式/);
+	assert.equal(await call("task", { context: "交付物：x\\n验收条件：y\\n汇报格式：z", tasks: [{ name: "A", task: "做" }] }), undefined);
+	assert.equal((await call("write", { path: "agent://A", content: "交付物：\\n验收条件：y\\n汇报格式：z" })).block, true);
 `);
-
 toolTest("tasktable_ask decide：对话里说「放行」也记终稿哈希，发件项变成已放行；说「不放行」不记", `
 	const { writeFileSync } = await import("node:fs");
 	const file = process.env.DISPATCH_DESK_HOME + "/draft.md";
 	writeFileSync(file, "终稿 A");
 	await task({ task: "A", agent: "TaskA", done_when: "x" });
-	const send = () => ask({ action: "send", task: "A", report: file, to: "C0123ABC", as: "Parker", check: "dictated" });
+	const send = () => ask({ action: "send", task: "A", report: file, to: "C0123ABC", as: "Parker" });
 	await send();
 	const n = readTable().lastAsk;
 	await ask({ action: "decide", n, text: "不放行" });

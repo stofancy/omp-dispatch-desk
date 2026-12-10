@@ -4,7 +4,7 @@ import type { Pending } from "./pending";
 import { foldEvents } from "./table";
 
 const opts = [{ option: "甲", consequence: "a" }, { option: "乙", consequence: "b" }];
-const base = { task: "A", check: "未核对" as const, staleBody: false, opened: "" };
+const base = { task: "A", staleBody: false, opened: "" };
 const items: Pending[] = [
 	{ ...base, key: "#1", kind: "decide", n: 1, title: "第一件", options: opts, recommend: "甲" },
 	{ ...base, key: "A/T2", kind: "do", item: "T2", title: "第二件", options: [] },

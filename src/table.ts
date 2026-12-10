@@ -58,6 +58,7 @@ export interface Table {
 	sends: Map<number, { line: string; send: Send }>; // 发件箱登记过的每一件（提问关了也留着：放行绑的那一版终稿）
 	noticeFrom?: string; // 程序从这时起在会话里报新汇报；之前登记的汇报不补报
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
+	undelivered: Map<string, Ev[]>; // 任务 → 没送到负责人的用户决定；负责 agent 本人记账后清掉
 }
 
 export const localDay = (date: string | Date) => (typeof date === "string" ? new Date(date) : date).toLocaleDateString("sv-SE");
@@ -150,7 +151,7 @@ export const EVENTS = join(TASKS, "events.jsonl");
 let cache: { key: string; table: Table } | undefined;
 
 export function foldEvents(rawLines: Iterable<string>): Table {
-	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sends: new Map(), unrecorded: new Map() };
+	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sends: new Map(), unrecorded: new Map(), undelivered: new Map() };
 	for (const raw of rawLines) {
 		if (!raw.trim()) continue;
 		try {
@@ -266,6 +267,7 @@ function fold(l: Table, ev: Ev): void {
 			byTask.set(id, next);
 			// 只有负责 agent 本人（或它的帮手）记账才清掉漏记提示；主会话或别人改事项不算
 			if (String(ev.by ?? "").split(".")[0] === l.unrecorded.get(line)?.agent) l.unrecorded.delete(line);
+			if (l.undelivered.get(line)?.some(u => u.agent === String(ev.by ?? "").split(".")[0])) l.undelivered.delete(line);
 			break;
 		}
 		case "ask": {
@@ -323,6 +325,9 @@ function fold(l: Table, ev: Ev): void {
 			break;
 		case "unrecorded":
 			l.unrecorded.set(line, ev);
+			break;
+		case "undelivered":
+			l.undelivered.set(line, [...(l.undelivered.get(line) ?? []), ev]);
 			break;
 	}
 }

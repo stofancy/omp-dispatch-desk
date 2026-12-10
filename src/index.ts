@@ -30,7 +30,7 @@ import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutput
 import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, handoff, renderViews, since, snapshot, taskCard } from "./views";
-import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, mouseAction, keyAction, keyLabel, paintPanel } from "./panel";
+import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, mouseAction, reportChanged, keyAction, keyLabel, paintPanel } from "./panel";
 import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, decidedError, dueNotices, readReport, writeAskFile } from "./pending";
 import { BRIEF_HINT, briefMissing, briefsOf } from "./brief";
 import { isChannelWatch, matchTask } from "./watch";
@@ -350,7 +350,12 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					let followUp = !ctx.isIdle();
 					for (const ev of claimOperator(projects, profile, sid)) {
 						rememberOwnerChat(ev);
-						await recordInput(ev.text, ctx);
+						// 纯编号短答：已记账并直投负责人，不再进主会话白跑一轮；在飞书里回一句结果
+						const handled = await recordInput(ev.text, ctx);
+						if (handled) {
+							void replyFeishu(lark, ev, handled).catch(err => feishuError(ctx, "飞书回复", err));
+							continue;
+						}
 						const text = operatorPrompt(ev).trimEnd();
 						feishuQueued.set(text, ev);
 						if (followUp || !ctx.isIdle()) pi.sendUserMessage(text, { deliverAs: "followUp" });
@@ -491,14 +496,30 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	const applyWatchApproval = (ask: Ask | undefined, outcome: string, sid: string) => {
 		if (ask?.watchPending && /^\s*(批准|同意|可以|是|yes|ok)\s*$/i.test(outcome)) record({ sid, kind: "task", line: ask.watchPending.task, watch_add: ask.watchPending.entries });
 	};
-	const recordInput = async (text: string, ctx: Ctx) => {
+	// 返回值：整条是编号短答时，记账和投递的一句结果（调用方据此不再开主会话轮）；否则 undefined
+	const recordInput = async (text: string, ctx: Ctx): Promise<string | undefined> => {
 		if (!naming.getSessionName?.()) await naming.setSessionName?.(TITLE); // 会话还没名字：赶在 omp 按第一句话自动起名之前定下来
+		// 整条消息只由编号回答组成（「1 做 2 不做」「1 做；2 不做」）才自动记账；混了别的话就交给模型。
+		// 回答不能以数字开头，所以「12」「3:30」「1.5」不算
+		const l = readTable();
+		const answers = [...text.matchAll(ANSWER)];
+		const leftover = text.replace(ANSWER, "").replace(/[\s;；,，。.、]+/g, "");
+		const numbers = answers.map(m => Number(m[1]));
+		if (answers.length && !leftover && new Set(numbers).size === numbers.length && numbers.every(n => l.asks.has(n))) {
+			// 这条输入不开主会话轮：不认领收件箱（认领了没人消费）、不重置未读计数和离开提示
+			append({ sid: session ?? "", kind: "input", cwd: ctx.cwd });
+			const out: string[] = [];
+			for (const m of answers) {
+				const ask = l.asks.get(Number(m[1]));
+				if (ask) out.push(`#${ask.n} ${m[2]}${(await decideAsk(ask, m[2], ctx)) ?? ""}`);
+			}
+			return `已记下：${out.join("；")}`;
+		}
 		inboxSinceInput = 0; // 外部事件计数 = 用户上次发话以来到的
 		urgentSinceInput = 0;
 		claimInbox(true); // 攒着的消息跟用户这次发话一起送
 		// 离开多久从「上次发话」和「上次给用户的回复」里较晚的那个算；斜杠命令不算回来
-		const l0 = readTable();
-		const base = [l0.lastInput, l0.lastReply].filter((t): t is string => !!t).sort().at(-1);
+		const base = [l.lastInput, l.lastReply].filter((t): t is string => !!t).sort().at(-1);
 		const hours = settings().away_hours;
 		const away = base ? (Date.now() - Date.parse(base)) / 3_600_000 : 0;
 		if (base && hours > 0 && away >= hours && !text.startsWith("/")) {
@@ -506,23 +527,13 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			awayDelivered = false;
 		}
 		append({ sid: session ?? "", kind: "input", cwd: ctx.cwd }); // 会话分配、离开多久都靠这条记录
-		// 整条消息只由编号回答组成（「1 做 2 不做」「1 做；2 不做」）才自动记账；混了别的话就交给模型。
-		// 回答不能以数字开头，所以「12」「3:30」「1.5」不算
-		const l = readTable();
-		const answers = [...text.matchAll(ANSWER)];
-		const leftover = text.replace(ANSWER, "").replace(/[\s;；,，。.、]+/g, "");
-		const numbers = answers.map(m => Number(m[1]));
-		if (!answers.length || leftover || new Set(numbers).size !== numbers.length || numbers.some(n => !l.asks.has(n))) return;
-		for (const m of answers) {
-			const ask = l.asks.get(Number(m[1]));
-			if (ask) await decideAsk(ask, m[2], ctx);
-		}
-		return true;
+		return undefined;
 	};
 	// 用户的决定先落账，再通过 OMP 原生 agent:// 定向交给负责人，不开主会话模型轮。
-	const deliverDecision = async (line: string, label: string, answer: string, ctx: Ctx) => {
-		const owner = openTasks(readTable()).find(t => t.name === line)?.agent;
-		if (!owner) return; // 例：通用设置的批准由调度台自己处理，没有负责人
+	// 送不到就记一条 undelivered：任务卡上一直标着，直到负责人自己记账；返回值是给用户看的一句（送到了为空）
+	const deliverDecision = async (line: string, label: string, answer: string, ctx: Ctx): Promise<string | undefined> => {
+		const owner = readTable().tasks.get(line)?.agent; // 已关闭任务的提问也要送到它的负责人
+		if (!owner) return undefined; // 例：通用设置的批准由调度台自己处理，没有负责人
 		try {
 			const host = pi.pi;
 			const registry = host.AgentRegistry.global();
@@ -545,17 +556,20 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (result.isError) throw new Error(resultText(result) || "OMP 未接收决定");
 		} catch (err) {
 			logError(`决定 ${label} 未送达 ${owner}`, err);
-			ctx.ui.notify(`决定 ${label} 已记录，但未送达 ${owner}；请在任务卡查看并转交`, "warning");
+			record({ sid: session ?? "", kind: "undelivered", line, agent: owner, label, answer, error: String((err as Error)?.message ?? err).slice(0, 200) });
+			ctx.ui.notify(`决定 ${label} 已记录，但未送达 ${owner}；任务卡上已标出，请转交`, "warning");
+			return `（未送达 ${owner}，已在任务卡标出）`;
 		}
+		return undefined;
 	};
 	// 编号短答、面板点击及数字键共用入口。已关闭的提问不会再次记账或投递。
-	const decideAsk = async (ask: Ask, answer: string, ctx: Ctx) => {
-		if (!readTable().asks.has(ask.n)) return;
+	const decideAsk = async (ask: Ask, answer: string, ctx: Ctx): Promise<string | undefined> => {
+		if (!readTable().asks.has(ask.n)) return undefined;
 		const sid = session ?? "";
 		record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer) });
 		record({ sid, kind: "ask_close", line: ask.line, n: ask.n, outcome: answer, by: "operator" });
 		applyWatchApproval(ask, answer, sid);
-		await deliverDecision(ask.line, `#${ask.n}`, answer, ctx);
+		return deliverDecision(ask.line, `#${ask.n}（${ask.text}）`, answer, ctx);
 	};
 	// ---------- 待定面板：Alt+J 或 /待定；主会话在跑也能开 ----------
 	const openPanel = async (ctx: Ctx) => {
@@ -629,6 +643,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				continue;
 			}
 			const ask = target.ask;
+			if ((act.t === "pick" || act.t === "done") && reportChanged(painted, p)) {
+				ctx.ui.notify(`${keyLabel(p)} 的汇报刚更新过，这次没记；看完新版再定`, "warning");
+				items = pendingList(l);
+				continue;
+			}
 			if (act.t === "open") {
 				const text = p.path ? readReport(p.path)?.text : undefined;
 				if (text !== undefined) await ctx.ui.editor?.(`${p.task} 的汇报（只读，改了不保存）`, text);

@@ -207,6 +207,7 @@ export function taskCard(t: Task, l?: Table, role: CardRole = "owner"): string {
 	const missed = role === "owner" ? l?.unrecorded.get(t.name) : undefined;
 	const fix = [
 		...(missed ? [`- 你 ${when(missed.ts)} 交回「${String(missed.handback ?? "")}」时没有更新任务表：用 tasktable_update 补记这次的结果`] : []),
+		...(role === "owner" ? (l?.undelivered.get(t.name) ?? []) : []).map(u => `- 未送达的用户决定（${when(u.ts)}）${String(u.label ?? "")}：${String(u.answer ?? "")}。照它办，办完用 tasktable_update 记账`),
 		...tidy.slice(0, TIDY_MAX).map(x => `- [${x.item.id}] ${x.item.title}：${x.reasons.join("；")}。${x.fix}`),
 	];
 	const decided = l ? l.decisions.filter(d => d.line === t.name).slice(-CARD_DECISIONS) : [];

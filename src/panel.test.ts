@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { actionTarget, countsAsRead, buttonsOf, hitAt, keyAction, paintPanel, type PanelState } from "./panel";
+import { actionTarget, countsAsRead, buttonsOf, hitAt, keyAction, paintPanel, reportChanged, type PanelState } from "./panel";
 import type { Pending } from "./pending";
 import { foldEvents } from "./table";
 
@@ -113,4 +113,16 @@ test("发件箱：终稿原文紧跟在发到谁之后，在选项和后果之�
 	expect(at("发到 DM Kyle")).toBeLessThan(at("PR 可以合并了"));
 	expect(at("PR 可以合并了")).toBeLessThan(at("── 选项和后果"));
 	expect(at("── 汇报原文")).toBe(-1);
+});
+
+test("面板拍板前汇报被改了：reportChanged 为真，不按旧画面记账", () => {
+	const fs = require("node:fs");
+	const dir = fs.mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "panel-drift-"));
+	const f = `${dir}/r.md`;
+	fs.writeFileSync(f, "v1");
+	const p: Pending = { ...base, key: "#5", kind: "decide", n: 5, title: "t", options: opts, path: f };
+	const painted = paintPanel([p], { sel: 0, scroll: 0, full: false }, 120, 20);
+	expect(reportChanged(painted, p)).toBe(false);
+	fs.writeFileSync(f, "v2");
+	expect(reportChanged(painted, p)).toBe(true);
 });

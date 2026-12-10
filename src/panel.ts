@@ -8,7 +8,7 @@ import { clipTo, width, wrap } from "./screen";
 export type PanelAction = { t: "pick"; option: string } | { t: "done" } | { t: "text" } | { t: "open" } | { t: "close" } | { t: "full" };
 export type Hit = { row: number; from: number; to: number; act: PanelAction | { t: "sel"; i: number } | { t: "full" } };
 export interface PanelState { sel: number; scroll: number; full: boolean }
-export interface Painted { lines: string[]; hits: Hit[]; maxScroll: number }
+export interface Painted { lines: string[]; hits: Hit[]; maxScroll: number; shown?: string } // shown：画面上那份汇报的哈希，拍板时核对没被换掉
 
 const LIST_MAX = 34;
 export const statusOf = (p: Pending): string => {
@@ -107,6 +107,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	const body = Math.max(1, h - 2 - menu.length);
 	const left = narrow ? 0 : Math.min(LIST_MAX, Math.floor(cols / 3));
 	const right = narrow ? cols : cols - left - 3;
+	const shown = p.path ? readReport(p.path)?.hash : undefined;
 	const report = reportLines(p, right);
 	const maxScroll = Math.max(0, report.length - body);
 	const scroll = Math.min(st.scroll, maxScroll);
@@ -125,7 +126,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 		for (const c of fallback ? [] : btnRows[k]) hits.push({ row: lines.length, ...c });
 		lines.push(styled(b));
 	});
-	return { lines, hits, maxScroll };
+	return { lines, hits, maxScroll, shown };
 }
 
 // 动作要落到的那件，按现在的任务表确认：已经不在待定里、或带编号的提问已关，返回 undefined（不记账）
@@ -135,6 +136,9 @@ export function actionTarget(l: Table, p: Pending): { ask?: Ask } | undefined {
 	const ask = l.asks.get(p.n);
 	return ask ? { ask } : undefined;
 }
+
+// 用户看到的那版汇报在拍板前被负责 agent 改了：不记账，刷新让他看新版再定
+export const reportChanged = (painted: Painted | undefined, p: Pending): boolean => !!p.path && painted?.shown !== readReport(p.path)?.hash;
 
 // 只有左键按下才触发按钮：右键、中键不拍板
 export const isLeftPress = (e: { button?: string; action?: string }) => e.action === "press" && e.button === "left";

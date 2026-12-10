@@ -313,5 +313,31 @@ toolTest("编号决定走原生定向投递，问题关闭后重复输入不会�
 	assert.deepEqual(await on.get("input")({ text: n + " 做" }, ctx), { handled: true });
 	await on.get("input")({ text: n + " 做" }, ctx);
 	assert.equal(readTable().asks.size, 0);
-	assert.deepEqual(sends, [{ path: "agent://A", content: "用户决定 #" + n + "：\\n做" }]);
+	assert.deepEqual(sends, [{ path: "agent://A", content: "用户决定 #" + n + "（今天上线吗）：\\n做" }]);
+`);
+
+toolTest("终端纯编号短答不开主会话轮：不认领收件箱，消息留给下一轮", `
+	const { mkdirSync, writeFileSync, readdirSync } = await import("node:fs");
+	const { INBOX_NEW } = await import("./paths");
+	await create();
+	await open({});
+	mkdirSync(INBOX_NEW, { recursive: true });
+	writeFileSync(INBOX_NEW + "/0001-slack-a.json", JSON.stringify({ source: "slack", who: "Kyle", where: "#t", text: "PR 可以合了吗？" }));
+	const n = [...readTable().asks.keys()][0];
+	assert.deepEqual(await on.get("input")({ text: n + " 做" }, ctx), { handled: true });
+	assert.deepEqual(readdirSync(INBOX_NEW), ["0001-slack-a.json"]);
+`);
+
+toolTest("决定送不到负责人：记 undelivered，任务卡一直标着，负责人自己记账后清掉；已关闭任务的提问照样投给它的负责人", `
+	const { taskCard } = await import("./views");
+	await create();
+	await open({});
+	const n = [...readTable().asks.keys()][0];
+	append({ sid: "s", kind: "task", line: "A", status: "完成" }); // 直接记账绕过关单校验：模拟任务已关、提问还开着
+	await on.get("input")({ text: n + " 做" }, ctx); // 测试宿主没有 AgentRegistry：送不到
+	const l = readTable();
+	assert.equal(l.undelivered.get("A")?.length, 1);
+	assert.match(taskCard(l.tasks.get("A"), l), /未送达的用户决定.*今天上线吗.*：做/);
+	append({ sid: "s", kind: "item", line: "A", id: "T1", title: "x", state: "进行中", by: "A" }); // 负责人本人记账
+	assert.equal(readTable().undelivered.get("A"), undefined);
 `);

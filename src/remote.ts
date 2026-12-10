@@ -4,6 +4,14 @@ export interface Action {
 	type: string; // slack.postMessage、git push、pr create、gh api、mcp …
 	target: string; // 频道、仓库+分支、PR……
 	link: string; // 回执里的链接；没有就空
+	reply?: string; // 对账用：单条命令那次调用里最后一个顶层回复的原文（只在内存里传给 receiptIds，不进事件）
+}
+
+// 对账的硬边界：只有「一条命令」的 bash 调用才给标识。多段（; && || | 换行、循环、heredoc、$( )、子 shell）分不清输出归哪条命令，一律不给标识
+export function isSingleCommand(cmd: string): boolean {
+	const t = cmd.trim();
+	if (/<<|\$\(|`/.test(t) || /^[({]/.test(t) || /^(for|while|until|if|case)\b/.test(t)) return false;
+	return commands(t).filter(c => c.trim()).length === 1;
 }
 
 // 把一行 shell 拆成简单命令：在引号、$( )、( ) 外面的 | ; && 换行处断开
@@ -45,7 +53,8 @@ const DRY_RUN = /\bgit\b[^\n]*?\bpush\b[^\n;&|]*(?:--dry-run|\s-[a-zA-Z]*n\b)/;
 const GH_WRITE = /^[\s&]*(?:\w+=\S*\s+)*(?:\S*\/)?gh\s+(pr|issue|release)\s+(create|edit|comment|merge|close|reopen|review|ready)\b/;
 const GH_API = /^[\s&]*(?:\w+=\S*\s+)*(?:\S*\/)?gh\s+api\b.*(?:\s-X\s*(?:POST|PATCH|PUT|DELETE)\b|--method[\s=](?:POST|PATCH|PUT|DELETE)\b|\s(?:-f|-F|--field|--raw-field|--input)\s)/i;
 // gh 成功后把链接单独打一行；只认单独成行的，正文里写的链接不算
-const GH_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+(?:#(?:issuecomment|pullrequestreview|discussion_r)-?\d+)?$/m;
+const GH_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+(?:#(?:issuecomment|pullrequestreview|discussion_r)-?\d+)?$/gm;
+const lastGhUrl = (out: string) => [...out.matchAll(GH_URL)].at(-1)?.[0];
 const GH_COMMENT_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+#(?:issuecomment|pullrequestreview|discussion_r)-?\d+$/;
 
 const noUserinfo = (u: string) => u.replace(/^(\w+:\/\/)[^/@\s]+@/, "$1");
@@ -81,11 +90,13 @@ function slackReceipt(cmd: string, out: string): Action | undefined {
 	if (!method) return undefined;
 	const replies = jsonObjects(out).filter(o => typeof o.ok === "boolean");
 	if (!replies.length || replies.some(o => o.ok === false || o.error) || replies.at(-1)?.ok !== true) return undefined; // 多步里任何一步失败都不算成功
-	const ok = replies.findLast(o => typeof o.ts === "string") ?? replies.at(-1) ?? {};
+	const type = `slack.${method.split(".")[1]}`;
+	if (!isSingleCommand(cmd)) return { type, target: "", link: "" };
+	const ok = replies.at(-1) ?? {};
 	const channel = typeof ok.channel === "string" ? ok.channel : String(ok.channel && (ok.channel as { id?: string }).id ? (ok.channel as { id: string }).id : "");
 	const ts = typeof ok.ts === "string" ? ok.ts : typeof ok.message_ts === "string" ? ok.message_ts : "";
 	// 只用回复里的 channel 和 ts；不在输出里搜 permalink（正文和同一次调用里读出来的历史都会带别的链接）
-	return { type: `slack.${method.split(".")[1]}`, target: channel, link: channel && ts ? `slack:${channel}/${ts}` : "" };
+	return { type, target: channel, link: channel && ts ? `slack:${channel}/${ts}` : "", reply: JSON.stringify(ok) };
 }
 
 // 本地路径正向识别：/、./、../、file://、~ 开头；其余（host:path、ssh://、https://）都当远端
@@ -106,20 +117,22 @@ function pushReceipts(out: string): Action[] {
 	return acts;
 }
 
-function ghReceipt(simple: string, out: string): Action | undefined {
+function ghReceipt(simple: string, out: string, whole: string): Action | undefined {
 	const w = GH_WRITE.exec(simple);
 	if (w) {
-		const url = GH_URL.exec(out)?.[0];
+		const single = isSingleCommand(simple) && isSingleCommand(whole);
+		const url = lastGhUrl(out);
 		const done = /✓\s+(?:Merged|Closed|Reopened|Approved|Requested changes|Added a comment|Created|Edited)\b[^\n]*#(\d+)/.exec(out);
-		if (url) return { type: `${w[1]} ${w[2]}`, target: url.replace(/#.*/, ""), link: url };
-		if (done) return { type: `${w[1]} ${w[2]}`, target: `#${done[1]}`, link: "" };
+		if (url) return { type: `${w[1]} ${w[2]}`, target: single ? url.replace(/#.*/, "") : "", link: single ? url : "" };
+		if (done) return { type: `${w[1]} ${w[2]}`, target: single ? `#${done[1]}` : "", link: "" };
 		return undefined;
 	}
 	if (GH_API.test(simple)) {
 		// gh api 回的 JSON：只取顶层 html_url
-		const top = jsonObjects(out).find(o => typeof o.html_url === "string")?.html_url as string | undefined;
-		const url = top && GH_COMMENT_URL.test(top) ? top : undefined;
-		if (url) return { type: "gh api", target: url.replace(/#.*/, ""), link: url };
+		const last = jsonObjects(out).at(-1);
+		const top = typeof last?.html_url === "string" ? last.html_url : undefined;
+		const single = isSingleCommand(whole);
+		if (top && GH_COMMENT_URL.test(top)) return { type: "gh api", target: single ? top.replace(/#.*/, "") : "", link: single ? top : "" };
 	}
 	return undefined;
 }
@@ -155,8 +168,10 @@ function mcpBashReceipts(cmd: string, out: string): Action[] {
 	const replies = jsonObjects(out);
 	if (!replies.length || replies.some(o => o.error || o.isError === true || o.errors)) return [];
 	// 链接只取回复 JSON 顶层或 data 层的链接字段，不在原文里搜（正文里常带别的工单、PR 链接）
-	const link = writes.size === 1 ? (replies.map(topLink).find(Boolean) ?? "") : "";
-	return [...writes].map(target => ({ type: "mcp", target, link }));
+	// 只有单条命令的调用才认标识：取最后一个顶层回复
+	const last = isSingleCommand(cmd) && writes.size === 1 ? replies.at(-1) : undefined;
+	const link = last ? (topLink(last) ?? "") : "";
+	return [...writes].map(target => ({ type: "mcp", target, link, ...(last ? { reply: JSON.stringify(last) } : {}) }));
 }
 
 const LINK_FIELD = /^(html_url|url|self|href|permalink|link)$/i;
@@ -172,7 +187,7 @@ export function receiptOf(toolName: string, input: Record<string, unknown> | und
 	if (toolName === "bash") {
 		const cmd = String(input?.command ?? "");
 		for (const c of commands(cmd)) {
-			const a = ghReceipt(c, resultText);
+			const a = ghReceipt(c, resultText, cmd);
 			if (a) return a;
 		}
 		return slackReceipt(cmd, resultText);

@@ -305,7 +305,10 @@ def drain(context=None, now=None, delay=TRIAGE_DELAY_S):
             p.replace(INBOX_TRIAGED / p.name) if INBOX_TRIAGED.exists() else None
     if not evs:
         return {}
-    extra = context(evs) if context else [{} for _ in evs]
+    try:
+        extra = context(evs) if context else [{} for _ in evs]
+    except Exception:
+        extra = [{} for _ in evs]  # 上下文只是给模型的补充：取不到就按原消息分拣，不让整批卡在 raw 里
     earlier = earlier_in_thread([slack_thread_key(e.get("link")) for e in evs])
     items = []
     for e, x in zip(evs, extra):

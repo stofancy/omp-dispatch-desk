@@ -147,3 +147,29 @@ print(json.dumps([asked_in_channel({"urgent": True, "where": "#team (thread repl
   asked_in_channel({"where": "#team", "text": "anyone?"}, r)[0],
   asked_in_channel({"urgent": True, "where": "#team", "text": "ok?"}, ("task", "T", "s", "r"))[0]]))`)).toEqual(["wake", "drop", "drop", "drop", "task"]);
 });
+
+test("drain: 配了 Slack 但令牌文件读不到、批次里没有 Slack 消息时照常分拣出队；Slack 上下文取不到也不挡整批", () => {
+	const h = mkdtempSync(join(tmpdir(), "cxf-notoken-"));
+	try {
+		writeFileSync(join(h, "config.json"), JSON.stringify({ triage: { about: "Parker", command: fakeOmp }, slack: { me: "U1", user_token: { file: join(h, "missing-token") } } }));
+		mkdirSync(join(h, "state"));
+		const r = Bun.spawnSync(["python3", "-c", `import sys, json, os, time
+sys.path.insert(0, ${JSON.stringify(import.meta.dir)})
+from inbox import *
+import triage_poll
+INBOX_RAW.mkdir(parents=True, exist_ok=True)
+def put(name, ev):
+    p = INBOX_RAW / name
+    p.write_text(json.dumps(ev))
+    os.utime(p, (time.time() - 600, time.time() - 600))
+put("0000000000000000001-feishu-a.json", {"source": "feishu", "who": "A", "where": "飞书群", "text": "需要你看一下", "ctx": {"want": "wake"}})
+first = drain(context=triage_poll.slack_context)
+put("0000000000000000002-slack-b.json", {"source": "slack", "who": "B", "where": "DM B", "link": "https://x.slack.com/archives/D1/p1700000000000100", "text": "在吗", "ctx": {"want": "drop"}})
+second = drain(context=triage_poll.slack_context)
+print(json.dumps([first, second, len(list(INBOX_RAW.glob("*.json"))), len(list(INBOX_NEW.glob("*.json")))]))`], { env: { ...process.env, DISPATCH_DESK_HOME: h } });
+		if (r.exitCode) throw new Error(r.stderr.toString());
+		expect(JSON.parse(r.stdout.toString())).toEqual([{ wake: 1 }, { drop: 1 }, 0, 1]);
+	} finally {
+		rmSync(h, { recursive: true, force: true });
+	}
+});

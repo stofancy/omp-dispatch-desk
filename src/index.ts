@@ -515,15 +515,47 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		if (!answers.length || leftover || new Set(numbers).size !== numbers.length || numbers.some(n => !l.asks.has(n))) return;
 		for (const m of answers) {
 			const ask = l.asks.get(Number(m[1]));
-			if (ask) decideAsk(ask, m[2]);
+			if (ask) await decideAsk(ask, m[2], ctx);
+		}
+		return true;
+	};
+	// 用户的决定先落账，再通过 OMP 原生 agent:// 定向交给负责人，不开主会话模型轮。
+	const deliverDecision = async (line: string, label: string, answer: string, ctx: Ctx) => {
+		const owner = openTasks(readTable()).find(t => t.name === line)?.agent;
+		if (!owner) return; // 例：通用设置的批准由调度台自己处理，没有负责人
+		try {
+			const host = pi.pi;
+			const registry = host.AgentRegistry.global();
+			const main = registry.get(ctx.agent?.id ?? host.MAIN_AGENT_ID);
+			const file = ctx.sessionManager?.getSessionFile?.();
+			if (!file || main?.kind !== "main" || main.session?.getSessionFile() !== file || !/^[a-zA-Z0-9_-]+$/.test(owner) || ["all", "peers", host.MAIN_AGENT_ID].includes(owner) || /^\d+$/.test(owner)) {
+				throw new Error("没有可确认归属的负责人会话");
+			}
+			const registered = registry.get(owner);
+			const expectedFile = join(file.replace(/\.jsonl$/, ""), `${owner}.jsonl`);
+			if (registered?.sessionFile !== expectedFile && (registered || !existsSync(expectedFile))) {
+				throw new Error("负责人会话不属于当前主会话或已找不到");
+			}
+			const write = main.session.getToolByName("write");
+			if (!write || !main.session.getEnabledToolNames().includes("write")) throw new Error("OMP 未启用原生 write");
+			const result = await write.execute(`desk-decision:${crypto.randomUUID()}`, {
+				path: `agent://${owner}`,
+				content: `用户决定 ${label}：\n${answer}`,
+			});
+			if (result.isError) throw new Error(resultText(result) || "OMP 未接收决定");
+		} catch (err) {
+			logError(`决定 ${label} 未送达 ${owner}`, err);
+			ctx.ui.notify(`决定 ${label} 已记录，但未送达 ${owner}；请在任务卡查看并转交`, "warning");
 		}
 	};
-	// 用户拍板（编号短答或面板里点选项）：记决定和拍的是哪一版，关掉提问
-	const decideAsk = (ask: Ask, answer: string) => {
+	// 编号短答、面板点击及数字键共用入口。已关闭的提问不会再次记账或投递。
+	const decideAsk = async (ask: Ask, answer: string, ctx: Ctx) => {
+		if (!readTable().asks.has(ask.n)) return;
 		const sid = session ?? "";
 		record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer) });
 		record({ sid, kind: "ask_close", line: ask.line, n: ask.n, outcome: answer, by: "operator" });
 		applyWatchApproval(ask, answer, sid);
+		await deliverDecision(ask.line, `#${ask.n}`, answer, ctx);
 	};
 	// ---------- 待定面板：Alt+J 或 /待定；主会话在跑也能开 ----------
 	const openPanel = async (ctx: Ctx) => {
@@ -549,7 +581,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					tick.update(n => n + 1);
 					(tui as { requestRender?(): void } | undefined)?.requestRender?.();
 				};
-				const height = () => (st.full ? (process.stdout.rows ?? 40) - 3 : Math.min(24, Math.max(12, Math.floor((process.stdout.rows ?? 40) * 0.6))));
+				const height = () => {
+					const rows = process.stdout.rows ?? 40;
+					return Math.max(4, Math.min(rows - 3, st.full ? rows : Math.min(24, Math.max(12, Math.floor(rows * 0.6)))));
+				};
 				const apply = (r: ReturnType<typeof keyAction> | Hit) => {
 					if (!r) return false;
 					const before = st.sel;
@@ -597,17 +632,19 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (act.t === "open") {
 				const text = p.path ? readReport(p.path)?.text : undefined;
 				if (text !== undefined) await ctx.ui.editor?.(`${p.task} 的汇报（只读，改了不保存）`, text);
+				continue; // 回到原列表和阅读位置
 			} else if (act.t === "pick" && ask) {
-				// 决定记进任务表，负责 agent 下次醒来在任务卡「已定的事」里看到；不再让主会话转一手
-				decideAsk(ask, act.option);
+				await decideAsk(ask, act.option, ctx);
 			} else if ((act.t === "pick" || act.t === "done") && p.n === undefined) {
 				// 事项上的「要你定」或「要你做」：没有提问编号，记成对这个事项的决定
 				const answer = act.t === "done" ? "做完了" : act.option;
 				const { block } = blockOf(p.path);
 				record({ sid: session ?? "", kind: "decision", line: p.task, date: today(), text: `${p.title} → ${answer}`, item: p.item, by: "operator", ...(block && p.path ? { report: p.path, block_hash: block.hash, body_hash: block.bodyHash } : {}) });
+				await deliverDecision(p.task, `${p.task}/${p.item}`, answer, ctx);
 			} else if (act.t === "text") {
 				const text = (await ctx.ui.input?.(`回 ${keyLabel(p)} ${p.title}`, "你的话原样转给主会话"))?.trim();
-				if (text) pi.sendUserMessage(`${p.n !== undefined ? `${p.n} ` : `${p.task}/${p.item} `}${text}`, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+				if (text && ask && p.options.some(o => o.option === text)) await decideAsk(ask, text, ctx);
+				else if (text) pi.sendUserMessage(`${p.n !== undefined ? `${p.n} ` : `${p.task}/${p.item} `}${text}`, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
 			}
 			items = pendingList(readTable());
 			st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
@@ -618,7 +655,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	pi.registerCommand("待定", { description: "打开待定面板（同 Alt+J）", handler: async (_a: string, ctx: Ctx) => openPanel(ctx) });
 
 	pi.on("input", async (e: { text?: string }, ctx: Ctx) => {
-		if (isMain(ctx) && on(ctx)) await recordInput(String(e.text ?? ""), ctx);
+		if (isMain(ctx) && on(ctx) && await recordInput(String(e.text ?? ""), ctx)) return { handled: true };
 	});
 
 	// 不常变的规则正文（调度规则、常设约束）。用户每次发话时放进系统提示词（见 before_agent_start），那里进缓存；
@@ -785,10 +822,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		if (userTurn || replyNote) append({ sid: session ?? "", kind: userTurn ? "reply" : "check", ...(replyNote ? { lines: result.lines, codes: result.codes } : {}) });
 	});
 
-	// 派活和转交：交给负责 agent 的文字要写清交付物、验收条件、汇报格式，缺了就拒收。
+	// 新派活必须写清交付物、验收条件；同一任务的后续消息沿用原简报。
 	// 代价：注册 tool_call 会关掉 omp 对 task 批量调用的预启动（子代理等整条调用写完才开跑）
 	pi.on("tool_call", async (e: { toolName: string; input?: Input }, ctx: Ctx) => {
-		if (!isMain(ctx) || !on(ctx) || (e.toolName !== "task" && e.toolName !== "write")) return;
+		if (!isMain(ctx) || !on(ctx) || e.toolName !== "task") return;
 		const l = readTable();
 		for (const b of briefsOf(e.toolName, e.input, name => !!taskOfAgent(l, name))) {
 			const gaps = briefMissing(b.text);

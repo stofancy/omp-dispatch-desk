@@ -266,20 +266,15 @@ toolTest("外部 worker 需显式启用；只用 OMP 原生登记并返回实际
 	await assert.rejects(call(), /dispatcher mode is off/);
 `);
 
-toolTest("派活和转交给负责 agent：缺交付物、验收条件、汇报格式任何一项就拒收；写全了放行；不是负责 agent 的不管", `
+toolTest("新派活需交付物和验收条件；既有任务的短消息直接转交", `
 	await create("A");
 	const call = (toolName, input) => on.get("tool_call")({ toolName, input }, ctx);
-	const full = "原话\\n交付物：报告\\n验收条件：测试都过\\n汇报格式：一段结论";
-	const r1 = await call("write", { path: "agent://A", content: "原话\\n交付物：报告" });
-	assert.equal(r1.block, true);
-	assert.match(r1.reason, /验收条件/);
-	assert.match(r1.reason, /汇报格式/);
-	assert.equal(await call("write", { path: "agent://A", content: full }), undefined);
-	assert.equal(await call("write", { path: "agent://Other", content: "hi" }), undefined);
-	const r2 = await call("task", { context: "交付物：x\\n验收条件：y", tasks: [{ name: "A", task: "做" }] });
-	assert.match(r2.reason, /汇报格式/);
-	assert.equal(await call("task", { context: "交付物：x\\n验收条件：y\\n汇报格式：z", tasks: [{ name: "A", task: "做" }] }), undefined);
-	assert.equal((await call("write", { path: "agent://A", content: "交付物：\\n验收条件：y\\n汇报格式：z" })).block, true);
+	const r = await call("task", { context: "交付物：报告", tasks: [{ name: "A", task: "做" }] });
+	assert.equal(r.block, true);
+	assert.match(r.reason, /验收条件/);
+	assert.equal(await call("task", { context: "交付物：报告\\n验收条件：测试都过", tasks: [{ name: "A", task: "做" }] }), undefined);
+	assert.equal(await call("write", { path: "agent://A", content: "现在开始" }), undefined);
+	assert.equal(await call("task", { tasks: [{ name: "Other", task: "去看看" }] }), undefined);
 `);
 toolTest("tasktable_ask decide：对话里说「放行」也记终稿哈希，发件项变成已放行；说「不放行」不记", `
 	const { writeFileSync } = await import("node:fs");
@@ -298,4 +293,25 @@ toolTest("tasktable_ask decide：对话里说「放行」也记终稿哈希，�
 	const l = readTable();
 	assert.equal(l.releases.has(m), true);
 	assert.equal(l.releases.get(m).hash, l.sends.get(m).send.hash);
+`);
+
+toolTest("编号决定走原生定向投递，问题关闭后重复输入不会再投一次", `
+	await create();
+	await open({});
+	const sends = [];
+	const live = {
+		getSessionFile: () => "main.jsonl",
+		getEnabledToolNames: () => ["write"],
+		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
+	};
+	install({
+		zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool() {}, getSessionName: () => "调度",
+		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/A.jsonl" } }) } },
+	});
+	await on.get("session_start")({}, ctx);
+	const n = [...readTable().asks.keys()][0];
+	assert.deepEqual(await on.get("input")({ text: n + " 做" }, ctx), { handled: true });
+	await on.get("input")({ text: n + " 做" }, ctx);
+	assert.equal(readTable().asks.size, 0);
+	assert.deepEqual(sends, [{ path: "agent://A", content: "用户决定 #" + n + "：\\n做" }]);
 `);

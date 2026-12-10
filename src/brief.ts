@@ -1,6 +1,5 @@
-// 派活和转交的简报：主会话交给负责 agent 的每一段文字都要写清「交付物」「验收条件」「汇报格式」。
-// 负责 agent 自己对照验收条件核对，不再另派审查者；缺哪项程序拒收，主会话补上再发
-export const BRIEF_FIELDS = ["交付物", "验收条件", "汇报格式"] as const;
+// 新派任务的简报必须有交付物和验收条件。后续消息沿用任务已有约定。
+export const BRIEF_FIELDS = ["交付物", "验收条件"] as const;
 
 // 字段要写成一行的开头「交付物：…」（前面可以有列表符号或标题符号），冒号后要有内容或下一行接着写
 export function briefMissing(text: string): string[] {
@@ -18,15 +17,10 @@ export function briefMissing(text: string): string[] {
 }
 
 export const BRIEF_HINT =
-	"Every dispatch or hand-over to a task owner must state, each on its own line: 「交付物：」 what to hand back, 「验收条件：」 how the owner checks it is done (the owner verifies against these itself; no reviewer follows), 「汇报格式：」 the shape of the hand-back. Keep the operator's words verbatim; add these three lines and send again.";
+	"A new assignment to a task owner needs separate 「交付物：」 and 「验收条件：」 lines. Keep the operator's words verbatim. The owner checks those conditions and uses the standard hand-back format unless specified.";
 
-// 主会话这次调用要交给哪些负责 agent、交的文字是什么。task：每个派给登记负责 agent 的子任务；write：写 agent://<负责 agent>
 export function briefsOf(toolName: string, input: Record<string, unknown> | undefined, isOwner: (name: string) => boolean): Array<{ to: string; text: string }> {
 	if (!input) return [];
-	if (toolName === "write") {
-		const to = /^agent:\/\/([^/?#]+)$/.exec(String(input.path ?? ""))?.[1];
-		return to && isOwner(to) ? [{ to, text: String(input.content ?? "") }] : [];
-	}
 	if (toolName !== "task") return [];
 	const context = typeof input.context === "string" ? `${input.context}\n` : "";
 	const items = Array.isArray(input.tasks) ? (input.tasks as Array<Record<string, unknown>>) : [input];

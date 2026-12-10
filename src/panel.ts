@@ -64,11 +64,12 @@ export function reportLines(p: Pending, room: number): string[] {
 export function paintPanel(items: Pending[], st: PanelState, w: number, h: number, extra = ""): Painted {
 	const hits: Hit[] = [];
 	const lines: string[] = [];
-	const cols = Math.max(40, w);
+	const cols = Math.max(8, w);
+	const narrow = cols < 72;
 	const pad = (s: string, n: number) => s + " ".repeat(Math.max(0, n - width(s)));
-	const header = `待定 ${items.length} 件 · ↑↓ 选 · 数字或点按钮拍板 · PgUp/PgDn 翻 · f ${st.full ? "退出全屏" : "全屏"} · Esc 关${extra ? ` · ${extra}` : ""}`;
+	const header = narrow ? `待定 ${Math.min(st.sel + 1, items.length)}/${items.length} · ↑↓ 换项 · PgUp/PgDn 翻 · f 全屏` : `待定 ${items.length} 件 · ↑↓ 选 · 数字或点按钮拍板 · PgUp/PgDn 翻 · f ${st.full ? "退出全屏" : "全屏"} · Esc 关${extra ? ` · ${extra}` : ""}`;
 	lines.push(clipTo(header, cols));
-	hits.push({ row: 0, from: width(header) - 20, to: cols, act: { t: "full" } });
+
 	if (!items.length) {
 		lines.push("没有等你的事。");
 		return { lines, hits, maxScroll: 0 };
@@ -79,7 +80,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	let row = "";
 	const btnRows: Array<Array<{ from: number; to: number; act: PanelAction }>> = [[]];
 	for (const b of [...buttons, { label: "Esc 关", act: { t: "close" } as PanelAction }]) {
-		const cell = `[ ${b.label} ]`; // 宽度按纯文字算；上色在拼好后做
+		const cell = `[ ${clipTo(b.label, cols - 4)} ]`; // 宽度按纯文字算；上色在拼好后做
 		if (row && width(row) + 1 + width(cell) > cols) {
 			bottom.push(row);
 			row = "";
@@ -91,24 +92,27 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	}
 	bottom.push(row);
 	const styled = (r: string) => r.replace(/\[ (\d [^\]]*?) \]/g, (_m, l: string) => `${l.endsWith("★") ? "\x1b[1;30;46m" : "\x1b[1;7m"}[ ${l} ]\x1b[0m`); // 推荐的选项青底，其余选项反白
-	const body = Math.max(3, h - 2 - bottom.length);
-	const left = Math.min(LIST_MAX, Math.floor(cols / 3));
-	const right = cols - left - 3;
+	const fallback = bottom.length > h - 4;
+	const menu = fallback ? [clipTo("数字 选 · PgDn 翻 · e 写 · o 全文 · Esc", cols)] : bottom;
+	const body = Math.max(1, h - 2 - menu.length);
+	const left = narrow ? 0 : Math.min(LIST_MAX, Math.floor(cols / 3));
+	const right = narrow ? cols : cols - left - 3;
 	const report = reportLines(p, right);
 	const maxScroll = Math.max(0, report.length - body);
 	const scroll = Math.min(st.scroll, maxScroll);
 	const first = Math.max(0, Math.min(st.sel - Math.floor(body / 2), items.length - body));
 	for (let r = 0; r < body; r++) {
 		const i = first + r;
-		const it = items[i];
+		const it = narrow ? undefined : items[i];
 		const mark = i === st.sel ? "▶" : " ";
 		const cell = it ? clipTo(`${mark}${it.kind === "send" ? "✉" : it.kind === "do" ? "◆" : "?"} ${keyLabel(it)} ${it.title}`, left) : "";
 		if (it) hits.push({ row: lines.length, from: 0, to: left, act: { t: "sel", i } });
-		lines.push(`${pad(cell, left)} │ ${clipTo(report[scroll + r] ?? "", right)}\x1b[0m`);
+		const detail = report[scroll + r] ?? "";
+		lines.push(`${narrow ? "" : `${pad(cell, left)} │ `}${detail}\x1b[0m`);
 	}
 	lines.push("─".repeat(cols));
-	bottom.forEach((b, k) => {
-		for (const c of btnRows[k]) hits.push({ row: lines.length, ...c });
+	menu.forEach((b, k) => {
+		for (const c of fallback ? [] : btnRows[k]) hits.push({ row: lines.length, ...c });
 		lines.push(styled(b));
 	});
 	return { lines, hits, maxScroll };

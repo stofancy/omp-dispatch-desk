@@ -93,19 +93,17 @@ export function messageRow(message: { customType?: string; content?: unknown }, 
 	const row = rowFor(readTable(), message.customType ?? "", content) ?? content.split("\n")[0];
 	return {
 		render(max: number): string[] {
-			const room = Math.max(20, max - 2);
+			const room = Math.max(2, max - 1);
+			if (message.customType === "dispatch-desk-report") {
+				const rows = row.split("\n").flatMap(r => wrap(r, room));
+				const limit = 6;
+				return (options?.expanded || rows.length <= limit
+					? rows
+					: [...rows.slice(0, limit - 1), clipTo("… Ctrl+O 展开结论", room)]).map(r => ` ${r}`);
+			}
 			const lines = row.split("\n").map(r => ` ${clipTo(r, room)}`);
 			if (!options?.expanded) return lines;
-			for (const raw of content.split("\n")) {
-				let rest = raw;
-				while (width(rest) > room) {
-					let cut = rest.length;
-					while (cut > 1 && width(rest.slice(0, cut)) > room) cut--;
-					lines.push(`   ${rest.slice(0, cut)}`);
-					rest = rest.slice(cut);
-				}
-				lines.push(`   ${rest}`);
-			}
+			for (const raw of content.split("\n")) lines.push(...wrap(raw, Math.max(2, room - 2)).map(r => `   ${r}`));
 			return lines;
 		},
 		isTranscriptBlockCompact: () => !options?.expanded,

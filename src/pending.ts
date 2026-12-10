@@ -91,17 +91,13 @@ export function parseBlock(text: string): Block | { error: string } {
 	return { kind: "decide", ...base, recommend, why };
 }
 
-// 「要你定」块和提问字段要不看正文也读得懂：不许用只在正文里定义的代号（M1、H2、T5、A3 这类字母加数字）、
-// 也不许指向正文（见正文、见下文、§3）。工单号（CNP-1359）、PR 号（#32、!77710）不算代号
-const CODE = /(?<![A-Za-z0-9_\-#!/.])[A-Z]{1,2}\d{1,3}(?![A-Za-z0-9_\-])/g;
+// 程序只拒收明确指向正文的词。术语是否解释充分由起草方核对。
 const POINTER = /见正文|见下文|见上文|见后文|详见正文|§\s*\d|\bsee (?:below|above|the body)\b/i;
 export function opaqueRefs(text: string): string[] {
-	const out = new Set<string>(text.match(CODE) ?? []);
 	const p = POINTER.exec(text);
-	if (p) out.add(p[0]);
-	return [...out];
+	return p ? [p[0]] : [];
 }
-export const OPAQUE_HINT = "The operator reads the question, options and recommendation without the report body, so they must not use codes or section references defined elsewhere. Write out what each code means in plain words.";
+export const OPAQUE_HINT = "Write a decision that can be understood without the report body. Explain codes in place and remove pointers such as 「见正文」.";
 
 export const BLOCK_FORMAT = [
 	"The report must open (within its first lines) with a 「要你定」 block, ended by a blank line. For a decision:",

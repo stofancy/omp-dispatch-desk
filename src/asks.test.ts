@@ -26,3 +26,11 @@ test("常驻区每件一行：最多 6 件，标题来自块，提示 Alt+J 和�
 	for (const l of lines) expect(Bun.stringWidth(l)).toBeLessThanOrEqual(60);
 	expect(pendingCards([], 80)).toEqual([]);
 });
+
+test("askMissing：问题、背景、选项、推荐、理由里引用正文就拒收，允许自带说明的术语", async () => {
+	const { askMissing } = await import("./index");
+	const base = { text: "先修掉档吗", background: "负责 agent 续上后从 opus 掉到 sonnet", options: [{ option: "修", consequence: "续上后还是 opus" }, { option: "不修", consequence: "继续掉档" }], recommend: "修", why: "影响所有任务" };
+	expect(askMissing(base)).toBeUndefined();
+	expect(askMissing({ ...base, why: "M1 影响最大，见正文" })).toContain("「见正文」");
+	expect(askMissing({ ...base, options: [{ option: "准备 A4 打印版", consequence: "x" }, { option: "不做", consequence: "y" }], recommend: "不做" })).toBeUndefined();
+});

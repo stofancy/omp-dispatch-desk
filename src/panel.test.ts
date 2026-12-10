@@ -31,7 +31,7 @@ test("f 交给外层重开全屏；点按钮和列表落到对应动作", () => 
 	expect(keyAction("f", items, st, 5)).toEqual({ t: "full" });
 	const p = paintPanel(items, st, 100, 14);
 	const row = p.lines.length - 1;
-	const col = p.lines[row].indexOf("[ 2 乙");
+	const col = p.lines[row].replace(/\x1b\[[0-9;]*m/g, "").indexOf("[ 2 乙"); // 点击的列按屏幕上看得见的字算，不含颜色码
 	expect(hitAt(p, row, col + 1)).toEqual({ t: "pick", option: "乙" });
 	const listRow = p.lines.findIndex(l => l.includes("第二件"));
 	expect(hitAt(p, listRow, 1)).toEqual({ t: "sel", i: 1 });
@@ -68,4 +68,49 @@ test("mouseAction：右键、中键、松开不动作；左键按下才命中按
 	for (const button of ["right", "middle"]) expect(mouseAction({ ...at, button, action: "press" }, painted, 0)).toBeUndefined();
 	expect(mouseAction({ ...at, button: "left", action: "release" }, painted, 0)).toBeUndefined();
 	expect(mouseAction({ ...at, button: "wheel-down", action: "press" }, painted, 0)).toEqual({ scroll: 3 });
+});
+
+test("右栏分区：要你定、选项和后果、推荐和理由、背景依次出现，在汇报原文之前；推荐的按钮上色", () => {
+	const p: Pending = { ...base, key: "#3", kind: "decide", n: 3, title: "先修掉档吗", options: opts, recommend: "甲", why: "影响最大", background: "续上后掉到 sonnet" };
+	const plain = paintPanel([p], { sel: 0, scroll: 0, full: false }, 120, 40).lines.map(l => l.replace(/\x1b\[[0-9;]*m/g, "").split(" │ ")[1] ?? ""); // 只看右栏，左栏列表里也有标题
+	const at = (s: string) => plain.findIndex(l => l.includes(s));
+	const order = ["── 要你定", "先修掉档吗", "── 选项和后果", "→ a", "── 推荐和理由", "理由：影响最大", "── 背景", "续上后掉到 sonnet", "── 汇报原文"].map(at);
+	expect(order.every(i => i >= 0)).toBe(true);
+	expect([...order].sort((a, b) => a - b)).toEqual(order);
+	const raw = paintPanel([p], { sel: 0, scroll: 0, full: false }, 120, 40).lines.at(-1)!;
+	expect(raw).toContain("\x1b[1;30;46m[ 1 甲★ ]");
+});
+
+
+test("52×16 分屏把宽度留给决定，并保留可点的操作栏", () => {
+	const p: Pending = { ...base, key: "#3", kind: "decide", n: 3, title: "先核验打印稿再发送吗", options: opts };
+	const painted = paintPanel([p], { sel: 0, scroll: 0, full: false }, 52, 10);
+	expect(painted.lines.length).toBe(10);
+	expect(painted.lines.every(l => Bun.stringWidth(l) <= 52)).toBe(true);
+	expect(painted.lines.join("\n")).toContain("先核验打印稿再发送吗");
+	expect(painted.lines.join("\n")).not.toContain(" │ ");
+	const hit = painted.hits.find(h => h.act.t === "pick")!;
+	expect(hitAt(painted, hit.row, hit.from)).toEqual({ t: "pick", option: opts[0].option });
+});
+
+test("顶栏：宽屏点「全屏」切换；窄屏全屏时写「退出全屏」，主会话有新回复照样提示", () => {
+	const p: Pending = { ...base, key: "#3", kind: "decide", n: 3, title: "t", options: opts };
+	const wide = paintPanel([p], { sel: 0, scroll: 0, full: false }, 120, 20, "会话有新回复");
+	const col = Bun.stringWidth(wide.lines[0].split("f 全屏")[0]);
+	expect(hitAt(wide, 0, col + 1)).toEqual({ t: "full" });
+	const narrow = paintPanel([p], { sel: 0, scroll: 0, full: true }, 70, 20, "会话有新回复").lines[0];
+	expect(narrow).toContain("f 退出全屏");
+	expect(narrow).toContain("会话有新回复");
+});
+
+test("发件箱：终稿原文紧跟在发到谁之后，在选项和后果之前", () => {
+	const dir = require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "panel-send-"));
+	const f = `${dir}/draft.md`;
+	require("node:fs").writeFileSync(f, "Hi Kyle，PR 可以合并了。");
+	const p: Pending = { ...base, key: "#4", kind: "send", n: 4, title: "发给 Kyle", options: [{ option: "放行", consequence: "发出" }, { option: "不发", consequence: "不发" }], path: f, send: { to: "DM Kyle", as: "Parker", path: f, hash: "h", check: "none" } };
+	const plain = paintPanel([p], { sel: 0, scroll: 0, full: false }, 52, 30).lines.map(l => l.replace(/\x1b\[[0-9;]*m/g, ""));
+	const at = (s: string) => plain.findIndex(l => l.includes(s));
+	expect(at("发到 DM Kyle")).toBeLessThan(at("PR 可以合并了"));
+	expect(at("PR 可以合并了")).toBeLessThan(at("── 选项和后果"));
+	expect(at("── 汇报原文")).toBe(-1);
 });

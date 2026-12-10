@@ -34,6 +34,7 @@ import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget
 import { BLOCK_FORMAT, askFile, decisionVersion, idsOf, receiptIds, pendingList, blockOf, decidedError, dueNotices, isOutbound, reconcile, readReport, writeAskFile } from "./pending";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
+import { drift, hasLocalModelChange, spawnedModel } from "./revive";
 
 const TICK_MS = 5_000;
 const STATUS_KEY = "dispatch-desk";
@@ -48,8 +49,10 @@ interface Ctx extends HarnessHost {
 	agent?: { kind?: string; id?: string };
 	cwd: string;
 	isIdle(): boolean;
-	sessionManager?: { getSessionFile?(): string | undefined };
+	sessionManager?: { getSessionFile?(): string | undefined; getEntries?(): Array<{ type?: string; resolvedModel?: unknown }>; getBranch?(): Array<{ type?: string; role?: unknown }> };
 	models?: { current?(): { provider?: string; id?: string } | undefined };
+	model?: { provider?: string; id?: string };
+	modelRegistry?: { find?(provider: string, id: string): unknown };
 	getSystemPrompt?(): string | string[] | undefined;
 	getAsyncJobSnapshot?(): { running?: Job[] } | null;
 	setInterval(fn: () => void | Promise<void>, ms: number): unknown;
@@ -677,6 +680,28 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (reviewed) text += `<dispatch-desk-review-rules>\n${PROMPTS.review}</dispatch-desk-review-rules>\n${writingRules()}${taskCard(reviewed, l, "reviewer")}`;
 		}
 		return { messages: [...e.messages, { role: "user", content: [{ type: "text", text }], timestamp: Date.now() }] };
+	});
+
+	// 负责 agent 被叫醒（omp 重启后 write agent://）：omp 按 task 角色重新选模型，会从派出时的模型掉档。换回派出时那个（见 revive.ts）
+	pi.on("before_agent_start", async (e: { reason?: string }, ctx: Ctx) => {
+		if (isMain(ctx) || e.reason !== "revive" || !on(ctx)) return;
+		const id = ctx.agent?.id ?? "";
+		if (!id || id.includes(".") || !taskOfAgent(readTable(), id)) return;
+		const manager = ctx.sessionManager;
+		if (!manager?.getBranch || hasLocalModelChange(manager.getBranch())) return;
+		const want = spawnedModel(manager.getEntries?.() ?? []);
+		if (!want) return;
+		const api = pi as unknown as { setModel?(m: unknown): Promise<boolean>; getThinkingLevel?(): unknown; setThinkingLevel?(l: string): void };
+		const d = drift(want, ctx.model, api.getThinkingLevel?.());
+		try {
+			if (d.model) {
+				const model = ctx.modelRegistry?.find?.(want.provider, want.id);
+				if (!model || !(await api.setModel?.(model))) throw new Error(`model ${want.provider}/${want.id} unavailable`);
+			}
+			if (want.level && (d.model || d.level)) api.setThinkingLevel?.(want.level);
+		} catch (err) {
+			logError(`revive model ${id}`, err);
+		}
 	});
 
 	// 用户发话时：把规则正文接到系统提示词后面（一直管到下一次发话，中间被子代理交回叫醒的回合也在）。

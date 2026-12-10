@@ -3,6 +3,9 @@ import { healthState } from "../src/health";
 import { localDay } from "../src/table";
 import { artifactsOf, askDetail, buildBoard, buildMonitors, cleanLink, dataPath, fileMetadata, fileResponse, kindOf, linesStamp, linkText, mentionedFiles, scrubText, tailLines, taskFiles, triagePage, vendorPath, versionStamp, watchEntry } from "./board";
 
+// 不读宿主机 state/pr.json：PR 状态一律传空
+const board = (lines: string[], day?: string, since = "") => buildBoard(lines, day, since, new Map());
+
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
 
@@ -19,7 +22,7 @@ test("自由文本状态粗分成几类", () => {
 });
 
 test("看板：关闭和未关闭任务在同一列表，进度和催办按事项算，日常有未关闭事项时算任务", () => {
-	const d = buildBoard(
+	const d = board(
 		[
 			ev("task", "PROJ-1", { title: "修登录", agent: "Proj1", done_when: "测试通过" }),
 			ev("item", "PROJ-1", { id: "T1", title: "改代码", status: "完成" }),
@@ -46,7 +49,7 @@ test("看板：关闭和未关闭任务在同一列表，进度和催办按事�
 
 test("结构化 state 优先于自由文本；等谁从 waiting_on 取，旧数据从括号里取；需要整理列出原因", () => {
 	expect(kindOf("随便写的", "等别人")).toBe("waiting");
-	const d = buildBoard(
+	const d = board(
 		[
 			ev("task", "PROJ-3", { title: "x", agent: "Proj3", done_when: "x" }),
 			ev("item", "PROJ-3", { id: "T1", title: "等审", state: "等别人", status: "等别人", waiting_on: "Bo", waiting_who: ["Bo"], chase: "2026-11-19", by: "Proj3" }),
@@ -132,7 +135,7 @@ test("任务文件：只开数据目录里的普通文件；越界、点开头�
 });
 
 test("提问全记录：关了的也保留答复和对应事项，首页列最近已答", () => {
-	const d = buildBoard(
+	const d = board(
 		[
 			ev("task", "PROJ-1", { title: "x", agent: "Proj1", done_when: "x" }),
 			ev("item", "PROJ-1", { id: "T10", title: "分析方向", status: "完成" }),
@@ -164,7 +167,7 @@ test("vendor 静态文件：只认目录下一层的 js/css/woff2 文件名，�
 });
 
 test("关闭和退出日常仍可回看；已关闭任务有等你的事时只进等你段", () => {
-	const d = buildBoard([
+	const d = board([
 		ev("task", "C-1", { title: "x", agent: "C1", done_when: "x" }),
 		ev("item", "C-1", { id: "T1", title: "等你的", state: "等你", artifacts_add: ["https://x.io/a"] }),
 		ev("task", "C-1", { status: "取消" }),
@@ -181,7 +184,7 @@ test("事项时间线只在状态变化时分段，任务审查轮数包含事�
 	const born = ev("item", "A", { id: "T1", next: "先分析" });
 	const review = ev("item", "A", { id: "T1", state: "待审查" });
 	const done = ev("item", "A", { id: "T1", state: "完成" });
-	const t = buildBoard([born, ev("task", "A"), review, ev("item", "A", { id: "T1", status: "待审查（补充说明）" }),
+	const t = board([born, ev("task", "A"), review, ev("item", "A", { id: "T1", status: "待审查（补充说明）" }),
 		ev("review", "A", { item: "T1", verdict: "fail" }), ev("review", "A", { item: "T1", verdict: "pass" }),
 		done, ev("review", "A", { verdict: "pass" }),
 	], "2026-11-18").tasks[0];
@@ -193,7 +196,7 @@ test("事项时间线只在状态变化时分段，任务审查轮数包含事�
 test("过程产物按外链去重并分类，正式产出排除且在事项上标出", () => {
 	const formal = "https://example.test/release.md";
 	const refs = ["https://example.test/coldread.md", "https://example.test/image.PNG?v=2", "https://example.test/draft.md", "https://example.test/fix.diff", "https://example.test/notes.md"];
-	const t = buildBoard([
+	const t = board([
 		ev("task", "A", { output_add: [{ kind: "文档", title: "正式稿", ref: formal }] }),
 		ev("item", "A", { id: "T1", artifacts_add: [formal, ...refs] }),
 		ev("item", "A", { id: "T2", artifacts_add: [refs[0]] }),
@@ -207,14 +210,14 @@ test("看板和账面整理按本地关闭日判断缺产出，起算日当天�
 	const at = new Date(2026, 10, 19, 0, 15).toISOString();
 	const lines = [ev("task", "A", { status: "完成", ts: at })];
 	const day = localDay(at);
-	const before = buildBoard(lines, day, day);
-	const after = buildBoard(lines, day, "2026-11-20");
+	const before = board(lines, day, day);
+	const after = board(lines, day, "2026-11-20");
 	expect([before.tasks[0].lacksOutput, before.stats.odd.length, after.tasks[0].lacksOutput, after.stats.odd.length]).toEqual([true, 1, false, 0]);
-	expect(buildBoard(lines, day).tasks[0].lacksOutput).toBe(true);
+	expect(board(lines, day).tasks[0].lacksOutput).toBe(true);
 });
 
 test("改挂提问后，未答、已答记录和事项都归目标任务；空事项取消关联", () => {
-	const d = buildBoard([
+	const d = board([
 		ev("task", "A"),
 		ev("task", "B"),
 		ev("item", "B", { id: "T2", title: "目标事项", state: "等你" }),

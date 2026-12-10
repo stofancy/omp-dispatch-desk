@@ -44,8 +44,8 @@ test("earlier_in_thread: 只取要的 thread，留最近 keep 条", () => {
 });
 
 test("pure_ack: 只有致谢和应答的直接判无关；带事实或请求的不命中", () => {
-	expect(py(`print(json.dumps([pure_ack(t) for t in ["Thanks!", "嗯", "是的", "可以", "对", "行", "ok", "好的，我看下", "Booking.com recovered", "谢谢 Joy.  Hi team (<!channel>), 大家一起给Joy 一些建议哈", "排队中", ""]]))`))
-		.toEqual([true, true, false, false, false, false, true, false, false, false, false, false]);
+	expect(py(`print(json.dumps([pure_ack(t) for t in ["Thanks!", "嗯", "是的", "可以", "对", "行", "ok", "好的，我看下", "Booking.com recovered", "谢谢 Joy.  Hi team (<!channel>), 大家一起给Joy 一些建议哈", "排队中", "", "没意见，多谢", "没意见，但 77738 还要改"]]))`))
+		.toEqual([true, true, false, false, false, false, true, false, false, false, false, false, true, false]);
 });
 
 test("muted: 配置里列的讨论串静音，同频道别的讨论串不受影响", () => {

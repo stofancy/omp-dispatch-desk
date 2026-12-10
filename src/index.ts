@@ -919,7 +919,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const to = e.toolName === "write" ? /^agent:\/\/([^/?#]+)/.exec(String(e.args?.path ?? ""))?.[1] : undefined;
 			if (to && to !== "all" && to !== "Main") screen.handedTo(to);
 		}
-		const recorder = isMain(ctx) ? undefined : recorderOf(ctx.agent?.id ?? "", e.toolName);
+		const recorder = isMain(ctx) ? undefined : recorderOf(ctx.agent?.id ?? "", e.toolName, e.args);
 		if (recorder) {
 			recorded.add(recorder);
 		}
@@ -984,7 +984,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			"Create or update a task: its owner agent, goal, completion criteria, watched inputs, formal outputs and dependencies. Only the fields you pass are changed. A new task needs agent and done_when; after creating it, spawn the owner with the task tool using exactly that agent name, so agent://<name> is this task's owner. Watched Slack, Feishu and PR links are read by the receivers, and new activity there is routed to this task; the result of this call says which of the entries you added no receiver can observe. To set status to 完成, answer or close all open questions, close all items, register at least one formal output. Reviews are not a condition: whether a result was checked is shown on the board, not enforced. Before setting status to 取消 or 不归我们, close or move unanswered questions with tasktable_ask; items, outputs and reviews do not block cancellation. Any of 完成, 取消 and 不归我们 is refused while a PR attached to the task (in watch, outputs, or an item's pr/source/artifacts, except items marked 不归我们) is not yet merged or closed; there is no exemption for PRs deliberately left unmerged. Formal outputs can still be registered after closing the task.",
 		parameters: z.object({
 			task: z.string().describe("Task name, e.g. a ticket key like PROJ-123 or a short name."),
-			agent: z.string().optional().describe("Owner agent name, CamelCase ASCII (e.g. Proj123); unique among open tasks."),
+			agent: z.string().optional().describe("Owner agent name, CamelCase ASCII (e.g. Proj123); never used by any other task, closed ones included."),
 			title: z.string().optional().describe("Short title the operator understands."),
 			goal: z.string().optional().describe("What the task is for. No implementation plan."),
 			done_when: z.string().optional().describe("Checkable completion criteria: commands, artifacts, links."),
@@ -1008,7 +1008,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!task || task === GENERAL) throw new Error("task name is required");
 			const l = readTable();
 			const agent = p.agent?.trim();
-			if (agent && agentTaken(l, agent, task)) throw new Error(`owner agent name ${agent} is already used by another open task`);
+			if (agent && agentTaken(l, agent, task)) throw new Error(`owner agent name ${agent} was already used by another task (closed tasks count: costs and context are matched by name). Pick a new name; to carry context over, put the old task's findings in the new owner's brief`);
 			const isNew = !l.tasks.get(task)?.recorded;
 			if (isNew && !agent) throw new Error("a new task needs agent");
 			if (isNew && !p.done_when?.trim()) throw new Error("a new task needs done_when");

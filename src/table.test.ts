@@ -45,11 +45,21 @@ test("子代理的名字对到任务：登记的名字精确比较；旧任务�
 	expect(taskOfAgent(l, "Stranger")).toBeUndefined();
 });
 
-test("负责 agent 的名字：别的未完成任务在用就算被占；自己的、已完成任务的不算", () => {
-	const l = foldEvents([ev("task", "A", { agent: "Shared", done_when: "x" }), ev("task", "B", { agent: "Old", done_when: "x", status: "取消" })]);
+test("负责 agent 的名字：别的任务用过就算被占（已关闭的也算）；自己用着或用过的不算", () => {
+	const l = foldEvents([
+		ev("task", "A", { agent: "Shared", done_when: "x" }),
+		ev("task", "B", { agent: "Old", done_when: "x", status: "取消" }),
+		ev("task", "C", { agent: "First", done_when: "x" }),
+		ev("task", "C", { agent: "Second" }),
+		ev("task", "D", { agent: "Old", done_when: "x" }), // 改规则前留下的同名：D 现在用着它
+	]);
 	expect(agentTaken(l, "Shared", "C")).toBe(true);
 	expect(agentTaken(l, "Shared", "A")).toBe(false);
-	expect(agentTaken(l, "Old", "C")).toBe(false);
+	expect(agentTaken(l, "Old", "E")).toBe(true);
+	expect(agentTaken(l, "Old", "D")).toBe(false);
+	expect(agentTaken(l, "First", "C")).toBe(false);
+	expect(agentTaken(l, "First", "E")).toBe(true);
+	expect(agentTaken(l, "Fresh", "E")).toBe(false);
 });
 
 test("旧数据里的「待审查」按进行中算：状态认得出、不进需要整理；新记的待审查拒收", () => {

@@ -691,7 +691,7 @@ function pageCost() {
     return `<div class="eye">${esc(data.today)} · 开销</div><h1>正在加载开销统计…</h1>`;
   }
   if (!costData.available) {
-    return `<div class="eye">${esc(data.today)} · 开销</div><h1>暂无本机 omp 开销数据</h1><p class="quiet">未找到本机 stats.db 或调度会话记录。</p>`;
+    return `<div class="eye">${esc(data.today)} · 开销</div><h1>暂无本机 omp 开销数据</h1><p class="quiet">未找到本机调度会话记录。</p>`;
   }
   const c = costData, tot = c.total;
   const kpi = (lb, val, sub, cls = "") => `<div class="ckpi ${cls}"><span class="lb">${lb}</span><b>${val}</b><small>${sub}</small></div>`;

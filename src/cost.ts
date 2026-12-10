@@ -1,7 +1,7 @@
-// 开销统计：主会话与一层子代理直接只读查 omp 的 stats.db，孙代理/帮手子目录（*/*.jsonl）按 mtime+size 轻量增量解析。
+// 开销统计：直接读 omp 会话文件（主会话、子代理、孙代理/帮手），按 mtime+size 缓存、文件只追加时增量解析。
+// 不读 stats.db：它会停更（停了就静默少算），续跑/分叉的会话会把旧会话的调用原样复制一份，按调用去重才不多算。
 // 提供任务级、角色级（负责 agent / 帮手 / 审查者）、模型级精确统计，以及事项级开销（单事项与独立审查精确，多事项按时间段归属并标估）。
-import { Database } from "bun:sqlite";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { type Ev, GENERAL, foldEvents, isDone } from "./table";
@@ -76,7 +76,6 @@ export interface CostOverview {
 }
 
 export interface CostOptions {
-	statsDb?: string;
 	sessionsDir?: string;
 	now?: number;
 }
@@ -98,14 +97,15 @@ interface CallRow {
 	durMs: number;
 }
 
-interface HelperCacheEntry {
+interface FileCacheEntry {
 	mtimeMs: number;
 	size: number;
+	offset: number; // 已解析到的字节位置（最后一个完整行之后）：文件只追加时从这里接着读
 	rows: CallRow[];
 	unrecognized: number;
 }
 
-const helperCache = new Map<string, HelperCacheEntry>();
+const fileCache = new Map<string, FileCacheEntry>();
 
 export function emptyBucket(): CostBucket {
 	return { calls: 0, sideCalls: 0, failed429: 0, errors: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, usd: 0, sideUsd: 0, genSec: 0, maxReqSec: 0 };
@@ -151,95 +151,27 @@ const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 const is429Err = (stopReason: unknown, errMsg: unknown): boolean =>
 	stopReason === "error" && typeof errMsg === "string" && /\b429\b|rate_limit/i.test(errMsg);
 
-function defaultStatsDb(): string {
-	return process.env.OMP_STATS_DB ?? join(homedir(), ".omp", "stats.db");
-}
-
 function defaultSessionsDir(): string {
 	return process.env.OMP_SESSIONS_DIR ?? join(homedir(), ".omp", "agent", "sessions");
 }
 
-function queryStatsDb(dbPath: string, sids: string[]): CallRow[] {
-	if (!sids.length || !existsSync(dbPath)) return [];
-	let db: Database | undefined;
-	try {
-		db = new Database(dbPath, { readonly: true });
-		const conds = sids.map(() => "session_file LIKE ?").join(" OR ");
-		const params = sids.map(s => `%${s}%`);
-		const sql = `
-			SELECT
-				session_file AS sessionFile,
-				entry_id AS entryId,
-				timestamp AS ts,
-				model,
-				provider,
-				purpose,
-				stop_reason AS stopReason,
-				error_message AS errorMessage,
-				COALESCE(input_tokens, 0) AS input,
-				COALESCE(output_tokens, 0) AS output,
-				COALESCE(cache_read_tokens, 0) AS cacheRead,
-				COALESCE(cache_write_tokens, 0) AS cacheWrite,
-				COALESCE(cost_total, 0) AS usd,
-				COALESCE(duration, 0) AS durMs
-			FROM messages
-			WHERE ${conds}
-		`;
-		const rows = db.query(sql).all(...params) as Array<Record<string, unknown>>;
-		return rows.map(r => {
-			const tsRaw = Number(r.ts ?? 0);
-			// stats.db timestamp 可能是秒或毫秒
-			const ts = tsRaw > 0 && tsRaw < 1e12 ? tsRaw * 1000 : tsRaw;
-			const stopReason = r.stopReason;
-			return {
-				sessionFile: String(r.sessionFile ?? ""),
-				entryId: String(r.entryId ?? ""),
-				ts,
-				model: String(r.model ?? "unknown"),
-				provider: String(r.provider ?? ""),
-				isSide: r.purpose !== null && r.purpose !== undefined && String(r.purpose) !== "",
-				is429: is429Err(stopReason, r.errorMessage),
-				isError: stopReason === "error",
-				input: Number(r.input ?? 0),
-				output: Number(r.output ?? 0),
-				cacheRead: Number(r.cacheRead ?? 0),
-				cacheWrite: Number(r.cacheWrite ?? 0),
-				usd: Number(r.usd ?? 0),
-				durMs: Number(r.durMs ?? 0),
-			};
-		});
-	} catch {
-		return [];
-	} finally {
-		db?.close();
-	}
-}
-
-function parseHelperFile(filePath: string): { rows: CallRow[]; unrecognized: number } {
-	const st = statSync(filePath, { throwIfNoEntry: false });
-	if (!st || !st.isFile()) return { rows: [], unrecognized: 0 };
-	const cached = helperCache.get(filePath);
-	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-		return { rows: cached.rows, unrecognized: cached.unrecognized };
-	}
-	const rows: CallRow[] = [];
+function parseLines(text: string, filePath: string, rows: CallRow[]): number {
 	let unrecognized = 0;
-	const raw = readFileSync(filePath, "utf8");
-	for (const line of raw.split("\n")) {
-		if (!line.trim()) continue;
+	for (const line of text.split("\n")) {
+		// 只解析可能带用量的行：会话文件大头是工具结果和用户消息
+		if (!line.includes('"assistant"') && !line.includes('"model_usage"')) continue;
 		let e: Record<string, unknown>;
 		try {
 			e = JSON.parse(line);
 		} catch {
 			continue;
 		}
-		const typ = e.type;
 		let src: Record<string, unknown> | undefined;
 		let isSide = false;
-		if (typ === "message") {
+		if (e.type === "message") {
 			const msg = e.message as Record<string, unknown> | undefined;
 			if (msg?.role === "assistant") src = msg;
-		} else if (typ === "model_usage") {
+		} else if (e.type === "model_usage") {
 			src = e;
 			isSide = true;
 		}
@@ -250,11 +182,10 @@ function parseHelperFile(filePath: string): { rows: CallRow[]; unrecognized: num
 			unrecognized++;
 			continue;
 		}
-		const ts = typeof e.timestamp === "string" ? Date.parse(e.timestamp) || 0 : 0;
 		rows.push({
 			sessionFile: filePath,
 			entryId: String(e.id ?? ""),
-			ts,
+			ts: typeof e.timestamp === "string" ? Date.parse(e.timestamp) || 0 : 0,
 			model: String(src.model ?? "unknown"),
 			provider: String(src.provider ?? ""),
 			isSide,
@@ -268,47 +199,85 @@ function parseHelperFile(filePath: string): { rows: CallRow[]; unrecognized: num
 			durMs: Number(src.duration ?? 0),
 		});
 	}
-	helperCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, rows, unrecognized });
-	return { rows, unrecognized };
+	return unrecognized;
 }
 
-function scanHelperFiles(sessionsDir: string, sids: string[]): { rows: CallRow[]; unrecognized: number } {
-	if (!sids.length || !existsSync(sessionsDir)) return { rows: [], unrecognized: 0 };
-	const rows: CallRow[] = [];
-	let unrecognized = 0;
+function parseSessionFile(filePath: string): FileCacheEntry | undefined {
+	const st = statSync(filePath, { throwIfNoEntry: false });
+	if (!st || !st.isFile()) return undefined;
+	const cached = fileCache.get(filePath);
+	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+	// 只追加：从上次的位置接着读；变短了（被改写）就整份重读
+	const base = cached && st.size >= cached.size ? cached : { mtimeMs: 0, size: 0, offset: 0, rows: [], unrecognized: 0 };
+	const buf = Buffer.alloc(st.size - base.offset);
+	const fd = openSync(filePath, "r");
+	try {
+		readSync(fd, buf, 0, buf.length, base.offset);
+	} finally {
+		closeSync(fd);
+	}
+	const end = buf.lastIndexOf(0x0a) + 1; // 最后一行可能还没写完，留到下次
+	const rows = [...base.rows];
+	const unrecognized = base.unrecognized + parseLines(buf.subarray(0, end).toString("utf8"), filePath, rows);
+	const entry = { mtimeMs: st.mtimeMs, size: st.size, offset: base.offset + end, rows, unrecognized };
+	fileCache.set(filePath, entry);
+	return entry;
+}
+
+function listJsonl(dir: string): string[] {
+	try {
+		return readdirSync(dir).filter(f => f.endsWith(".jsonl") && !f.startsWith(".")).map(f => join(dir, f));
+	} catch {
+		return [];
+	}
+}
+
+// 这些会话的全部文件：主会话 <sid>.jsonl、子代理 <sid>/*.jsonl、孙代理 <sid>/<子代理>/*.jsonl
+function sessionFiles(sessionsDir: string, sids: string[]): string[] {
 	let projects: string[];
 	try {
 		projects = readdirSync(sessionsDir);
 	} catch {
-		return { rows, unrecognized };
+		return [];
 	}
-	for (const proj of projects) {
-		const projDir = join(sessionsDir, proj);
-		for (const sid of sids) {
+	const out: string[] = [];
+	for (const sid of [...sids].sort()) {
+		for (const proj of projects) {
+			const projDir = join(sessionsDir, proj);
+			const main = join(projDir, `${sid}.jsonl`);
+			if (existsSync(main)) out.push(main);
 			const sidDir = join(projDir, sid);
 			if (!existsSync(sidDir)) continue;
+			out.push(...listJsonl(sidDir));
 			let entries: string[];
 			try {
-				entries = readdirSync(sidDir);
+				entries = readdirSync(sidDir, { withFileTypes: true }).filter(d => d.isDirectory() && !d.name.startsWith(".") && !["blobs", "local", "url-search"].includes(d.name)).map(d => d.name);
 			} catch {
 				continue;
 			}
-			for (const entry of entries) {
-				if (entry.startsWith(".") || entry.endsWith(".jsonl") || entry.endsWith(".md") || entry === "blobs" || entry === "local" || entry === "url-search") continue;
-				const subDir = join(sidDir, entry);
-				let files: string[];
-				try {
-					files = readdirSync(subDir);
-				} catch {
-					continue;
-				}
-				for (const f of files) {
-					if (!f.endsWith(".jsonl") || f.startsWith(".")) continue;
-					const parsed = parseHelperFile(join(subDir, f));
-					rows.push(...parsed.rows);
-					unrecognized += parsed.unrecognized;
-				}
+			for (const sub of entries) out.push(...listJsonl(join(sidDir, sub)));
+		}
+	}
+	return out;
+}
+
+// 读全部文件并按调用去重：续跑/分叉出来的会话文件带着旧会话调用的原样副本（同 id、同时间、同费用）。
+// 会话按 sid（以开始时间开头）从早到晚读，副本归最早出现它的那个文件
+function scanSessions(sessionsDir: string, sids: string[]): { rows: CallRow[]; unrecognized: number } {
+	const rows: CallRow[] = [];
+	const seen = new Set<string>();
+	let unrecognized = 0;
+	for (const file of sessionFiles(sessionsDir, sids)) {
+		const parsed = parseSessionFile(file);
+		if (!parsed) continue;
+		unrecognized += parsed.unrecognized;
+		for (const r of parsed.rows) {
+			if (r.entryId) {
+				const key = `${r.entryId}\0${r.ts}\0${r.usd}\0${r.output}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
 			}
+			rows.push(r);
 		}
 	}
 	return { rows, unrecognized };
@@ -373,16 +342,15 @@ function assignItemByTime(ts: number, timeline: Array<{ ts: number; id: string }
 	return timeline.at(-1)!.id;
 }
 
-export function clearHelperCache(): void {
-	helperCache.clear();
+export function clearFileCache(): void {
+	fileCache.clear();
 }
 
 export function buildCostOverview(events: Ev[], options: CostOptions = {}): CostOverview {
 	const t0 = performance.now();
 	const now = options.now ?? Date.now();
-	const dbPath = options.statsDb ?? defaultStatsDb();
 	const sessionsDir = options.sessionsDir ?? defaultSessionsDir();
-	const hasSource = existsSync(dbPath) || existsSync(sessionsDir);
+	const hasSource = existsSync(sessionsDir);
 
 	const sids = [...new Set(events.map(e => String(e.sid ?? "").trim()).filter(Boolean))];
 	const table = foldEvents(events.map(e => JSON.stringify(e)));
@@ -430,10 +398,8 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		if (set.size === 1) fallbackAgentToTask.set(k, [...set][0]);
 	}
 
-	const dbRows = queryStatsDb(dbPath, sids);
-	const helpers = scanHelperFiles(sessionsDir, sids);
-	const dbFiles = new Set(dbRows.map(r => r.sessionFile));
-	const allRows = [...dbRows, ...helpers.rows.filter(r => !dbFiles.has(r.sessionFile))];
+	const scanned = scanSessions(sessionsDir, sids);
+	const allRows = scanned.rows;
 
 	const total = emptyBucket();
 	const main = emptyBucket();
@@ -644,7 +610,7 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		available: hasSource && allRows.length > 0,
 		generated: new Date(now).toISOString(),
 		scanMs: Math.round((performance.now() - t0) * 10) / 10,
-		unrecognized: helpers.unrecognized,
+		unrecognized: scanned.unrecognized,
 		sessions: sids.length,
 		total: roundBucket(total),
 		main: roundBucket(main),

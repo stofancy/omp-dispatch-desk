@@ -59,6 +59,7 @@ export interface Table {
 	noticeFrom?: string; // 程序从这时起在会话里报新汇报；之前登记的汇报不补报
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
 	undelivered: Map<string, Ev[]>; // 任务 → 未送达（failed）或待核对（pending）的用户决定；按决定键追踪，收到送达回执或显式确认后按条消除
+	agentNames: Map<string, string>; // 负责 agent 名 → 第一次登记它的任务（含已关闭的）：同名不能再给别的任务用
 }
 
 export const localDay = (date: string | Date) => (typeof date === "string" ? new Date(date) : date).toLocaleDateString("sv-SE");
@@ -151,7 +152,7 @@ export const EVENTS = join(TASKS, "events.jsonl");
 let cache: { key: string; table: Table } | undefined;
 
 export function foldEvents(rawLines: Iterable<string>): Table {
-	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sends: new Map(), unrecorded: new Map(), undelivered: new Map() };
+	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sends: new Map(), unrecorded: new Map(), undelivered: new Map(), agentNames: new Map() };
 	for (const raw of rawLines) {
 		if (!raw.trim()) continue;
 		try {
@@ -263,6 +264,7 @@ function fold(l: Table, ev: Ev): void {
 				const v = ev[key];
 				if (typeof v === "string") t[field] = v;
 			}
+			if (typeof ev.agent === "string" && ev.agent && !l.agentNames.has(ev.agent)) l.agentNames.set(ev.agent, line);
 			if (typeof ev.report === "string") t.reportAt = ev.ts;
 			const done = isDone(t.status);
 			if (wasDone && !done) {
@@ -502,8 +504,13 @@ export function afterHint(l: Table, task: string, id: string, text: string): str
 	if (missing.size) return `This update mentions ${[...missing].join(", ")}. If this item goes after them, register them with after_add; otherwise ignore this hint.`;
 }
 
-// 负责 agent 的名字在未完成的任务里不能重复：程序靠名字把子代理对到任务
-export const agentTaken = (l: Table, agent: string, exceptTask: string): boolean => openTasks(l).some(t => t.name !== exceptTask && t.agent === agent);
+// 负责 agent 的名字不能给两个任务用（已关闭的任务也算）：程序靠名字把子代理对到任务、把开销记到任务，
+// 同名接着用会把新任务的花费记到旧任务上，旧会话的上下文也会混进新任务
+export const agentTaken = (l: Table, agent: string, exceptTask: string): boolean => {
+	if (l.tasks.get(exceptTask)?.agent === agent) return false; // 已经是它的负责 agent：重复传同一个名字不算换人
+	const first = l.agentNames.get(agent);
+	return (first !== undefined && first !== exceptTask) || openTasks(l).some(t => t.name !== exceptTask && t.agent === agent);
+};
 
 export function logError(where: string, err: unknown): void {
 	try {

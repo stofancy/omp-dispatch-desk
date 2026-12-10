@@ -1,114 +1,62 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { buildCostOverview, clearHelperCache } from "./cost";
+import { dirname, join } from "node:path";
+import { buildCostOverview, clearFileCache } from "./cost";
 import type { Ev } from "./table";
 
-function makeStatsDb(dbPath: string, rows: Array<{
-	session_file: string;
-	entry_id: string;
+interface Call {
+	id: string;
 	model: string;
-	provider?: string;
+	ts?: string;
 	duration?: number;
-	stop_reason?: string;
-	error_message?: string | null;
-	input_tokens?: number;
-	output_tokens?: number;
-	cache_read_tokens?: number;
-	cache_write_tokens?: number;
-	cost_total?: number;
-	purpose?: string | null;
-}>) {
-	const db = new Database(dbPath);
-	db.run(`
-		CREATE TABLE messages (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			session_file TEXT NOT NULL,
-			entry_id TEXT NOT NULL,
-			folder TEXT NOT NULL DEFAULT '',
-			model TEXT NOT NULL,
-			provider TEXT NOT NULL DEFAULT 'anthropic',
-			api TEXT NOT NULL DEFAULT 'messages',
-			timestamp INTEGER NOT NULL DEFAULT 0,
-			duration INTEGER,
-			ttft INTEGER,
-			stop_reason TEXT NOT NULL DEFAULT 'stop',
-			error_message TEXT,
-			input_tokens INTEGER NOT NULL DEFAULT 0,
-			output_tokens INTEGER NOT NULL DEFAULT 0,
-			cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-			cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-			total_tokens INTEGER NOT NULL DEFAULT 0,
-			premium_requests REAL NOT NULL DEFAULT 0,
-			cost_input REAL NOT NULL DEFAULT 0,
-			cost_output REAL NOT NULL DEFAULT 0,
-			cost_cache_read REAL NOT NULL DEFAULT 0,
-			cost_cache_write REAL NOT NULL DEFAULT 0,
-			cost_total REAL NOT NULL DEFAULT 0,
-			agent_type TEXT NOT NULL DEFAULT 'main',
-			purpose TEXT
-		)
-	`);
-	const stmt = db.prepare(`
-		INSERT INTO messages (session_file, entry_id, model, provider, duration, stop_reason, error_message, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_total, purpose)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`);
-	for (const r of rows) {
-		stmt.run(
-			r.session_file,
-			r.entry_id,
-			r.model,
-			r.provider ?? "anthropic",
-			r.duration ?? 1000,
-			r.stop_reason ?? "stop",
-			r.error_message ?? null,
-			r.input_tokens ?? 0,
-			r.output_tokens ?? 0,
-			r.cache_read_tokens ?? 0,
-			r.cache_write_tokens ?? 0,
-			r.cost_total ?? 0,
-			r.purpose ?? null,
-		);
-	}
-	db.close();
+	stopReason?: string;
+	errorMessage?: string;
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	usd?: number;
+	side?: boolean; // 附带调用：omp 写成 model_usage 条目
 }
 
-test("聚合 stats.db 与帮手目录：按任务/角色/模型精确汇总，主会话单列，429 与附带调用分开计", () => {
+const line = (c: Call): string => {
+	const usage = c.stopReason === "error" ? undefined : { input: c.input ?? 0, output: c.output ?? 0, cacheRead: c.cacheRead ?? 0, cacheWrite: c.cacheWrite ?? 0, cost: { total: c.usd ?? 0 } };
+	const body = { model: c.model, provider: "anthropic", duration: c.duration ?? 0, stopReason: c.stopReason ?? "stop", errorMessage: c.errorMessage, usage };
+	const entry = c.side ? { type: "model_usage", id: c.id, ...body } : { type: "message", id: c.id, message: { role: "assistant", ...body } };
+	return JSON.stringify(c.ts ? { timestamp: c.ts, ...entry } : entry);
+};
+
+function writeSession(file: string, calls: Call[]): void {
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(file, calls.map(line).join("\n") + "\n");
+}
+
+test("按会话文件聚合：按任务/角色/模型精确汇总，主会话单列，429 与附带调用分开计", () => {
 	const root = mkdtempSync(join(tmpdir(), "cost-test-"));
-	clearHelperCache();
+	clearFileCache();
 	try {
 		const sid = "2026-12-01T13-00-00-000Z_abc123";
-		const dbPath = join(root, "stats.db");
-		const sessionsDir = join(root, "sessions");
-		const projDir = join(sessionsDir, "-workspaces-demo");
-		const helperDir = join(projDir, sid, "DeskBoardRedesign");
-		mkdirSync(helperDir, { recursive: true });
+		const projDir = join(root, "-workspaces-demo");
+		const helperFile = join(projDir, sid, "DeskBoardRedesign", "DeskBoardRedesign.Impl.jsonl");
 
-		const mainFile = join(projDir, `${sid}.jsonl`);
-		const ownerOldFile = join(projDir, sid, "DeskBoardJourney.jsonl");
-		const ownerNewFile = join(projDir, sid, "DeskBoardRedesign.jsonl");
-		const reviewerFile = join(projDir, sid, "DeskBoardRedesignReview2.jsonl");
-		const strayFile = join(projDir, sid, "RandomHelper.jsonl");
-		const helperFile = join(helperDir, "DeskBoardRedesign.Impl.jsonl");
-
-		makeStatsDb(dbPath, [
-			{ session_file: mainFile, entry_id: "m1", model: "claude-opus-5-5", duration: 2500, input_tokens: 1000, output_tokens: 200, cost_total: 0.5 },
-			{ session_file: mainFile, entry_id: "m2", model: "claude-opus-5-5", duration: 0, stop_reason: "error", error_message: "429 rate_limit_error", cost_total: 0 },
-			{ session_file: ownerOldFile, entry_id: "o1", model: "claude-opus-5-5", duration: 4000, input_tokens: 2000, output_tokens: 500, cache_read_tokens: 10000, cost_total: 1.2 },
-			{ session_file: ownerNewFile, entry_id: "o2", model: "claude-fable-5-2", duration: 6000, input_tokens: 3000, output_tokens: 800, cache_write_tokens: 5000, cost_total: 2.5 },
-			{ session_file: ownerNewFile, entry_id: "o3", model: "claude-fable-5-2", duration: 1500, input_tokens: 500, output_tokens: 100, cost_total: 0.3, purpose: "cache-warm" },
-			{ session_file: reviewerFile, entry_id: "r1", model: "claude-opus-5-5", duration: 3000, input_tokens: 1500, output_tokens: 300, cost_total: 0.8 },
-			{ session_file: strayFile, entry_id: "s1", model: "claude-opus-5-5", duration: 1000, input_tokens: 100, output_tokens: 50, cost_total: 0.1 },
+		writeSession(join(projDir, `${sid}.jsonl`), [
+			{ id: "m1", model: "claude-opus-5-5", duration: 2500, input: 1000, output: 200, usd: 0.5 },
+			{ id: "m2", model: "claude-opus-5-5", stopReason: "error", errorMessage: "429 rate_limit_error" },
 		]);
-
-		writeFileSync(helperFile, [
-			JSON.stringify({ type: "message", message: { role: "assistant", model: "claude-fable-5-2", provider: "anthropic", duration: 12000, stopReason: "stop", usage: { input: 4000, output: 1000, cacheRead: 20000, cacheWrite: 1000, cost: { total: 3.1 } } } }),
-			JSON.stringify({ type: "model_usage", model: "claude-opus-5-5", provider: "anthropic", duration: 800, usage: { input: 200, output: 50, cacheRead: 0, cacheWrite: 0, cost: { total: 0.2 } } }),
-			JSON.stringify({ type: "message", message: { role: "assistant", model: "claude-fable-5-2", provider: "anthropic", stopReason: "error", errorMessage: "429 Too Many Requests" } }),
-			JSON.stringify({ type: "message", message: { role: "assistant", model: "claude-fable-5-2", provider: "anthropic", stopReason: "stop" } }), // 缺 usage，计入 unrecognized
-		].join("\n") + "\n");
+		writeSession(join(projDir, sid, "DeskBoardJourney.jsonl"), [{ id: "o1", model: "claude-opus-5-5", duration: 4000, input: 2000, output: 500, cacheRead: 10000, usd: 1.2 }]);
+		writeSession(join(projDir, sid, "DeskBoardRedesign.jsonl"), [
+			{ id: "o2", model: "claude-fable-5-2", duration: 6000, input: 3000, output: 800, cacheWrite: 5000, usd: 2.5 },
+			{ id: "o3", model: "claude-fable-5-2", duration: 1500, input: 500, output: 100, usd: 0.3, side: true },
+		]);
+		writeSession(join(projDir, sid, "DeskBoardRedesignReview2.jsonl"), [{ id: "r1", model: "claude-opus-5-5", duration: 3000, input: 1500, output: 300, usd: 0.8 }]);
+		writeSession(join(projDir, sid, "RandomHelper.jsonl"), [{ id: "s1", model: "claude-opus-5-5", duration: 1000, input: 100, output: 50, usd: 0.1 }]);
+		writeSession(helperFile, [
+			{ id: "h1", model: "claude-fable-5-2", duration: 12000, input: 4000, output: 1000, cacheRead: 20000, cacheWrite: 1000, usd: 3.1 },
+			{ id: "h2", model: "claude-opus-5-5", duration: 800, input: 200, output: 50, usd: 0.2, side: true },
+			{ id: "h3", model: "claude-fable-5-2", stopReason: "error", errorMessage: "429 Too Many Requests" },
+		]);
+		appendFileSync(helperFile, JSON.stringify({ type: "message", id: "h4", message: { role: "assistant", model: "claude-fable-5-2", stopReason: "stop" } }) + "\n"); // 缺 usage，计入 unrecognized
 
 		const events: Ev[] = [
 			{ ts: "2026-12-01T13:00:00.000Z", sid, kind: "task", line: "DeskBoardJourney", title: "看板改版", agent: "DeskBoardJourney", done_when: "ok" },
@@ -118,8 +66,9 @@ test("聚合 stats.db 与帮手目录：按任务/角色/模型精确汇总，�
 			{ ts: "2026-12-01T14:40:00.000Z", sid, kind: "review", line: "DeskBoardJourney", item: "T2", verdict: "pass", by: "DeskBoardRedesignReview2" },
 			{ ts: "2026-12-01T15:00:00.000Z", sid, kind: "task", line: "DeskBoardJourney", status: "完成" },
 		];
+		const now = Date.parse("2026-12-01T16:00:00.000Z");
 
-		const res = buildCostOverview(events, { statsDb: dbPath, sessionsDir, now: Date.parse("2026-12-01T16:00:00.000Z") });
+		const res = buildCostOverview(events, { sessionsDir: root, now });
 		expect(res.available).toBe(true);
 		expect(res.sessions).toBe(1);
 		expect(res.unrecognized).toBe(1);
@@ -151,15 +100,46 @@ test("聚合 stats.db 与帮手目录：按任务/角色/模型精确汇总，�
 		expect(t.items.T2.topModel).toBe("claude-fable-5-2");
 		expect(t.items.T2.tokens.output).toBeGreaterThan(0);
 
-		// 缓存复用验证：未修改文件再次调用结果一致，修改后重新解析
-		const res2 = buildCostOverview(events, { statsDb: dbPath, sessionsDir, now: Date.parse("2026-12-01T16:00:00.000Z") });
-		expect(res2.tasks[0].total.usd).toBe(8.1);
-
-		writeFileSync(helperFile, JSON.stringify({ type: "message", message: { role: "assistant", model: "claude-fable-5-2", provider: "anthropic", duration: 1000, stopReason: "stop", usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: { total: 0.5 } } } }) + "\n");
+		// 文件没变：结果一致；被改写（变短）：整份重读
+		expect(buildCostOverview(events, { sessionsDir: root, now }).tasks[0].total.usd).toBe(8.1);
+		writeSession(helperFile, [{ id: "h5", model: "claude-fable-5-2", duration: 1000, input: 100, output: 50, usd: 0.5 }]);
 		const future = new Date(Date.now() + 5000);
 		utimesSync(helperFile, future, future);
-		const res3 = buildCostOverview(events, { statsDb: dbPath, sessionsDir, now: Date.parse("2026-12-01T16:00:00.000Z") });
-		expect(res3.tasks[0].byRole.helpers.usd).toBe(0.5);
+		expect(buildCostOverview(events, { sessionsDir: root, now }).tasks[0].byRole.helpers.usd).toBe(0.5);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("续跑/分叉会话里复制过来的旧调用只算一次；文件追加时只读新增的行，没写完的行留到下次", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-fork-"));
+	clearFileCache();
+	try {
+		const old = "2026-11-27T01-00-00-000Z_old";
+		const fork = "2026-12-01T01-00-00-000Z_fork";
+		const proj = join(root, "-workspaces");
+		const copied: Call[] = [
+			{ id: "a1", model: "m", ts: "2026-11-27T01:00:01.000Z", output: 10, usd: 1 },
+			{ id: "a2", model: "m", ts: "2026-11-27T01:00:02.000Z", output: 20, usd: 2 },
+		];
+		writeSession(join(proj, `${old}.jsonl`), copied);
+		const forkFile = join(proj, `${fork}.jsonl`);
+		writeSession(forkFile, [...copied, { id: "b1", model: "m", ts: "2026-12-01T01:00:01.000Z", output: 5, usd: 4 }]);
+		// 不同会话里 id 相同、内容不同的调用不是副本
+		writeSession(join(proj, old, "Owner.jsonl"), [{ id: "a1", model: "m", ts: "2026-11-27T02:00:00.000Z", output: 7, usd: 8 }]);
+		const events: Ev[] = [
+			{ ts: "2026-11-27T01:00:00.000Z", sid: old, kind: "task", line: "A", agent: "Owner", done_when: "x" },
+			{ ts: "2026-12-01T01:00:00.000Z", sid: fork, kind: "decision", line: "A" },
+		];
+
+		const res = buildCostOverview(events, { sessionsDir: root });
+		expect(res.main.usd + res.tasks.find(t => t.task === "A")!.byRole.mainShare.usd).toBe(7);
+		expect(res.total.usd).toBe(15);
+
+		appendFileSync(forkFile, `${line({ id: "b2", model: "m", ts: "2026-12-01T01:00:02.000Z", output: 5, usd: 16 })}\n{"type":"message","id":"b3","mess`);
+		expect(buildCostOverview(events, { sessionsDir: root }).total.usd).toBe(31);
+		appendFileSync(forkFile, `age":{"role":"assistant","model":"m","stopReason":"stop","usage":{"input":0,"output":1,"cacheRead":0,"cacheWrite":0,"cost":{"total":32}}}}\n`);
+		expect(buildCostOverview(events, { sessionsDir: root }).total.usd).toBe(63);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -167,21 +147,18 @@ test("聚合 stats.db 与帮手目录：按任务/角色/模型精确汇总，�
 
 test("两个会话分别使用同名 agent 归属到各自任务，不串账", () => {
 	const root = mkdtempSync(join(tmpdir(), "cost-same-agent-"));
-	clearHelperCache();
+	clearFileCache();
 	try {
 		const sid1 = "2026-12-01T10-00-00-000Z_s1";
 		const sid2 = "2026-12-02T10-00-00-000Z_s2";
-		const dbPath = join(root, "stats.db");
-		makeStatsDb(dbPath, [
-			{ session_file: `/s/p/${sid1}/Fixer.jsonl`, entry_id: "a1", model: "claude-opus-5-5", cost_total: 1.5 },
-			{ session_file: `/s/p/${sid2}/Fixer.jsonl`, entry_id: "b1", model: "claude-opus-5-5", cost_total: 2.5 },
-		]);
+		writeSession(join(root, "p", sid1, "Fixer.jsonl"), [{ id: "a1", model: "claude-opus-5-5", usd: 1.5 }]);
+		writeSession(join(root, "p", sid2, "Fixer.jsonl"), [{ id: "b1", model: "claude-opus-5-5", usd: 2.5 }]);
 		const events: Ev[] = [
 			{ ts: "2026-12-01T10:00:00.000Z", sid: sid1, kind: "task", line: "TaskA", title: "任务A", agent: "Fixer", done_when: "ok" },
 			{ ts: "2026-12-01T11:00:00.000Z", sid: sid1, kind: "task", line: "TaskA", status: "完成" },
 			{ ts: "2026-12-02T10:00:00.000Z", sid: sid2, kind: "task", line: "TaskB", title: "任务B", agent: "Fixer", done_when: "ok" },
 		];
-		const res = buildCostOverview(events, { statsDb: dbPath, sessionsDir: join(root, "none") });
+		const res = buildCostOverview(events, { sessionsDir: root });
 		expect(res.tasks.find(t => t.task === "TaskA")?.total.usd).toBe(1.5);
 		expect(res.tasks.find(t => t.task === "TaskB")?.total.usd).toBe(2.5);
 	} finally {
@@ -189,11 +166,8 @@ test("两个会话分别使用同名 agent 归属到各自任务，不串账", (
 	}
 });
 
-test("stats.db 与 sessions 目录均不存在时优雅降级返回 available=false", () => {
-	const res = buildCostOverview([{ ts: "2026-12-01T13:00:00.000Z", sid: "s1", kind: "task", line: "A", title: "测试" }], {
-		statsDb: "/nonexistent/stats.db",
-		sessionsDir: "/nonexistent/sessions",
-	});
+test("sessions 目录不存在时优雅降级返回 available=false", () => {
+	const res = buildCostOverview([{ ts: "2026-12-01T13:00:00.000Z", sid: "s1", kind: "task", line: "A", title: "测试" }], { sessionsDir: "/nonexistent/sessions" });
 	expect(res.available).toBe(false);
 	expect(res.total.usd).toBe(0);
 	expect(res.tasks).toHaveLength(1);
@@ -201,33 +175,31 @@ test("stats.db 与 sessions 目录均不存在时优雅降级返回 available=fa
 
 test("主会话回合均摊、未知归属保留，等待不计入运行投入", () => {
 	const root = mkdtempSync(join(tmpdir(), "cost-turn-"));
+	clearFileCache();
 	try {
-		const sid = "sample", log = join(root, `${sid}.jsonl`), db = join(root, "stats.db");
+		const sid = "sample", log = join(root, "p", `${sid}.jsonl`);
 		const ts = (second: number) => new Date(Date.UTC(2026, 11, 1, 0, 0, second)).toISOString();
+		const usage = (usd: number) => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: usd } });
 		const msg = (second: number, id: string, message: object) => ({ timestamp: ts(second), type: "message", id, message });
 		const start = (second: number, toolCallId: string, toolName: string) => ({ timestamp: ts(second), type: "custom", customType: "tool_execution_start", data: { toolCallId, toolName } });
+		mkdirSync(dirname(log), { recursive: true });
 		writeFileSync(log, [
 			msg(1, "user", { role: "user" }),
-			msg(2, "shared", { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command: "tasktable_update T1 --task A\ntasktable_update T1 --task B" } }] }),
+			msg(2, "shared", { role: "assistant", duration: 2000, usage: usage(4), content: [{ type: "toolCall", name: "bash", arguments: { command: "tasktable_update T1 --task A\ntasktable_update T1 --task B" } }] }),
 			start(2, "tool", "bash"),
 			msg(4, "result", { role: "toolResult", toolCallId: "tool" }),
 			start(4, "wait", "wait"),
 			msg(14, "wait-result", { role: "toolResult", toolCallId: "wait" }),
-			msg(15, "reply", { role: "assistant", stopReason: "stop" }),
+			msg(15, "reply", { role: "assistant", stopReason: "stop", duration: 1000, usage: usage(2) }),
 			msg(16, "next", { role: "user" }),
-			msg(17, "general", { role: "assistant", stopReason: "stop" }),
+			msg(17, "general", { role: "assistant", stopReason: "stop", usage: usage(1) }),
 		].map(x => JSON.stringify(x)).join("\n") + "\n");
-		makeStatsDb(db, [
-			{ session_file: log, entry_id: "shared", model: "model", cost_total: 4, duration: 2000 },
-			{ session_file: log, entry_id: "reply", model: "model", cost_total: 2, duration: 1000 },
-			{ session_file: log, entry_id: "general", model: "model", cost_total: 1 },
-		]);
 		const res = buildCostOverview([
 			{ ts: ts(0), sid, kind: "task", line: "A", agent: "OwnerA" },
 			{ ts: ts(0), sid, kind: "task", line: "B", agent: "OwnerB" },
 			{ ts: ts(20), sid, kind: "ask", line: "A", n: 1 },
 			{ ts: ts(30), sid, kind: "decision", line: "A", n: 1 },
-		], { statsDb: db, sessionsDir: root, now: Date.parse(ts(40)) });
+		], { sessionsDir: root, now: Date.parse(ts(40)) });
 		const a = res.tasks.find(t => t.task === "A")!;
 		expect(a.byRole.mainShare.usd).toBe(3);
 		expect(res.tasks.find(t => t.task === "B")?.total.usd).toBe(3);

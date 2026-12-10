@@ -263,3 +263,17 @@ test("PR 评论修复：发件箱面板有放行／不发按钮；放行绑登�
 		rmSync(dir, { recursive: true });
 	}
 });
+
+test("汇报通知行带结论首段：跳过标题，最多 3 行；改过再登记前不重复带", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gist-"));
+	try {
+		const file = join(dir, "r.md");
+		writeFileSync(file, "# 标题\n\n结论一行\n第二行\n第三行\n第四行不要\n\n后面的段落");
+		const l = foldEvents([ev(0, "notice", "A", { key: "start" }), ev(1, "item", "A", { id: "T1", title: "结论", report: file })]);
+		const [n] = dueNotices(l);
+		expect(n.row.split("\n")).toEqual([expect.stringContaining("未核对"), "  结论一行", "  第二行", "  第三行"]);
+		expect(n.model.split("\n")[0]).toContain("[REPORT");
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});

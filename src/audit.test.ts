@@ -36,10 +36,10 @@ test("(d) 同一类阻断连续 2 轮：拒派第 3 次；换类、通过、改�
 	// 卡住的是 T1，但任务里还有别的没关的事项：不拦别的事项的首次审查
 	const other = foldEvents([...base, ev(1, "item", "A", { id: "T2", title: "面板" }), fail(2, "R1", "receipt"), upd(3), fail(4, "R2", "receipt")]);
 	expect(reviewStall(other, "A")).toBeUndefined();
-	expect(reviewStall(foldEvents([...base, fail(2, "R1", "receipt"), upd(3), fail(4, "R2", "panel")]), "A")).toBeUndefined();
+	expect(reviewStall(foldEvents([...base, fail(2, "R1", "receipt"), upd(3), fail(4, "R2", "panel")]), "A")).toContain("third review"); // 不看类别
 	expect(reviewStall(foldEvents([...base, fail(2, "R1", "receipt"), ev(3, "review", "A", { item: "T1", verdict: "pass", by: "R2", evidence: "e" }), upd(4), fail(5, "R3", "receipt")]), "A")).toBeUndefined();
 	expect(reviewStall(foldEvents([...base, fail(2, "R1", "receipt"), upd(3), fail(4, "R2", "receipt"), ev(5, "item", "A", { id: "T1", contract: "新合同" })]), "A")).toBeUndefined();
-	expect(reviewStall(foldEvents([...base, fail(2, "R1"), upd(3), fail(4, "R2")]), "A")).toBeUndefined(); // 没标类别不数
+	expect(reviewStall(foldEvents([...base, fail(2, "R1"), upd(3), fail(4, "R2")]), "A")).toContain("third review"); // 没标类别也数
 });
 
 test("(e) 审查者名字认不出：给出正确格式", () => {
@@ -51,5 +51,5 @@ test("(e) 审查者名字认不出：给出正确格式", () => {
 test("(c) 审查规则按后果判阻断", () => {
 	const rules = readFileSync(new URL("../prompts/审查规则.md", import.meta.url), "utf8");
 	expect(rules).toContain("按后果判阻断");
-	expect(rules).toContain("blocker_class");
+	expect(rules).toContain("连续 2 次不通过");
 });

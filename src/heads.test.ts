@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { completedTurn, handbackKind, recorderOf, headLabel, headLine, rowFor, tailTriggers, triggersOf, turnTasks } from "./heads";
+import { completedTurn, handbackKind, headLabel, headLine, rowFor, tailTriggers, triggersOf, turnTasks } from "./heads";
 import { foldEvents } from "./table";
 
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: "2026-11-19T01:00:00.000Z", sid: "s", kind, line, ...extra });
@@ -77,17 +77,7 @@ test("分割线填到屏幕宽度，标头太长就截断", () => {
 	expect(width(long.replaceAll("*", ""))).toBeLessThanOrEqual(60);
 });
 
-test("记账判断：帮手代记算负责 agent 的；任何 tasktable_* 都算，bash 里当命令调的也算；中止或出错的回合不算交回", () => {
-	expect(recorderOf("Proj1.Helper", "tasktable_update")).toBe("Proj1");
-	expect(recorderOf("Proj1", "tasktable_ask")).toBe("Proj1");
-	expect(recorderOf("Proj1", "tasktable_review")).toBe("Proj1");
-	expect(recorderOf("Proj1", "bash")).toBeUndefined();
-	expect(recorderOf("Proj1", "bash", { command: "ls -la" })).toBeUndefined();
-	expect(recorderOf("Proj1", "bash", { command: "tasktable_update T3 --task A --state 等你" })).toBe("Proj1");
-	expect(recorderOf("Proj1.Helper", "bash", { command: "D=/tmp/x; tasktable_update T3 --task A" })).toBe("Proj1");
-	expect(recorderOf("Proj1", "bash", { command: "cd repo && bun test\ntasktable_review --task A --item T1 -j @r.json" })).toBe("Proj1");
-	expect(recorderOf("Proj1", "bash", { command: "tasktable_review --help 2>&1 | head" })).toBeUndefined();
-	expect(recorderOf("Proj1", "bash", { command: "grep -n tasktable_update src/index.ts" })).toBeUndefined();
+test("中止或出错的回合不算交回", () => {
 	expect(completedTurn("aborted")).toBe(false);
 	expect(completedTurn("error")).toBe(false);
 	expect(completedTurn("stop")).toBe(true);

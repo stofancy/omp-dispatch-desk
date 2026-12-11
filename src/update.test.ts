@@ -611,3 +611,20 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 	await task({ task: "A", ack_decisions: [firstId] });
 	assert.equal(readTable().undelivered.get("A"), undefined);
 `);
+
+toolTest("负责 agent 交回时：这一轮真把事写进任务表才算记过账，被拒的调用不算", `
+	await create();
+	const sub = { ...ctx, agent: { kind: "sub", id: "A" }, sessionManager: { getSessionFile: () => "main/A.jsonl" } };
+	const helper = { ...ctx, agent: { kind: "sub", id: "A.Helper" }, sessionManager: { getSessionFile: () => "main/A/A.Helper.jsonl" } };
+	const handback = { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "做完：已修好" }] }] };
+	const updateAs = (who, p) => tools.get("tasktable_update").execute("id", p, undefined, undefined, who);
+	await on.get("agent_start")({}, sub);
+	await assert.rejects(updateAs(sub, { task: "A", id: "T1", status: "低优先级" }), /搁置/);
+	await on.get("agent_end")(handback, sub);
+	assert.equal(readTable().unrecorded.get("A")?.agent, "A");
+	// 帮手代记成功：算负责 agent 这一轮记过账（交回后不再记漏记）
+	await on.get("agent_start")({}, sub);
+	await updateAs(helper, { task: "A", id: "T1", title: "修", state: "完成" });
+	await on.get("agent_end")(handback, sub);
+	assert.equal(readTable().unrecorded.has("A"), false);
+`);

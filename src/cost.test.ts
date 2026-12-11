@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buildCostOverview, clearFileCache } from "./cost";
@@ -140,6 +140,35 @@ test("续跑/分叉会话里复制过来的旧调用只算一次；文件追加�
 		expect(buildCostOverview(events, { sessionsDir: root }).total.usd).toBe(31);
 		appendFileSync(forkFile, `age":{"role":"assistant","model":"m","stopReason":"stop","usage":{"input":0,"output":1,"cacheRead":0,"cacheWrite":0,"cost":{"total":32}}}}\n`);
 		expect(buildCostOverview(events, { sessionsDir: root }).total.usd).toBe(63);
+
+		// omp 迁移会话时整份重写再原子换上（同路径、更长、前面的内容也变了）：结果要和冷启动扫描一样
+		const replacement = `${forkFile}.tmp`;
+		writeSession(replacement, [
+			{ id: "c1", model: "m", ts: "2026-12-01T03:00:01.000Z", output: 50, usd: 64 },
+			{ id: "c2", model: "m", ts: "2026-12-01T03:00:02.000Z", output: 60, usd: 128 },
+			{ id: "c3", model: "m", ts: "2026-12-01T03:00:03.000Z", output: 70, usd: 256 },
+			{ id: "c4", model: "m", ts: "2026-12-01T03:00:04.000Z", output: 80, usd: 512 },
+			{ id: "c5", model: "m", ts: "2026-12-01T03:00:05.000Z", output: 90, usd: 1024 },
+			{ id: "c6", model: "m", ts: "2026-12-01T03:00:06.000Z", output: 99, usd: 2048 },
+		]);
+		expect(statSync(replacement).size).toBeGreaterThan(statSync(forkFile).size); // 换上的文件更长：只看大小会被当成追加
+		renameSync(replacement, forkFile);
+		const warm = buildCostOverview(events, { sessionsDir: root }).total.usd;
+		clearFileCache();
+		expect(warm).toBe(buildCostOverview(events, { sessionsDir: root }).total.usd);
+		expect(warm).toBe(3 + 8 + 4032);
+
+		// 同一文件就地改写（不换文件、只增不减）：已读部分对不上，也整份重读
+		writeSession(forkFile, [
+			{ id: "d1", model: "m", ts: "2026-12-01T04:00:01.000Z", output: 1, usd: 1000 },
+			{ id: "c1", model: "m", ts: "2026-12-01T03:00:01.000Z", output: 50, usd: 64 },
+			{ id: "c2", model: "m", ts: "2026-12-01T03:00:02.000Z", output: 60, usd: 128 },
+			{ id: "c3", model: "m", ts: "2026-12-01T03:00:03.000Z", output: 70, usd: 256 },
+			{ id: "c4", model: "m", ts: "2026-12-01T03:00:04.000Z", output: 80, usd: 512 },
+			{ id: "c5", model: "m", ts: "2026-12-01T03:00:05.000Z", output: 90, usd: 1024 },
+			{ id: "c6", model: "m", ts: "2026-12-01T03:00:06.000Z", output: 99, usd: 2048 },
+		]);
+		expect(buildCostOverview(events, { sessionsDir: root }).total.usd).toBe(3 + 8 + 5032);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

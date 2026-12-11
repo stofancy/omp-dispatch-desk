@@ -59,7 +59,7 @@ export interface Table {
 	noticeFrom?: string; // 程序从这时起在会话里报新汇报；之前登记的汇报不补报
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
 	undelivered: Map<string, Ev[]>; // 任务 → 未送达（failed）或待核对（pending）的用户决定；按决定键追踪，收到送达回执或显式确认后按条消除
-	agentNames: Map<string, string>; // 负责 agent 名 → 第一次登记它的任务（含已关闭的）：同名不能再给别的任务用
+	agentNames: Map<string, string>; // 负责 agent 名（按 squash 归一，和开销归属同一个键）→ 第一次登记它的任务（含已关闭的）：同名不能再给别的任务用
 }
 
 export const localDay = (date: string | Date) => (typeof date === "string" ? new Date(date) : date).toLocaleDateString("sv-SE");
@@ -264,7 +264,7 @@ function fold(l: Table, ev: Ev): void {
 				const v = ev[key];
 				if (typeof v === "string") t[field] = v;
 			}
-			if (typeof ev.agent === "string" && ev.agent && !l.agentNames.has(ev.agent)) l.agentNames.set(ev.agent, line);
+			if (typeof ev.agent === "string" && squash(ev.agent) && !l.agentNames.has(squash(ev.agent))) l.agentNames.set(squash(ev.agent), line);
 			if (typeof ev.report === "string") t.reportAt = ev.ts;
 			const done = isDone(t.status);
 			if (wasDone && !done) {
@@ -394,7 +394,8 @@ export function openTasks(l: Table): Task[] {
 	return [...l.tasks.values()].filter(t => t.name !== GENERAL && !isDone(t.status) && (t.recorded || [...(l.items.get(t.name)?.values() ?? [])].some(i => !isDone(i.status))));
 }
 
-const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+// 名字的身份：忽略大小写和标点（ParsePDF 与 ParsePdf 是同一个）。任务表认负责 agent、开销按名字归属都用它
+export const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 
 // 子代理的名字对应哪个未完成任务：比较任务登记的负责 agent；旧任务没登记的，按名字比较任务名（PROJ-123 ↔ Proj123）。
 // 都对不上时去掉 omp 同名重派加的 -N 后缀再比一次（Proj123-2 → Proj123）：万一还是派出了带后缀的，规矩和任务卡照样给它。
@@ -507,9 +508,10 @@ export function afterHint(l: Table, task: string, id: string, text: string): str
 // 负责 agent 的名字不能给两个任务用（已关闭的任务也算）：程序靠名字把子代理对到任务、把开销记到任务，
 // 同名接着用会把新任务的花费记到旧任务上，旧会话的上下文也会混进新任务
 export const agentTaken = (l: Table, agent: string, exceptTask: string): boolean => {
-	if (l.tasks.get(exceptTask)?.agent === agent) return false; // 已经是它的负责 agent：重复传同一个名字不算换人
-	const first = l.agentNames.get(agent);
-	return (first !== undefined && first !== exceptTask) || openTasks(l).some(t => t.name !== exceptTask && t.agent === agent);
+	const key = squash(agent);
+	if (squash(l.tasks.get(exceptTask)?.agent ?? "") === key) return false; // 已经是它的负责 agent：重复传同一个名字不算换人
+	const first = l.agentNames.get(key);
+	return (first !== undefined && first !== exceptTask) || openTasks(l).some(t => t.name !== exceptTask && squash(t.agent) === key);
 };
 
 export function logError(where: string, err: unknown): void {

@@ -1,10 +1,10 @@
 // 开销统计：直接读 omp 会话文件（主会话、子代理、孙代理/帮手），按 mtime+size 缓存、文件只追加时增量解析。
 // 不读 stats.db：它会停更（停了就静默少算），续跑/分叉的会话会把旧会话的调用原样复制一份，按调用去重才不多算。
 // 提供任务级、角色级（负责 agent / 帮手 / 审查者）、模型级精确统计，以及事项级开销（单事项与独立审查精确，多事项按时间段归属并标估）。
-import { closeSync, existsSync, openSync, readSync, readdirSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { type Ev, GENERAL, foldEvents, isDone } from "./table";
+import { type Ev, GENERAL, foldEvents, isDone, squash } from "./table";
 import { overlaps, readSessionTiming, recordedWaits, type SessionTiming, type Span, type Turn, unionMs } from "./cost-session";
 
 export interface TokenStats {
@@ -98,9 +98,12 @@ interface CallRow {
 }
 
 interface FileCacheEntry {
+	dev: number;
+	ino: number; // 同一路径被原子替换（omp 迁移会话时会整份重写）后是另一个文件：整份重读
 	mtimeMs: number;
 	size: number;
 	offset: number; // 已解析到的字节位置（最后一个完整行之后）：文件只追加时从这里接着读
+	tail: Buffer; // offset 之前的最后一段字节：接着读之前核对，对不上说明文件被就地改写，整份重读
 	rows: CallRow[];
 	unrecognized: number;
 }
@@ -147,7 +150,6 @@ function addModel(map: Map<string, ModelCost>, r: CallRow, fraction = 1): void {
 const sortModels = (map: Map<string, ModelCost>): ModelCost[] =>
 	[...map.values()].map(m => ({ ...roundBucket(m), model: m.model, provider: m.provider })).sort((a, b) => b.usd - a.usd || b.calls - a.calls);
 
-const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 const is429Err = (stopReason: unknown, errMsg: unknown): boolean =>
 	stopReason === "error" && typeof errMsg === "string" && /\b429\b|rate_limit/i.test(errMsg);
 
@@ -203,25 +205,38 @@ function parseLines(text: string, filePath: string, rows: CallRow[]): number {
 }
 
 function parseSessionFile(filePath: string): FileCacheEntry | undefined {
-	const st = statSync(filePath, { throwIfNoEntry: false });
-	if (!st || !st.isFile()) return undefined;
-	const cached = fileCache.get(filePath);
-	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
-	// 只追加：从上次的位置接着读；变短了（被改写）就整份重读
-	const base = cached && st.size >= cached.size ? cached : { mtimeMs: 0, size: 0, offset: 0, rows: [], unrecognized: 0 };
-	const buf = Buffer.alloc(st.size - base.offset);
-	const fd = openSync(filePath, "r");
+	let fd: number;
 	try {
-		readSync(fd, buf, 0, buf.length, base.offset);
+		fd = openSync(filePath, "r");
+	} catch {
+		return undefined;
+	}
+	try {
+		const st = fstatSync(fd);
+		if (!st.isFile()) return undefined;
+		const cached = fileCache.get(filePath);
+		const same = cached && cached.dev === st.dev && cached.ino === st.ino;
+		if (same && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+		// 只追加：从上次的位置接着读；换了文件、变短了或已读部分对不上，就整份重读
+		let base = same && st.size >= cached.size ? cached : undefined;
+		if (base?.tail.length) {
+			const check = Buffer.alloc(base.tail.length);
+			readSync(fd, check, 0, check.length, base.offset - check.length);
+			if (!check.equals(base.tail)) base = undefined;
+		}
+		const offset = base?.offset ?? 0;
+		const buf = Buffer.alloc(st.size - offset);
+		readSync(fd, buf, 0, buf.length, offset);
+		const end = buf.lastIndexOf(0x0a) + 1; // 最后一行可能还没写完，留到下次
+		const rows = [...(base?.rows ?? [])];
+		const unrecognized = (base?.unrecognized ?? 0) + parseLines(buf.subarray(0, end).toString("utf8"), filePath, rows);
+		const tail = end ? Buffer.from(buf.subarray(Math.max(0, end - 64), end)) : (base?.tail ?? Buffer.alloc(0));
+		const entry = { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size, offset: offset + end, tail, rows, unrecognized };
+		fileCache.set(filePath, entry);
+		return entry;
 	} finally {
 		closeSync(fd);
 	}
-	const end = buf.lastIndexOf(0x0a) + 1; // 最后一行可能还没写完，留到下次
-	const rows = [...base.rows];
-	const unrecognized = base.unrecognized + parseLines(buf.subarray(0, end).toString("utf8"), filePath, rows);
-	const entry = { mtimeMs: st.mtimeMs, size: st.size, offset: base.offset + end, rows, unrecognized };
-	fileCache.set(filePath, entry);
-	return entry;
 }
 
 function listJsonl(dir: string): string[] {

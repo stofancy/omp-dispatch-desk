@@ -60,6 +60,10 @@ test("负责 agent 的名字：别的任务用过就算被占（已关闭的也�
 	expect(agentTaken(l, "First", "C")).toBe(false);
 	expect(agentTaken(l, "First", "E")).toBe(true);
 	expect(agentTaken(l, "Fresh", "E")).toBe(false);
+	// 和开销归属同一身份：大小写、标点不同也算同名
+	expect(agentTaken(l, "SHARED", "C")).toBe(true);
+	expect(agentTaken(l, "first", "E")).toBe(true);
+	expect(agentTaken(l, "second", "C")).toBe(false);
 });
 
 test("旧数据里的「待审查」按进行中算：状态认得出、不进需要整理；新记的待审查拒收", () => {

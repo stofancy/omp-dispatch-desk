@@ -19,7 +19,7 @@ import { holdHandback, releaseHandback } from "./agents";
 import { stats } from "./derive";
 import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, projectProfile, pushFeishuAsk, replyFeishu, rememberOwnerChat, runLark } from "./feishu";
 import { HARNESSES, startHarness, type HarnessHost } from "./harness-workers";
-import { completedTurn, handbackKind, recorderOf, turnTasks } from "./heads";
+import { completedTurn, handbackKind, turnTasks } from "./heads";
 import { DISPATCH_RULES, HANDOFF, HELD, HOME, INBOX_CLAIMED, INBOX_NEW, OPERATOR_NEW, ORDERS, OWNER_RULES, SERVICE_STATE, TRIAGE_LOG, USER_RULES, WRITING_RULES } from "./paths";
 import { receiptsOf, resultText, worthKeeping } from "./remote";
 import { checkReply, feedback, renderRules, settings } from "./rules";
@@ -134,7 +134,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	let inboxSinceInput = 0;
 	let urgentSinceInput = 0;
 	const pending = new Map<string, { toolName: string; args: Input | undefined }>(); // toolCallId → 调用参数，结果回来时按回执判断
-	const recorded = new Set<string>(); // 这一轮调过任务表工具的子代理
+	const recorded = new Set<string>(); // 这一轮真的把事写进了任务表的负责 agent（帮手代记的算负责 agent 的）
 	let replyNote: string | undefined; // 上一次回复的检查结果，下一次请求提醒模型
 	let awayNote: string | undefined; // 用户离开一段时间后回来：这期间的变化
 	let awayDelivered = false; // 离开提示已随用户那条消息交付，那一轮答完就清掉
@@ -199,12 +199,16 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 
 	const record = (ev: Omit<Ev, "ts">, ctx?: Ctx) => {
 		append(ev);
-		// 替补负责人只在本任务成功落盘后接手，保留工具开始时的回合记账。
-		if (ctx && !isMain(ctx) && ev.line && !(ev.kind === "task" && ev.agent !== undefined)) {
+		// 子代理成功落盘：这一轮算记过账（工具怎么调的都一样，bash 里当命令调也走到这里；被拒的、没执行到的不算）。
+		// 替补负责人只在本任务成功落盘后接手
+		if (ctx && !isMain(ctx) && ev.line) {
 			const agent = ctx.agent?.id?.split(".")[0] ?? "";
-			setFresh(ctx, agent, false); // 记账成功了才停发交接包，被拒的不算
-			const task = takeover(readTable(), agent);
-			if (task?.name === ev.line) append({ sid: ev.sid, kind: "task", line: task.name, agent });
+			if (agent) recorded.add(agent);
+			if (!(ev.kind === "task" && ev.agent !== undefined)) {
+				setFresh(ctx, agent, false); // 记账成功了才停发交接包，被拒的不算
+				const task = takeover(readTable(), agent);
+				if (task?.name === ev.line) append({ sid: ev.sid, kind: "task", line: task.name, agent });
+			}
 		}
 		renderViews();
 		if (ev.kind === "task" || ev.kind === "item") screen.writePlan(); // 盯办项、任务状态、事项变了：接收程序的监听范围和分拣用的任务清单跟着变
@@ -918,10 +922,6 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (e.toolName === "task") for (const t of (e.args?.tasks as Array<{ name?: string }> | undefined) ?? []) if (t?.name) screen.handedTo(t.name);
 			const to = e.toolName === "write" ? /^agent:\/\/([^/?#]+)/.exec(String(e.args?.path ?? ""))?.[1] : undefined;
 			if (to && to !== "all" && to !== "Main") screen.handedTo(to);
-		}
-		const recorder = isMain(ctx) ? undefined : recorderOf(ctx.agent?.id ?? "", e.toolName, e.args);
-		if (recorder) {
-			recorded.add(recorder);
 		}
 		if (e.toolCallId && worthKeeping(e.toolName, e.args)) pending.set(e.toolCallId, { toolName: e.toolName, args: e.args });
 	});

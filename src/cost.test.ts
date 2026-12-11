@@ -412,3 +412,41 @@ test("缺金额计数只包含有用量的未定价调用，分拣日志读取�
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("只记了 direct_bind 的直连会话也扫得到：只绑过一个任务的归该任务负责人，绑过两个任务或当过调度主会话的仍算主会话", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-direct-"));
+	clearHelperCache();
+	try {
+		const direct = "2026-12-03T10-00-00-000Z_direct";
+		const switched = "2026-12-03T11-00-00-000Z_switched";
+		const desk = "2026-12-03T12-00-00-000Z_desk";
+		const dbPath = join(root, "stats.db");
+		makeStatsDb(dbPath, [
+			{ session_file: `/s/p/${direct}.jsonl`, entry_id: "d1", model: "claude-opus-5-5", cost_total: 1.5 },
+			{ session_file: `/s/p/${switched}.jsonl`, entry_id: "w1", model: "claude-opus-5-5", cost_total: 0.25 },
+			{ session_file: `/s/p/${desk}.jsonl`, entry_id: "k1", model: "claude-opus-5-5", cost_total: 0.5 },
+		]);
+		const events: Ev[] = [
+			{ ts: "2026-12-03T09:00:00.000Z", sid: "seed", kind: "task", line: "TaskA", title: "任务A", agent: "OwnerA", done_when: "ok" },
+			{ ts: "2026-12-03T09:00:01.000Z", sid: "seed", kind: "task", line: "TaskB", title: "任务B", agent: "OwnerB", done_when: "ok" },
+			// 直连后只聊天：任务表里只有这一条带它的会话 ID
+			{ ts: "2026-12-03T10:00:00.000Z", sid: direct, kind: "direct_bind", line: "TaskA" },
+			{ ts: "2026-12-03T11:00:00.000Z", sid: switched, kind: "direct_bind", line: "TaskA" },
+			{ ts: "2026-12-03T11:10:00.000Z", sid: switched, kind: "direct_unbind", line: "TaskA" },
+			{ ts: "2026-12-03T11:10:01.000Z", sid: switched, kind: "direct_bind", line: "TaskB" },
+			{ ts: "2026-12-03T12:00:00.000Z", sid: desk, kind: "input", cwd: "/w" },
+			{ ts: "2026-12-03T12:30:00.000Z", sid: desk, kind: "direct_bind", line: "TaskA" },
+		];
+		const res = buildCostOverview(events, { statsDb: dbPath, sessionsDir: join(root, "none") });
+		expect(res.sessions).toBe(4);
+		expect(res.total.usd).toBe(2.25);
+		const a = res.tasks.find(t => t.task === "TaskA");
+		expect(a?.total.usd).toBe(1.5);
+		expect(a?.byRole.owner.usd).toBe(1.5);
+		expect(res.tasks.find(t => t.task === "TaskB")?.total.usd).toBe(0);
+		expect(res.main.usd).toBe(0.75);
+		expect(res.unassigned.usd).toBe(0);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

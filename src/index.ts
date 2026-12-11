@@ -6,7 +6,8 @@
 // 插件只补 omp 没有的：
 // - 一本全局的任务表（tasks/events.jsonl）：每个任务登记负责 agent 的名字（主会话用这个名字派出子代理，之后 agent://<名字> 就是它）和要盯的外部输入。
 // - 每次请求附规则，上下文压缩后仍可用：主会话收调度规则、常设约束和任务表摘要；负责 agent 收常设约束、负责人规则、对外文字规则和任务卡；直连会话收常设约束、直连规矩、对外文字规则和任务卡；其他子代理只收常设约束。插件自带规则在进程启动时读，用户规则每次现读。
-// - 外部消息：会话外的程序写进 inbox/new；每 5 秒认领一次，按任务登记的「要盯的外部输入」归到任务。已归到任务、不用马上打断谁的，直接记进 lines/<任务>/inbox.jsonl（负责 agent 或直连会话下次干活时在任务卡里读到，不起任何模型回合）；没归属的、私信和 @你、分拣判要叫醒的，合成一条消息叫醒主会话。
+// - 外部消息：会话外的程序写进 inbox/new；每 5 秒认领一次，按任务登记的「要盯的外部输入」归到任务。已归到任务、不用马上打断谁的，直接记进 lines/<任务>/inbox.jsonl（负责 agent 或直连会话下次干活时在任务卡里读到，不起任何模型回合）；没归属的、私信和 @你、分拣判要叫醒的，合成一条消息叫醒主会话。直连会话只认领归到它那个任务的常规消息，其余原样留给调度会话。
+// - 用户的决定只有一个接收方：任务绑着直连会话时送进那个会话，调度台和飞书不再发给登记的负责 agent；提交在任务表锁内完成，两个入口同时答同一件只记一次、只送一次。
 // - 按层定模型：派出任务的负责 agent 时由程序指定模型（默认跟主会话一样）；它再派的帮手照 omp 自己的配置。
 // - 任务记完成时检查提问和事项是否已关，以及是否有正式产出。挂着的 PR（watch、产出、事项的 pr/source/产物）全部合并或关闭后，任务才可记为完成、取消或不归我们。PR 轮询把状态记进 state/pr.json，也覆盖已关闭任务上仍挂着的 PR。
 // - 提问登记时要写查过哪里，程序把任务已有的决定列给模型看。用户纠正单独记入任务表。
@@ -18,7 +19,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync 
 import { basename, dirname, join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { holdHandback, releaseHandback } from "./agents";
-import { bindTask, boundTask, unbindTask } from "./binding";
+import { bindTask, boundTask, directSessionOf, unbindTask } from "./binding";
 import { stats } from "./derive";
 import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, projectProfile, pushFeishuAsk, replyFeishu, rememberOwnerChat, runLark } from "./feishu";
 import { HARNESSES, startHarness, type HarnessHost } from "./harness-workers";
@@ -34,7 +35,7 @@ import { type Tier, due, isDmPlace, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, fileInbox, handoff, renderViews, since, snapshot, taskCard } from "./views";
 import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, mouseAction, reportChanged, keyAction, keyLabel, paintPanel } from "./panel";
-import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, decidedError, dueNotices, readReport, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
+import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, decidedError, dueNotices, readReport, waitsOnOperator, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
 import { BRIEF_HINT, briefMissing, briefsOf } from "./brief";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
@@ -109,6 +110,22 @@ const on = (ctx: Ctx) => isOn(sessionOf(ctx)); // 子代理跟随它所属的主
 const directOf = (sid: string | undefined) => (isOn(sid) ? undefined : boundTask(sid));
 const directTask = (ctx: Ctx) => (isMain(ctx) ? directOf(sessionOf(ctx)) : undefined);
 const isDirect = (ctx: Ctx) => !!directTask(ctx);
+// 这个任务当前由哪个直连会话负责（绑着它、又没开调度器模式的那个）；没有返回 undefined
+const directOwnerOf = (task: string) => {
+	const sid = directSessionOf(task);
+	return isOn(sid) ? undefined : sid;
+};
+// 拍板没提交的原因：已答掉或撤回、刚改挂或变更、汇报刚更新。提交了的那一侧才投递
+type Refusal = "closed" | "moved" | "changed";
+type Decided = { committed: true; note?: string } | { committed: false; reason: Refusal };
+interface PanelGuard { p: Pending; painted: Painted | undefined } // 面板里拍板的那一件和用户看到的那一版：提交前在锁内再核对
+const refusalText = (label: string, reason: Refusal) =>
+	reason === "closed" ? `${label} 已经处理或撤回了，这次没记` : reason === "moved" ? `${label} 刚改挂或变更过，这次没记；看完新版再定` : `${label} 的汇报刚更新过，这次没记；看完新版再定`;
+// 面板里那一件按现在的任务表还能不能拍板：不能时返回原因
+const staleReason = (l: Table, { p, painted }: PanelGuard): Refusal | undefined => {
+	if (!actionTarget(l, p)) return pendingList(l).some(x => x.key === p.key) ? "moved" : "closed";
+	return reportChanged(painted, p) ? "changed" : undefined;
+};
 const read = (path: string) => {
 	try {
 		return readFileSync(path, "utf8");
@@ -373,13 +390,53 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		);
 	};
 
+	// 直连任务的会话认领外部消息：只拿明确归到本任务、又不用马上打断谁的常规消息（例：PR 的「要求修改」「已合并」），
+	// 记进任务收件箱，下一轮在任务卡里读到。调度会话关着时这些进展也不丢。
+	// 别的任务的、没归属的、私信、@你、分拣判了叫醒的，以及读不出来的文件，都原样留在 inbox/new 等调度会话
+	const claimDirectInbox = (directTask: string) => {
+		if (!existsSync(INBOX_NEW)) return;
+		const names = readdirSync(INBOX_NEW).filter((n: string) => n.endsWith(".json")).sort();
+		if (!names.length) return;
+		const l = readTable();
+		for (const f of names) {
+			let ev: InboxFile;
+			try {
+				ev = JSON.parse(readFileSync(join(INBOX_NEW, f), "utf8"));
+				if (!ev || typeof ev !== "object" || route(l, ev).task !== directTask || interrupts(ev)) continue;
+				mkdirSync(INBOX_CLAIMED, { recursive: true });
+				renameSync(join(INBOX_NEW, f), join(INBOX_CLAIMED, f)); // 认领：只有一个进程能改名成功
+			} catch {
+				continue; // 坏文件、还没写完的、别的进程刚认领走的
+			}
+			try {
+				fileInbox(directTask, ev);
+			} catch (err) {
+				logError(`task inbox ${directTask}`, err);
+				try {
+					renameSync(join(INBOX_CLAIMED, f), join(INBOX_NEW, f)); // 记不进任务收件箱：放回去，下一拍或调度会话再认领
+				} catch (back) {
+					logError(`inbox ${f} 放回 inbox/new`, back);
+				}
+				continue;
+			}
+			record({ sid: session ?? "", kind: "inbox", line: directTask, source: ev.source, who: ev.who, where: ev.where, link: ev.link, urgent: false, filed: true });
+		}
+	};
+
 	const tick = async () => {
 		const ctx = ui;
 		const sid = session;
 		if (!ctx || !sid) return;
 		if (!isOn(sid)) {
-			// 直连任务的会话：只刷新状态栏（等你几件）。不认领收件箱、不贴汇报、不起任何回合
-			if (directOf(sid)) showStatus(ctx);
+			// 直连任务的会话：认领归到本任务的常规消息，刷新状态栏（等你几件）。不贴汇报、不起任何回合
+			const direct = directOf(sid);
+			if (!direct) return;
+			try {
+				claimDirectInbox(direct);
+			} catch (err) {
+				logError(`direct inbox ${direct}`, err);
+			}
+			showStatus(ctx);
 			return;
 		}
 		if (existsSync(OPERATOR_NEW)) {
@@ -479,7 +536,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			}
 			const off = /^(off|关|关闭)$/i.test(args.trim());
 			const was = off ? undefined : boundTask(session); // 两种模式不叠加：打开调度器模式就解除直连
-			if (was) unbindTask(session);
+			if (was) {
+				unbindTask(session);
+				record({ sid: session, kind: "direct_unbind", line: was });
+			}
 			setOn(session, !off);
 			await syncTools().catch(err => logError("tools", err));
 			await syncRenderer();
@@ -526,7 +586,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				return;
 			}
 			if (/^(off|关|关闭)$/i.test(name)) {
-				if (session && current) unbindTask(session);
+				if (session && current) {
+					unbindTask(session);
+					record({ sid: session, kind: "direct_unbind", line: current });
+				}
 				await syncTools().catch(err => logError("tools", err));
 				showStatus(ctx);
 				ctx.ui.notify(current ? `已解除任务 ${current} 的直连：本会话恢复为普通会话` : "本会话没有直连任务", "info");
@@ -545,10 +608,20 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				ctx.ui.notify(`任务表里没有任务「${name}」。${list}。新任务先用 tasktable_task 登记（调度会话或已直连的会话里有这个工具），再 /任务 <任务名>`, "warning");
 				return;
 			}
-			bindTask(session, name);
+			// 一个任务同一时刻只归一个直连会话：检查和写入放在任务表锁里，两个会话同时绑只有一个成功
+			const sid = session;
+			const holder = withTableLock(() => bindTask(sid, name));
+			if (holder) {
+				ctx.ui.notify(`任务 ${name} 已由另一会话直连负责，请先在原会话执行 /任务 off（原会话 ${holder}）`, "warning");
+				return;
+			}
+			// 绑定和解绑都记进任务表：本会话的 ID 从此在账上，只聊天不记账的直连会话也算得到花费（见 cost.ts）
+			if (current && current !== name) record({ sid, kind: "direct_unbind", line: current });
+			record({ sid, kind: "direct_bind", line: name });
 			await syncTools().catch(err => logError("tools", err));
 			showStatus(ctx);
-			ctx.ui.notify(`已直连任务 ${name}：本会话共享任务表、待定面板和任务收件箱，无主会话中转${isDone(task.status) ? `（这个任务已记成「${task.status}」）` : ""}`, "info");
+			const handover = task.agent ? `；已交接为本直连会话负责；调度台与飞书对该任务的决定不再发给旧子代理 agent://${task.agent}` : "";
+			ctx.ui.notify(`已直连任务 ${name}：本会话共享任务表、待定面板和任务收件箱，无主会话中转${handover}${isDone(task.status) ? `（这个任务已记成「${task.status}」）` : ""}`, "info");
 		},
 	};
 	pi.registerCommand("任务", taskCommand);
@@ -599,11 +672,16 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		// 发话记录只有调度会话记：外部消息交给哪个调度会话、离开多久都靠它，直连会话的短答不改这两样
 		if (isOn(session)) append({ sid: session ?? "", kind: "input", cwd: ctx.cwd });
 		const out: string[] = [];
+		const lost: string[] = []; // 另一个入口（调度台、直连会话、飞书、面板）先答掉的：这里不记账、不投递
 		for (const m of answers) {
 			const ask = l.asks.get(Number(m[1]));
-			if (ask) out.push(`#${ask.n} ${m[2]}${(await decideAsk(ask, m[2], ctx)) ?? ""}`);
+			if (!ask) continue;
+			const result = await decideAsk(ask, m[2], ctx);
+			if (result.committed) out.push(`#${ask.n} ${m[2]}${result.note ?? ""}`);
+			else lost.push(refusalText(`#${ask.n}`, result.reason));
 		}
-		return `已记下：${out.join("；")}`;
+		if (lost.length) ctx.ui.notify(lost.join("；"), "warning");
+		return [...(out.length ? [`已记下：${out.join("；")}`] : []), ...lost].join("；");
 	};
 	// 返回值：整条是编号短答时，记账和投递的一句结果（调用方据此不再开主会话轮）；否则 undefined
 	const recordInput = async (text: string, ctx: Ctx): Promise<string | undefined> => {
@@ -625,13 +703,24 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		append({ sid: session ?? "", kind: "input", cwd: ctx.cwd }); // 会话分配、离开多久都靠这条记录
 		return undefined;
 	};
-	// 用户的决定先落账，再送进绑定的直连会话，或通过 OMP 原生 agent:// 定向交给负责人。
+	// 用户的决定先落账，再送给唯一的接收方：任务绑着直连会话时是那个会话，否则通过 OMP 原生 agent:// 定向交给登记的负责人。
+	// 1. 就在负责这个任务的直连会话里答：送进本会话。
+	// 2. 任务由别的直连会话负责（从调度台、飞书或另一个直连会话答）：这里够不着那个会话，登记的负责 agent 已经交接出去，不叫醒它；
+	//    记一条未送达，那个直连会话在任务卡里读到后照办并核销。
+	// 3. 任务没有直连会话：直连会话里答别的任务只留待核销记录；调度会话经 write agent://<负责人> 投递。
 	// 发起异步投递前先写一条 delivery(pending) 落盘，返回成功后写 sent 消除；失败写 failed。返回值是给用户看的一句（送到了为空）
 	const deliverDecision = async (line: string, key: string, label: string, answer: string, ctx: Ctx, decisionId?: string): Promise<string | undefined> => {
 		const direct = directTask(ctx);
 		const owner = readTable().tasks.get(line)?.agent; // 已关闭任务的提问也要送到它的负责人
-		if (!direct && !owner) return undefined; // 例：通用设置的批准由调度台自己处理，没有负责人
+		const directSid = direct === line ? session : directOwnerOf(line);
+		if (!direct && !owner && !directSid) return undefined; // 例：通用设置的批准由调度台自己处理，没有负责人
 		const delivery = { sid: session ?? "", kind: "delivery", key, ...(decisionId ? { decision_id: decisionId } : {}), line, agent: owner || "direct", label };
+		if (directSid && directSid !== session) {
+			const error = "任务当前由独立直连会话负责，请在对应直连会话核对并用 ack_decisions 核销";
+			record({ ...delivery, status: "failed", answer, error });
+			ctx.ui.notify(`决定 ${label}：${error}`, "warning");
+			return `（${error}）`;
+		}
 		if (direct && direct !== line) {
 			const error = `当前在任务 ${direct} 直连会话，已记录决定；请在目标任务会话确认后用 ack_decisions 核销`;
 			record({ ...delivery, status: "failed", answer, error });
@@ -672,14 +761,24 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		}
 		return undefined;
 	};
-	// 编号短答、面板点击及数字键共用入口。已关闭的提问不会再次记账或投递。
-	const decideAsk = async (ask: Ask, answer: string, ctx: Ctx, verified?: VerifiedVersion): Promise<string | undefined> => {
-		if (!readTable().asks.has(ask.n)) return undefined;
+	// 编号短答、面板点击及数字键共用入口。
+	// 几个进程共用同一份面板和编号：「提问还开着」的核对和记账放在同一把任务表锁里，同时答同一件只有一侧提交。
+	// 面板来的带 guard：锁内再核对那一件没被改挂、用户看到的那版汇报没被换掉。没提交的一侧不记账、不投递，由调用方提示
+	const decideAsk = async (asked: Ask, answer: string, ctx: Ctx, verified?: VerifiedVersion, guard?: PanelGuard): Promise<Decided> => {
 		const sid = session ?? "";
-		record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer, verified) });
-		record({ sid, kind: "ask_close", line: ask.line, n: ask.n, outcome: answer, by: "operator" });
-		applyWatchApproval(ask, answer, sid);
-		return deliverDecision(ask.line, `#${ask.n}`, `#${ask.n}（${ask.text}）`, answer, ctx);
+		const commit = withTableLock((): Ask | Refusal => {
+			const l = readTable();
+			const ask = l.asks.get(asked.n);
+			if (!ask) return "closed";
+			const stale = guard ? staleReason(l, guard) : undefined;
+			if (stale) return stale;
+			record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer, verified) });
+			record({ sid, kind: "ask_close", line: ask.line, n: ask.n, outcome: answer, by: "operator" });
+			applyWatchApproval(ask, answer, sid);
+			return ask;
+		});
+		if (typeof commit === "string") return { committed: false, reason: commit };
+		return { committed: true, note: await deliverDecision(commit.line, `#${commit.n}`, `#${commit.n}（${commit.text}）`, answer, ctx) };
 	};
 	const verifiedOf = (p: Pending): VerifiedVersion | undefined => (p.path && p.blockHash && p.bodyHash ? { report: p.path, blockHash: p.blockHash, bodyHash: p.bodyHash } : undefined);
 	// ---------- 待定面板：Alt+J 或 /待定；主会话在跑也能开。调度会话和直连任务的会话开的是同一份 ----------
@@ -751,19 +850,24 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				const idx = items.findIndex(x => x.key === key);
 				st = { ...st, sel: idx >= 0 ? idx : Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
 			};
+			// 这次没记：刷新到现在的列表（原卡还在就停在原卡上），告诉用户原因
+			const refuse = (reason: Refusal) => {
+				refreshTo(readTable(), p.key);
+				ctx.ui.notify(refusalText(keyLabel(p), reason), "warning");
+			};
 			const l = readTable();
 			// 面板开着时这件可能已被答掉、改挂或撤回：按现在的任务表核对任务/事项/汇报路径，变化就不记账并刷新原卡
 			const target = actionTarget(l, p);
 			if (!target) {
 				refreshTo(l, p.key);
 				const stillThere = items.some(x => x.key === p.key);
-				ctx.ui.notify(stillThere ? `${keyLabel(p)} 刚改挂或变更过，这次没记；看完新版再定` : `${keyLabel(p)} 已经处理或撤回了，这次没记`, "warning");
+				ctx.ui.notify(refusalText(keyLabel(p), stillThere ? "moved" : "closed"), "warning");
 				if (!items.length) return;
 				continue;
 			}
 			const ask = target.ask;
 			if ((act.t === "pick" || act.t === "done") && reportChanged(painted, p)) {
-				ctx.ui.notify(`${keyLabel(p)} 的汇报刚更新过，这次没记；看完新版再定`, "warning");
+				ctx.ui.notify(refusalText(keyLabel(p), "changed"), "warning");
 				refreshTo(l, p.key);
 				continue;
 			}
@@ -772,38 +876,49 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				if (text !== undefined) await ctx.ui.editor?.(`${p.task} 的汇报（只读，改了不保存）`, text);
 				continue; // 回到原列表和阅读位置
 			} else if (act.t === "pick" && ask) {
-				await decideAsk(ask, act.option, ctx, verifiedOf(p));
+				const result = await decideAsk(ask, act.option, ctx, verifiedOf(p), { p, painted });
+				if (!result.committed) {
+					refuse(result.reason);
+					if (!items.length) return;
+					continue;
+				}
 			} else if ((act.t === "pick" || act.t === "done") && p.n === undefined) {
-				// 事项上的「要你定」或「要你做」：没有提问编号，为每次拍板生成独立决定 ID，避免同事项再次拍板覆盖前一次未确认的投递
+				// 事项上的「要你定」或「要你做」：没有提问编号，为每次拍板生成独立决定 ID，避免同事项再次拍板覆盖前一次未确认的投递。
+				// 和编号提问一样在任务表锁内提交：锁内核对这件还在等用户、没被另一个入口刚答掉，通过了才记账
 				const answer = act.t === "done" ? "做完了" : act.option;
-				const verified = verifiedOf(p);
-				const version = verified
-					? { report: verified.report, block_hash: verified.blockHash, body_hash: verified.bodyHash }
-					: (() => {
-						const { block } = blockOf(p.path);
-						return block && p.path ? { report: p.path, block_hash: block.hash, body_hash: block.bodyHash } : {};
-					})();
 				const decisionId = `${p.task}/${p.item}#${crypto.randomUUID().slice(0, 8)}`;
-				record({ sid: session ?? "", kind: "decision", decision_id: decisionId, line: p.task, date: today(), text: `${p.title} → ${answer}`, item: p.item, by: "operator", ...version });
+				const refused = withTableLock((): Refusal | undefined => {
+					const latest = readTable();
+					const stale = staleReason(latest, { p, painted });
+					if (stale) return stale;
+					const item = latest.items.get(p.task)?.get(p.item ?? "");
+					if (!item || !waitsOnOperator(latest, item)) return "closed";
+					const verified = verifiedOf(p);
+					const version = verified
+						? { report: verified.report, block_hash: verified.blockHash, body_hash: verified.bodyHash }
+						: (() => {
+							const { block } = blockOf(p.path);
+							return block && p.path ? { report: p.path, block_hash: block.hash, body_hash: block.bodyHash } : {};
+						})();
+					record({ sid: session ?? "", kind: "decision", decision_id: decisionId, line: p.task, date: today(), text: `${p.title} → ${answer}`, item: p.item, by: "operator", ...version });
+					return undefined;
+				});
+				if (refused) {
+					refuse(refused);
+					if (!items.length) return;
+					continue;
+				}
 				await deliverDecision(p.task, decisionId, `${p.task}/${p.item}`, answer, ctx, decisionId);
 			} else if (act.t === "text") {
 				const text = (await ctx.ui.input?.(`回 ${keyLabel(p)} ${p.title}`, "你的话原样发到当前会话"))?.trim();
 				if (text && ask && p.options.some(o => o.option === text)) {
-					const latest = readTable();
-					const current = actionTarget(latest, p);
-					if (!current?.ask) {
-						refreshTo(latest, p.key);
-						const stillThere = items.some(x => x.key === p.key);
-						ctx.ui.notify(stillThere ? `${keyLabel(p)} 刚改挂或变更过，这次没记；看完新版再定` : `${keyLabel(p)} 已经处理或撤回了，这次没记`, "warning");
+					// 输入框开着的这段时间里这件可能已被答掉、改挂或换了汇报：decideAsk 在锁内按现在的任务表核对
+					const result = await decideAsk(ask, text, ctx, verifiedOf(p), { p, painted });
+					if (!result.committed) {
+						refuse(result.reason);
 						if (!items.length) return;
 						continue;
 					}
-					if (reportChanged(painted, p)) {
-						ctx.ui.notify(`${keyLabel(p)} 的汇报刚更新过，这次没记；看完新版再定`, "warning");
-						refreshTo(latest, p.key);
-						continue;
-					}
-					await decideAsk(current.ask, text, ctx, verifiedOf(p));
 				} else if (text) {
 					const bound = directTask(ctx);
 					if (bound && p.task !== bound) {
@@ -848,7 +963,12 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const bound = directOf(sessionOf(ctx));
 			if (bound && isMain(ctx)) {
 				// 直连任务的会话：只收这一个任务的东西。任务卡和负责 agent 看到的是同一份（目标、完成判据、已定的事、
-				// 记进任务收件箱的外部消息、没送达的决定、要补写的事项）
+				// 记进任务收件箱的外部消息、没送达的决定、要补写的事项）。先认领刚到 inbox/new 的本任务常规消息，这一轮就读得到
+				try {
+					claimDirectInbox(bound);
+				} catch (err) {
+					logError(`direct inbox ${bound}`, err);
+				}
 				const l = readTable();
 				const t = l.tasks.get(bound);
 				const stable = directRules(bound);

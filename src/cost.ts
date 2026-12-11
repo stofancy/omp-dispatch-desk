@@ -429,6 +429,7 @@ function classifyFile(
 	sids: string[],
 	sessionAgentToTask: Map<string, string>,
 	fallbackAgentToTask: Map<string, string>,
+	directSessionTask: Map<string, string> = new Map(),
 ): RoleMatch {
 	const norm = filePath.replace(/\\/g, "/");
 	const resolve = (sid: string, rawName: string): string | undefined => {
@@ -436,7 +437,10 @@ function classifyFile(
 		return sessionAgentToTask.get(`${sid}\0${k}`) ?? fallbackAgentToTask.get(k);
 	};
 	for (const sid of sids) {
-		if (norm.endsWith(`/${sid}.jsonl`) || norm === `${sid}.jsonl`) return { kind: "main" };
+		if (norm.endsWith(`/${sid}.jsonl`) || norm === `${sid}.jsonl`) {
+			const task = directSessionTask.get(sid); // 直连会话的顶层文件：算它那个任务负责人的花费
+			return task ? { kind: "task", task, role: "owner", fileBase: sid } : { kind: "main" };
+		}
 		const marker = `/${sid}/`;
 		const idx = norm.indexOf(marker);
 		if (idx < 0) continue;
@@ -505,10 +509,15 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 	};
 	const itemTimeline = new Map<string, Array<{ ts: number; id: string }>>();
 	const reviewerToItem = new Map<string, string>(); // `${task}\0${squash(reviewer)}` -> itemId
+	// 直连会话（/任务 绑定时记 direct_bind）：只绑过一个任务、又没当过调度主会话（没记过发话）的，整份会话文件归这个任务
+	const directBinds = new Map<string, Set<string>>();
+	const dispatchSids = new Set<string>();
 	for (const ev of events) {
 		const line = String(ev.line ?? "");
-		if (!line || line === GENERAL) continue;
 		const sid = String(ev.sid ?? "").trim();
+		if (ev.kind === "input") dispatchSids.add(sid);
+		if (!line || line === GENERAL) continue;
+		if (ev.kind === "direct_bind" && sid) directBinds.set(sid, (directBinds.get(sid) ?? new Set()).add(line));
 		if (ev.ts && !bornOf.has(line)) bornOf.set(line, ev.ts);
 		if (ev.kind === "task" && typeof ev.agent === "string" && ev.agent.trim()) {
 			recordAgent(sid, ev.agent.trim(), line);
@@ -533,6 +542,8 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 	for (const [k, set] of agentTaskSet) {
 		if (set.size === 1) fallbackAgentToTask.set(k, [...set][0]);
 	}
+
+	const directSessionTask = new Map([...directBinds].filter(([sid, tasks]) => tasks.size === 1 && !dispatchSids.has(sid)).map(([sid, tasks]) => [sid, [...tasks][0]]));
 
 	const sessionFiles = scanSessionFiles(sessionsDir, sids);
 	const { rows: allRows, ...metadataCounts } = mergeSessionCalls(sessionFiles, queryStatsDb(dbPath, sids), sessionsDir);
@@ -593,7 +604,7 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 	const mainQuota: Span[] = [];
 	const waits = recordedWaits(events, now);
 	for (const path of new Set(allRows.map(r => r.sessionFile))) {
-		const match = classifyFile(path, sids, sessionAgentToTask, fallbackAgentToTask);
+		const match = classifyFile(path, sids, sessionAgentToTask, fallbackAgentToTask, directSessionTask);
 		files.set(path, match);
 		if (match.kind === "unassigned") continue;
 		const data = readSessionTiming(path, match.kind === "main");

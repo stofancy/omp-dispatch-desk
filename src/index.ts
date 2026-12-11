@@ -5,16 +5,14 @@
 // 派子代理、给子代理发消息、子代理再派人、续会话后叫醒子代理、看谁在跑，都是 omp 自带的，这里不重做。
 // 插件只补 omp 没有的：
 // - 一本全局的任务表（tasks/events.jsonl）：每个任务登记负责 agent 的名字（主会话用这个名字派出子代理，之后 agent://<名字> 就是它）和要盯的外部输入。
-// - 每次请求末尾附规则（不写进会话历史，压缩丢不掉）：主会话收调度规则、常设约束和任务表摘要；任务的负责 agent 收常设约束、负责 agent 的规矩和任务卡；任务的审查者收常设约束、审查规则和任务卡；其他子代理只收常设约束。插件自带的规则和代码一起在进程启动时读，用户自己的规则文件每次现读。
-// - 外部消息：会话外的程序写进 inbox/new；每 5 秒认领一次，按任务登记的「要盯的外部输入」归到任务。已归到任务、不用马上打断谁的，
-//   直接记进 lines/<任务>/inbox.jsonl（负责 agent 或直连会话下次干活时在任务卡里读到，不起任何模型回合）；没归属的、私信和 @你、分拣判要叫醒的，合成一条消息叫醒主会话。
+// - 每次请求附规则，上下文压缩后仍可用：主会话收调度规则、常设约束和任务表摘要；负责 agent 收常设约束、负责人规则、对外文字规则和任务卡；直连会话收常设约束、直连规矩、对外文字规则和任务卡；其他子代理只收常设约束。插件自带规则在进程启动时读，用户规则每次现读。
+// - 外部消息：会话外的程序写进 inbox/new；每 5 秒认领一次，按任务登记的「要盯的外部输入」归到任务。已归到任务、不用马上打断谁的，直接记进 lines/<任务>/inbox.jsonl（负责 agent 或直连会话下次干活时在任务卡里读到，不起任何模型回合）；没归属的、私信和 @你、分拣判要叫醒的，合成一条消息叫醒主会话。
 // - 按层定模型：派出任务的负责 agent 时由程序指定模型（默认跟主会话一样）；它再派的帮手照 omp 自己的配置。
-// - 审查：主会话另派的审查者把结论记进任务表，只显示，不拦记完成。任务记完成只看机械条件：提问关了、事项关了、有正式产出。审查者在跑时，提醒负责 agent 先别把这份结果往外发。 挂着的 PR（watch、产出、事项的 pr/source/产物）没合并也没关时，完成、取消、不归我们都不收，有意不合的也不豁免；PR 轮询把每个 PR 的状态记进 state/pr.json，任务关了挂着的未合并 PR 照样轮询。
-// - 提问：登记提问时要写查过哪里，程序把这个任务已有的决定列给模型看。用户纠正后提议的规则也登记成提问。
-// - 看得见：每条回复上方画一行标头（回答、交出、交回、审查结果…），输入框上方固定显示等用户定的事、在跑的负责 agent、接收程序的故障、插件已更新待重启；状态栏数着接收程序拦下的无关消息。
-// - 不傻等：子代理写好了却被 omp 压着的交回由程序送达；子代理久未交回时提示用户并标在固定区。
-// - 不白叫：贴汇报、久未交回都只动屏幕，不起主会话的模型回合。
-// 远端写入自动记到任务表；给人看的视图里配上它之前用户最近的决定。除了任务记完成的机械条件和挂着未合并 PR 的任务不许结束，不拦截任何操作。
+// - 任务记完成时检查提问和事项是否已关，以及是否有正式产出。挂着的 PR（watch、产出、事项的 pr/source/产物）全部合并或关闭后，任务才可记为完成、取消或不归我们。PR 轮询把状态记进 state/pr.json，也覆盖已关闭任务上仍挂着的 PR。
+// - 提问登记时要写查过哪里，程序把任务已有的决定列给模型看。用户纠正单独记入任务表。
+// - 看得见：每条回复上方画一行标头（回答、交出、交回等），输入框上方固定显示等用户定的事、在跑的负责 agent、久未交回提示、接收程序的故障、插件已更新待重启；状态栏数着接收程序拦下的无关消息。
+// - 不傻等、不白叫：被 omp 压着的交回由程序送达；贴汇报与久未交回只动屏幕，不起主会话的模型回合。
+// 远端写入自动记到任务表，任务视图附上此前用户最近的决定。
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -24,14 +22,14 @@ import { bindTask, boundTask, unbindTask } from "./binding";
 import { stats } from "./derive";
 import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, projectProfile, pushFeishuAsk, replyFeishu, rememberOwnerChat, runLark } from "./feishu";
 import { HARNESSES, startHarness, type HarnessHost } from "./harness-workers";
-import { completedTurn, handbackKind, recorderOf, turnTasks } from "./heads";
+import { handbackKind, turnTasks } from "./heads";
 import { DIRECT_RULES, DISPATCH_RULES, HANDOFF, HELD, HOME, INBOX_CLAIMED, INBOX_NEW, OPERATOR_NEW, ORDERS, OWNER_RULES, SERVICE_STATE, TRIAGE_LOG, USER_RULES, WRITING_RULES } from "./paths";
 import { receiptsOf, resultText, worthKeeping } from "./remote";
 import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, logError, isFinished, openTasks, readTable, stateOf, takeover, taskOfAgent, today, withTableLock, writeAtomic } from "./table";
+import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, logError, isFinished, openTasks, readTable, squash, stateOf, takeover, taskOfAgent, today, withTableLock, writeAtomic } from "./table";
 import { type Tier, due, isDmPlace, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, fileInbox, handoff, renderViews, since, snapshot, taskCard } from "./views";
@@ -74,7 +72,6 @@ interface Ctx extends HarnessHost {
 	};
 }
 interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[]; ack_decisions?: string[] }
-const NEXT_MAX = 120; // 下一步只写一步；历史和证据放 source
 interface AskParams { action: "open" | "close" | "decide" | "move" | "send"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string; report?: string; to?: string; as?: string; class?: string }
 // 登记提问缺了结构化字段：返回拒收原因（给模型看，英文），齐了返回 undefined
 export function askMissing(p: { text?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }): string | undefined {
@@ -147,7 +144,6 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	let inboxSinceInput = 0;
 	let urgentSinceInput = 0;
 	const pending = new Map<string, { toolName: string; args: Input | undefined }>(); // toolCallId → 调用参数，结果回来时按回执判断
-	const recorded = new Set<string>(); // 这一轮调过任务表工具的子代理
 	let replyNote: string | undefined; // 上一次回复的检查结果，下一次请求提醒模型
 	let awayNote: string | undefined; // 用户离开一段时间后回来：这期间的变化
 	let awayDelivered = false; // 离开提示已随用户那条消息交付，那一轮答完就清掉
@@ -870,11 +866,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			screen.context(e.messages);
 			const stable = stableRules();
 			const cached = inSystemPrompt(ctx, stable);
-			const extra = read(USER_RULES); // 用户的补充规则常改（每次纠正后），留在末尾，不拖着整段缓存重写
+			const extra = read(USER_RULES); // 用户的补充规则放在请求末尾，修改后可继续用已有的规则缓存
 			const notes = [replyNote, awayDelivered ? awayNote : undefined].filter(Boolean);
 			text = `${preface}${cached ? "" : stable}${extra ? `<dispatch-desk-user-rules>\n${extra}</dispatch-desk-user-rules>\n` : ""}${snapshot(screen.running(jobs(ctx)), readTable(), screen.monitoring())}`;
 			if (notes.length) text += `\n<dispatch-desk-notes>\n${notes.join("\n")}\n</dispatch-desk-notes>`;
-			// 这一轮跟哪些任务有关（它的负责 agent 或审查者交回、带 task= 的外部消息）：附上和负责 agent 同一份任务卡
+			// 根据负责 agent 的交回、外部消息或汇报找出本轮相关的任务，附上对应任务卡。
 			const l = readTable();
 			for (const name of turnTasks(l, e.messages)) {
 				const t = l.tasks.get(name);
@@ -955,16 +951,15 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	});
 	pi.on("agent_start", async (_e: unknown, ctx: Ctx) => {
 		if (isMain(ctx) && on(ctx)) screen.turnStart();
-		if (!isMain(ctx)) recorded.delete(ctx.agent?.id ?? ""); // 负责 agent 新一轮：重新看它这轮记没记任务表
 	});
-	pi.on("agent_end", async (e: { messages?: Array<{ role?: string; stopReason?: string; content?: unknown }>; awaitingAsyncWork?: boolean }, ctx: Ctx) => {
+	pi.on("agent_end", async (e: { messages?: Array<{ role?: string; content?: unknown }>; awaitingAsyncWork?: boolean }, ctx: Ctx) => {
 		if (isMain(ctx)) {
 			if (on(ctx)) screen.turnEnd(ctx.ui);
 			userTurn = false;
 			feishuTurn = undefined;
 			return;
 		}
-		// 任务的负责 agent 或审查者这一侧：这一轮写完了交回，但自己还有后台命令或帮手在跑时，omp 不会把它送给主会话
+		// 负责 agent 这一轮写完了交回，但自己还有后台命令或帮手在跑时，omp 不会把它送给主会话
 		// （要等它完全空闲，到时送的也只是它最后说的话）。先记下来，主会话那一侧过了宽限期自己送达（见 screen.ts）
 		try {
 			const id = ctx.agent?.id ?? "";
@@ -977,12 +972,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (blocks.some(b => b.type === "toolCall")) return;
 			const text = blocks.filter(b => b.type === "text").map(b => b.text ?? "").join("\n").trim();
 			if (!text) return;
-			const kind = handbackKind(text);
-			const task = taskOfAgent(l, id);
-			// 负责 agent 交回了结果，这一轮却没记任务表：记一笔，主会话的摘要里会看到，任务卡里它自己也看到
-			if (task && kind && completedTurn(last?.stopReason) && !recorded.has(id)) record({ sid: s, kind: "unrecorded", line: task.name, agent: id, handback: kind });
 			if (!e.awaitingAsyncWork) releaseHandback(join(HELD, s), id, text);
-			else if (kind) holdHandback(join(HELD, s), id, text, Date.now());
+			else if (handbackKind(text)) holdHandback(join(HELD, s), id, text, Date.now());
 		} catch (err) {
 			logError("held hand-back", err);
 		}
@@ -1062,10 +1053,6 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const to = e.toolName === "write" ? /^agent:\/\/([^/?#]+)/.exec(String(e.args?.path ?? ""))?.[1] : undefined;
 			if (to && to !== "all" && to !== "Main") screen.handedTo(to);
 		}
-		const recorder = isMain(ctx) ? undefined : recorderOf(ctx.agent?.id ?? "", e.toolName);
-		if (recorder) {
-			recorded.add(recorder);
-		}
 		if (e.toolCallId && worthKeeping(e.toolName, e.args)) pending.set(e.toolCallId, { toolName: e.toolName, args: e.args });
 	});
 	pi.on("tool_execution_end", async (e: { toolCallId?: string; isError?: boolean; result?: unknown }, ctx: Ctx) => {
@@ -1137,7 +1124,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			"Create or update a task: its owner agent, goal, completion criteria, watched inputs, formal outputs and dependencies. Only the fields you pass are changed. A new task needs agent and done_when; after creating it, spawn the owner with the task tool using exactly that agent name, so agent://<name> is this task's owner. Watched Slack, Feishu and PR links are read by the receivers, and new activity there is routed to this task; the result of this call says which of the entries you added no receiver can observe. To set status to 完成, answer or close all open questions, close all items, register at least one formal output. Reviews are not a condition: whether a result was checked is shown on the board, not enforced. Before setting status to 取消 or 不归我们, close or move unanswered questions with tasktable_ask; items, outputs and reviews do not block cancellation. Any of 完成, 取消 and 不归我们 is refused while a PR attached to the task (in watch, outputs, or an item's pr/source/artifacts, except items marked 不归我们) is not yet merged or closed; there is no exemption for PRs deliberately left unmerged. Formal outputs can still be registered after closing the task.",
 		parameters: z.object({
 			task: z.string().describe("Task name, e.g. a ticket key like PROJ-123 or a short name."),
-			agent: z.string().optional().describe("Owner agent name, CamelCase ASCII (e.g. Proj123); unique among open tasks."),
+			agent: z.string().optional().describe("Owner agent name in CamelCase ASCII (e.g. Proj123). Choose a name unique across all tasks, including closed tasks."),
 			title: z.string().optional().describe("Short title the operator understands."),
 			goal: z.string().optional().describe("What the task is for. No implementation plan."),
 			done_when: z.string().optional().describe("Checkable completion criteria: commands, artifacts, links."),
@@ -1161,7 +1148,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!task || task === GENERAL) throw new Error("task name is required");
 			const l = readTable();
 			const agent = p.agent?.trim();
-			if (agent && agentTaken(l, agent, task)) throw new Error(`owner agent name ${agent} is already used by another open task`);
+			const checkAgent = (table: Table) => {
+				if (!agent || squash(agent) === squash(table.tasks.get(task)?.agent ?? "")) return;
+				if (agentTaken(table, agent, task)) throw new Error(`owner agent name ${agent} is already used by another task (including closed tasks); choose a fresh agent name so session history and costs do not mix`);
+			};
+			checkAgent(l);
 			const isNew = !l.tasks.get(task)?.recorded;
 			if (isNew && !agent) throw new Error("a new task needs agent");
 			if (isNew && !p.done_when?.trim()) throw new Error("a new task needs done_when");
@@ -1200,6 +1191,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					const addedBlock = prBlocker(task, p.status.trim(), await pendingPrs(addedPrs, readPrStatus(), liveState));
 					if (addedBlock) throw new Error(addedBlock);
 				}
+				checkAgent(readTable());
 			}
 			if (p.after_add?.length) {
 				const error = afterError(l, task, undefined, p.after_add);
@@ -1247,7 +1239,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			waiting_on: z.string().optional().describe("Who the item waits on (a person or team), and where the reply will come from. Required with state 等别人; with 不归我们, who owns it now."),
 			waiting_who: z.array(z.string()).optional().describe("Names of the people this item is waiting for. Required with state 等别人. Replaces the previous list; spell each name consistently."),
 			status: z.string().optional().describe("Optional short note, written as 「state（note）」, e.g. 等别人（Carlos 审 ADR-0033）. Without state it must start with a fixed state, which is recorded as state."),
-			next: z.string().optional().describe(`The one next step, at most ${NEXT_MAX} characters; history and evidence go in source.`),
+			next: z.string().optional().describe("The next step. Put history and evidence in source."),
 			chase: z.string().optional().describe("Chase date YYYY-MM-DD for waiting items."),
 			pr: z.string().optional().describe("PR link once one exists."),
 			source: z.string().optional().describe("Evidence link or place."),
@@ -1261,7 +1253,6 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		async execute(_id: string, p: UpdateParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);
 			const line = taskOr(p.task, ctx);
-			if (p.next && p.next.length > NEXT_MAX) throw new Error(`next is ${p.next.length} characters; keep it to one step within ${NEXT_MAX}, put history and evidence in source`);
 			const l = readTable();
 			const { error, ...fix } = checkItemState(p, l.items.get(line)?.get(p.id));
 			if (error) throw new Error(error);

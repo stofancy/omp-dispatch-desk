@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { buildCostOverview, clearHelperCache } from "./cost";
 import type { Ev } from "./table";
 
@@ -11,6 +11,7 @@ function makeStatsDb(dbPath: string, rows: Array<{
 	entry_id: string;
 	model: string;
 	provider?: string;
+	timestamp?: number;
 	duration?: number;
 	stop_reason?: string;
 	error_message?: string | null;
@@ -18,10 +19,12 @@ function makeStatsDb(dbPath: string, rows: Array<{
 	output_tokens?: number;
 	cache_read_tokens?: number;
 	cache_write_tokens?: number;
-	cost_total?: number;
+	cost_total?: number | null;
+	cost_unpriced?: number;
 	purpose?: string | null;
 }>) {
 	const db = new Database(dbPath);
+	const hasCostUnpriced = rows.some(r => r.cost_unpriced !== undefined);
 	db.run(`
 		CREATE TABLE messages (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,14 +49,14 @@ function makeStatsDb(dbPath: string, rows: Array<{
 			cost_output REAL NOT NULL DEFAULT 0,
 			cost_cache_read REAL NOT NULL DEFAULT 0,
 			cost_cache_write REAL NOT NULL DEFAULT 0,
-			cost_total REAL NOT NULL DEFAULT 0,
+			cost_total REAL DEFAULT 0,
 			agent_type TEXT NOT NULL DEFAULT 'main',
-			purpose TEXT
+			purpose TEXT${hasCostUnpriced ? ", cost_unpriced INTEGER NOT NULL DEFAULT 0" : ""}
 		)
 	`);
 	const stmt = db.prepare(`
-		INSERT INTO messages (session_file, entry_id, model, provider, duration, stop_reason, error_message, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_total, purpose)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (session_file, entry_id, model, provider, timestamp, duration, stop_reason, error_message, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_total, purpose${hasCostUnpriced ? ", cost_unpriced" : ""})
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${hasCostUnpriced ? ", ?" : ""})
 	`);
 	for (const r of rows) {
 		stmt.run(
@@ -61,6 +64,7 @@ function makeStatsDb(dbPath: string, rows: Array<{
 			r.entry_id,
 			r.model,
 			r.provider ?? "anthropic",
+			r.timestamp ?? 0,
 			r.duration ?? 1000,
 			r.stop_reason ?? "stop",
 			r.error_message ?? null,
@@ -68,8 +72,9 @@ function makeStatsDb(dbPath: string, rows: Array<{
 			r.output_tokens ?? 0,
 			r.cache_read_tokens ?? 0,
 			r.cache_write_tokens ?? 0,
-			r.cost_total ?? 0,
+			r.cost_total === undefined ? 0 : r.cost_total,
 			r.purpose ?? null,
+			...(hasCostUnpriced ? [r.cost_unpriced ?? 0] : []),
 		);
 	}
 	db.close();
@@ -140,7 +145,7 @@ test("聚合 stats.db 与帮手目录：按任务/角色/模型精确汇总，�
 		expect(t.total.failed429).toBe(1);
 		expect(t.total.maxReqSec).toBe(12);
 		expect(t.byRole.owner.usd).toBe(4);
-		expect(t.byRole.helpers.usd).toBe(3.3);
+		expect(t.byRole.helpers.usd).toBeCloseTo(3.3, 14);
 		expect(t.byRole.reviewers.usd).toBe(0.8);
 		expect(t.helperFiles).toBe(1);
 		expect(t.reviewerFiles).toBe(1);
@@ -202,32 +207,25 @@ test("stats.db 与 sessions 目录均不存在时优雅降级返回 available=fa
 test("主会话回合均摊、未知归属保留，等待不计入运行投入", () => {
 	const root = mkdtempSync(join(tmpdir(), "cost-turn-"));
 	try {
-		const sid = "sample", log = join(root, `${sid}.jsonl`), db = join(root, "stats.db");
+		const sid = "sample", log = join(root, "project", `${sid}.jsonl`);
 		const ts = (second: number) => new Date(Date.UTC(2026, 11, 1, 0, 0, second)).toISOString();
 		const msg = (second: number, id: string, message: object) => ({ timestamp: ts(second), type: "message", id, message });
 		const start = (second: number, toolCallId: string, toolName: string) => ({ timestamp: ts(second), type: "custom", customType: "tool_execution_start", data: { toolCallId, toolName } });
-		writeFileSync(log, [
+		writeJsonl(log, [
+			msg(0, "general", { ...modelCall("general", 1).message, stopReason: "stop" }),
 			msg(1, "user", { role: "user" }),
-			msg(2, "shared", { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command: "tasktable_update T1 --task A\ntasktable_update T1 --task B" } }] }),
+			msg(2, "shared", { ...modelCall("shared", 4).message, duration: 2000, content: [{ type: "toolCall", name: "bash", arguments: { command: "tasktable_update T1 --task A\ntasktable_update T1 --task B" } }] }),
 			start(2, "tool", "bash"),
 			msg(4, "result", { role: "toolResult", toolCallId: "tool" }),
 			start(4, "wait", "wait"),
 			msg(14, "wait-result", { role: "toolResult", toolCallId: "wait" }),
-			msg(15, "reply", { role: "assistant", stopReason: "stop" }),
-			msg(16, "next", { role: "user" }),
-			msg(17, "general", { role: "assistant", stopReason: "stop" }),
-		].map(x => JSON.stringify(x)).join("\n") + "\n");
-		makeStatsDb(db, [
-			{ session_file: log, entry_id: "shared", model: "model", cost_total: 4, duration: 2000 },
-			{ session_file: log, entry_id: "reply", model: "model", cost_total: 2, duration: 1000 },
-			{ session_file: log, entry_id: "general", model: "model", cost_total: 1 },
-		]);
+		], JSON.stringify(msg(15, "reply", { ...modelCall("reply", 2).message, duration: 1000, stopReason: "stop" })));
 		const res = buildCostOverview([
 			{ ts: ts(0), sid, kind: "task", line: "A", agent: "OwnerA" },
 			{ ts: ts(0), sid, kind: "task", line: "B", agent: "OwnerB" },
 			{ ts: ts(20), sid, kind: "ask", line: "A", n: 1 },
 			{ ts: ts(30), sid, kind: "decision", line: "A", n: 1 },
-		], { statsDb: db, sessionsDir: root, now: Date.parse(ts(40)) });
+		], { statsDb: join(root, "stats.db"), sessionsDir: root, now: Date.parse(ts(40)) });
 		const a = res.tasks.find(t => t.task === "A")!;
 		expect(a.byRole.mainShare.usd).toBe(3);
 		expect(res.tasks.find(t => t.task === "B")?.total.usd).toBe(3);
@@ -235,6 +233,181 @@ test("主会话回合均摊、未知归属保留，等待不计入运行投入",
 		expect(res.total.usd).toBe(7);
 		expect(a.wallSec).toBe(40);
 		expect(a.timing).toEqual({ modelSec: 1.5, toolSec: 1, userSec: 10, othersSec: 0, helperSec: 5, quotaSec: 0, firstTokenSec: 0 });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+const START = "2026-12-01T00:00:00.000Z";
+
+function modelCall(id: string, total?: number | null, timestamp = START, output = 2) {
+	return { type: "message", id, timestamp, message: { role: "assistant", model: "fixture-model", provider: "fixture-provider", usage: { input: 10, output, cost: { total } } } };
+}
+
+function writeJsonl(path: string, records: object[], tail = "") {
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, records.map(record => `${JSON.stringify(record)}\n`).join("") + tail);
+}
+
+test("纯 JSONL 汇总深层子代理，忽略辅助目录、隐藏条目和残缺尾行，各桶金额及调用数守恒", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-jsonl-"));
+	try {
+		const proj = join(root, "project"), sid = "session";
+		const { message: { usage, model, provider } } = modelCall("side", 0.0000319);
+		writeJsonl(join(proj, `${sid}.jsonl`), [modelCall("main", 0.0000213)], '{"type":"message"');
+		writeJsonl(join(proj, sid, "Owner.jsonl"), [modelCall("owner", 0.0000251)]);
+		writeJsonl(join(proj, sid, "OwnerReview.jsonl"), [modelCall("review", 0.0000275)]);
+		writeJsonl(join(proj, sid, "Stray.jsonl"), [modelCall("stray", 0.0000249)]);
+		const deep = join(proj, sid, "Owner", "Helper", "Worker");
+		writeJsonl(join(deep, "Recorder.jsonl"), [{ type: "model_usage", id: "side", timestamp: START, model, provider, usage }]);
+		writeJsonl(join(deep, ".hidden.jsonl"), [modelCall("hidden-file", 99)]);
+		for (const dir of [".hidden", "blobs", "local", "url-search"]) {
+			writeJsonl(join(deep, dir, "ignored.jsonl"), [modelCall(dir, 99)]);
+		}
+		const res = buildCostOverview([{ ts: START, sid, kind: "task", line: "A", agent: "Owner" }], {
+			statsDb: join(root, "stats.db"), sessionsDir: root, triageLog: join(root, "triage.jsonl"),
+		});
+		const [task] = res.tasks;
+		expect(res.available).toBe(true);
+		expect(res.main).toMatchObject({ calls: 1, usd: 0.0000213 });
+		expect(task.byRole.owner).toMatchObject({ calls: 1, usd: 0.0000251 });
+		expect(task.byRole.reviewers).toMatchObject({ calls: 1, usd: 0.0000275 });
+		expect(task.byRole.helpers).toMatchObject({ calls: 1, sideCalls: 1, usd: 0.0000319 });
+		expect(res.unassigned).toMatchObject({ calls: 1, usd: 0.0000249 });
+		expect(res.total.calls).toBe(5);
+		expect(res.total.calls).toBe(res.main.calls + task.total.calls + res.unassigned.calls);
+		expect(res.total.usd).toBeCloseTo(res.main.usd + task.total.usd + res.unassigned.usd, 14);
+		expect(res).toMatchObject({ unrecognized: 0, missingCostCalls: 0, dedupedCalls: 0, triageCalls: 0 });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("扫描链接项目、帮手目录和会话文件，按真实路径覆盖数据库并避开目录循环", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-links-"));
+	try {
+		const sid = "sample", sessionsDir = join(root, "sessions"), db = join(root, "stats.db");
+		const proj = join(root, "project"), sidDir = join(proj, sid), helpers = join(root, "helpers");
+		const ownerFile = join(root, sid, "owner.jsonl"), helperFile = join(helpers, "Worker.jsonl");
+		writeJsonl(ownerFile, [modelCall("owner", 1)]);
+		writeJsonl(helperFile, [modelCall("helper", 2)]);
+		mkdirSync(sidDir, { recursive: true });
+		mkdirSync(sessionsDir);
+		symlinkSync(proj, join(sessionsDir, "project-link"), "dir");
+		symlinkSync(helpers, join(sidDir, "Owner"), "dir");
+		symlinkSync(ownerFile, join(sidDir, "Owner.jsonl"), "file");
+		symlinkSync(helperFile, join(helpers, "WorkerAlias.jsonl"), "file");
+		symlinkSync(sidDir, join(helpers, "loop"), "dir");
+		symlinkSync("broken.jsonl", join(sidDir, "broken.jsonl"), "file");
+		makeStatsDb(db, [
+			{ session_file: ownerFile, entry_id: "stale-owner", model: "fixture-model", cost_total: 99 },
+			{ session_file: join("project-link", sid, "Owner", "WorkerAlias.jsonl"), entry_id: "stale-helper", model: "fixture-model", cost_total: 99 },
+		]);
+		const res = buildCostOverview([{ ts: START, sid, kind: "task", line: "A", agent: "Owner" }], { statsDb: db, sessionsDir });
+		expect(res.tasks[0].byRole.owner).toMatchObject({ calls: 1, usd: 1 });
+		expect(res.tasks[0].byRole.helpers).toMatchObject({ calls: 1, usd: 2 });
+		expect(res.total).toMatchObject({ calls: 2, usd: 3 });
+		expect(res.dedupedCalls).toBe(0);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("未扫描的现存文件保留数据库行，跨源复制调用的时间戳不影响去重", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-db-fallback-"));
+	try {
+		const sid = "sample", proj = join(root, "project"), db = join(root, "stats.db");
+		const old = join(proj, sid, "local", "Old.jsonl");
+		const copy = modelCall("copied", 2);
+		writeJsonl(join(proj, `${sid}.jsonl`), [copy]);
+		writeJsonl(old, [modelCall("ignored", 99)]);
+		makeStatsDb(db, [
+			{ session_file: old, entry_id: "copied", model: copy.message.model, provider: copy.message.provider, timestamp: Date.parse(START) + 1234, input_tokens: 10, output_tokens: 2, cost_total: 2 },
+			{ session_file: old, entry_id: "db-only", model: "fixture-model", cost_total: 3 },
+		]);
+		const res = buildCostOverview([{ ts: START, sid, kind: "input" }], { statsDb: db, sessionsDir: root });
+		expect(res.main).toMatchObject({ calls: 1, usd: 2 });
+		expect(res.unassigned).toMatchObject({ calls: 1, usd: 3 });
+		expect(res.total).toMatchObject({ calls: 2, usd: 5 });
+		expect(res).toMatchObject({ dedupedCalls: 1, dedupedUsd: 2 });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("fork 的复制调用归最早会话，同文件记录和独立同毫秒请求各自入账", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-fork-"));
+	try {
+		const proj = join(root, "project"), original = "z-original", fork = "a-fork";
+		const copyUsd = 0.123456789, changedUsd = 0.123456781;
+		const history = modelCall("copied", copyUsd);
+		const anonymous = modelCall("", 1);
+		writeJsonl(join(proj, fork, "ForkOwner.jsonl"), [
+			{ type: "session", timestamp: "2026-12-01T00:01:00.000Z" },
+			history, modelCall("independent", copyUsd), modelCall("copied", changedUsd), modelCall("copied", copyUsd, START, 3), anonymous,
+		]);
+		writeJsonl(join(proj, `${original}.jsonl`), [{ type: "session", timestamp: START }, history, history, anonymous]);
+		const res = buildCostOverview([
+			{ ts: START, sid: fork, kind: "task", line: "A", agent: "ForkOwner" },
+			{ ts: START, sid: original, kind: "input" },
+		], { statsDb: join(root, "stats.db"), sessionsDir: root });
+		expect(res.main.calls).toBe(3);
+		expect(res.main.usd).toBeCloseTo(2 * copyUsd + 1, 14);
+		expect(res.tasks[0].total.calls).toBe(4);
+		expect(res.tasks[0].total.usd).toBeCloseTo(2 * copyUsd + changedUsd + 1, 14);
+		expect(res.total.calls).toBe(7);
+		expect(res.dedupedCalls).toBe(1);
+		expect(res.dedupedUsd).toBe(copyUsd);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("JSONL 覆盖同路径的旧费用，缺金额的调用以零元入账并计数", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-missing-"));
+	try {
+		const sid = "sample", proj = join(root, "project"), db = join(root, "stats.db");
+		const main = join(proj, `${sid}.jsonl`), empty = join(proj, sid, "Empty.jsonl");
+		const nonFinite = JSON.stringify(modelCall("infinite", 99)).replace('"total":99', '"total":1e999');
+		writeJsonl(main, [modelCall("undefined"), modelCall("null", null), modelCall("free", 0)], nonFinite + "\n");
+		writeJsonl(empty, []);
+		makeStatsDb(db, [
+			{ session_file: main, entry_id: "stale-main", model: "fixture-model", cost_total: 99 },
+			{ session_file: empty, entry_id: "stale-empty", model: "fixture-model", cost_total: 99 },
+			{ session_file: join(proj, sid, "Old.jsonl"), entry_id: "old", model: "fixture-model", input_tokens: 1, cost_total: null },
+		]);
+		const triageLog = join(root, "state", "triage.jsonl");
+		writeJsonl(triageLog, [{ category: "drop" }, { category: "wake" }, { category: "task" }], "\n");
+		const res = buildCostOverview([{ ts: START, sid, kind: "task", line: "A", agent: "Old" }], {
+			statsDb: db, sessionsDir: root, triageLog,
+		});
+		expect(res.main.calls).toBe(4);
+		expect(res.tasks[0].total.calls).toBe(1);
+		expect(res.total).toMatchObject({ calls: 5, usd: 0 });
+		expect(res.missingCostCalls).toBe(4);
+		expect(res.triageCalls).toBe(3);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("缺金额计数只包含有用量的未定价调用，分拣日志读取失败时计零", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-unpriced-"));
+	try {
+		const sid = "sample", proj = join(root, "project"), db = join(root, "stats.db");
+		const old = join(proj, sid, "Old.jsonl");
+		const errorCall = (id: string, errorMessage: string) => ({
+			type: "message", id, timestamp: START, message: { role: "assistant", stopReason: "error", errorMessage },
+		});
+		writeJsonl(join(proj, `${sid}.jsonl`), [errorCall("rate-limit", "429 Too Many Requests"), errorCall("error", "Unavailable")]);
+		makeStatsDb(db, [
+			{ session_file: old, entry_id: "unpriced", model: "fixture-model", cache_read_tokens: 1, cost_total: 0, cost_unpriced: 1 },
+			{ session_file: old, entry_id: "priced", model: "fixture-model", output_tokens: 1, cost_total: 0, cost_unpriced: 0 },
+			{ session_file: old, entry_id: "db-error", model: "fixture-model", stop_reason: "error", cost_total: null, cost_unpriced: 1 },
+		]);
+		const res = buildCostOverview([{ ts: START, sid, kind: "input" }], { statsDb: db, sessionsDir: root, triageLog: root });
+		expect(res).toMatchObject({ missingCostCalls: 1, triageCalls: 0 });
+		expect(res.total).toMatchObject({ calls: 5, errors: 3, failed429: 1, usd: 0 });
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

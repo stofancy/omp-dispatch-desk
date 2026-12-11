@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- 这个文件由 scripts/build-article.ts 从 Markdown 生成，不要手改 -->
+<title>从注意力节流到信息流保真：异步 harness 调度的第二阶段设计 · 调度台</title>
+<meta name="description" content="多任务异步调度的瓶颈表面是人的注意力稀缺，根源是跨层委托中的信息失真与路由错位。本文记录调度台运行三周后的故障复盘与第二阶段架构设计。">
+<meta name="color-scheme" content="light dark">
+<link rel="stylesheet" href="article.css?v=1">
+<script type="module" src="article.js?v=1"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="gh-mark" viewBox="0 0 16 16"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></symbol></svg>
+<a class="skip" href="#content">跳到正文</a>
+<header class="topbar">
+  <div class="topbar-in">
+    <a class="brand" href="./">调度台 <span>omp-dispatch-desk</span></a>
+    <nav aria-label="站点">
+      <a href="./">主页</a>
+      <a class="gh" href="https://github.com/stofancy/omp-dispatch-desk" rel="noopener" aria-label="GitHub 仓库"><svg width="20" height="20" aria-hidden="true"><use href="#gh-mark"/></svg></a>
+    </nav>
+  </div>
+  <div class="progress" aria-hidden="true"><i></i></div>
+</header>
+
+<div class="layout">
+  <aside class="toc" aria-label="目录">
+    <details open>
+      <summary>目录</summary>
+      <ol>
+<li class="l2"><a href="#s-1">1. 三周实测暴露的真问题：注意力损耗是信息流失真的症状</a></li>
+<li class="l3"><a href="#s-1-1">1.1 代码涨了近三倍，机制本身开始制造摩擦</a></li>
+<li class="l3"><a href="#s-1-2">1.2 五个真实故障现场</a></li>
+<li class="l3"><a href="#s-1-3">1.3 节流思维的盲区：压低带宽救不了有损传话</a></li>
+<li class="l2"><a href="#s-2">2. 第一性原理重定问题：三条物理约束与三个职责环节</a></li>
+<li class="l3"><a href="#s-2-1">2.1 三条绕不开的物理约束</a></li>
+<li class="l3"><a href="#s-2-2">2.2 拆解三个职责分明的环节</a></li>
+<li class="l3"><a href="#s-2-3">2.3 调度台不做什么：坚持减法，砍掉重复层与中间改写</a></li>
+<li class="l2"><a href="#s-3">3. 信号路由：拆开“唤醒 Agent 干活”与“打断人拍板”</a></li>
+<li class="l3"><a href="#s-3-1">3.1 在 #35 全量分拣基座上拆开 act 与 ask_user</a></li>
+<li class="l3"><a href="#s-3-2">3.2 #35 已修复的收口项与剩余边界</a></li>
+<li class="l3"><a href="#s-3-3">3.3 保留原生直送，明确 [RELAY] 只是过渡办法</a></li>
+<li class="l3"><a href="#s-3-4">3.4 逐事件送达收据与后台执行边界</a></li>
+<li class="l2"><a href="#s-4">4. 契约与状态真源：结构归工具 Schema，正文归自由 Markdown</a></li>
+<li class="l3"><a href="#s-4-1">4.1 废除自由文本正则协议</a></li>
+<li class="l3"><a href="#s-4-2">4.2 立项契约结构化入表，由派生钩子守门</a></li>
+<li class="l3"><a href="#s-4-3">4.3 负责 Agent 直接登记结构化待定，汇报文件只写正文</a></li>
+<li class="l2"><a href="#s-5">5. 验证与风险闸门：轻量程序门禁加按契约逐项自核</a></li>
+<li class="l3"><a href="#s-5-1">5.1 无客观锚点的多轮互审为什么停不下来</a></li>
+<li class="l3"><a href="#s-5-2">5.2 用轻量程序门禁和按契约自核替代全局审查状态机</a></li>
+<li class="l2"><a href="#s-6">6. 终端上屏可读闭环与待观察方向</a></li>
+<li class="l3"><a href="#s-6-1">6.1 先把终端内“看懂即拍板”做到位</a></li>
+<li class="l3"><a href="#s-6-2">6.2 已落地与近期收口的终端可读性减负</a></li>
+<li class="l3"><a href="#s-6-3">6.3 待观察（暂不立项）</a></li>
+<li class="l2"><a href="#s-7">7. 演进路线与衡量指标</a></li>
+<li class="l3"><a href="#s-7-1">7.1 收敛为三批的落地顺序</a></li>
+<li class="l3"><a href="#s-7-2">7.2 怎么验证方向走对了：信息流与注意力的双账本指标</a></li>
+<li class="l2"><a href="#refs">参考</a></li>
+      </ol>
+    </details>
+  </aside>
+
+  <main id="content">
+    <header class="post-head">
+      <h1>从注意力节流到信息流保真：异步 harness 调度的第二阶段设计</h1>
+      <p class="meta">stofancy · 2026 年 12 月 · 约 50 分钟读完 · <a href="https://github.com/stofancy/omp-dispatch-desk/blob/main/docs/%E4%BB%8E%E6%B3%A8%E6%84%8F%E5%8A%9B%E8%8A%82%E6%B5%81%E5%88%B0%E4%BF%A1%E6%81%AF%E6%B5%81%E4%BF%9D%E7%9C%9F.md" rel="noopener">在 GitHub 上看 Markdown 原文</a></p>
+    </header>
+    <article class="post">
+<p>三周前，我们在<a href="./article.html">《注意力稀缺下的 harness 调度》</a>里提出一个判断：单人同时推进几件事时，瓶颈在人的注意力；解法是在终端编码 agent 宿主（harness，即包在大模型外面管理会话、工具与子代理的程序）oh-my-pi（omp）上写一个调度台插件，让一个主会话替人收发外部消息、分派各任务的长期负责 agent，并用独立审查和行数上限控制打扰。这套做法跑通了最初的工作流，随后二十天合入 33 个 PR，插件核心代码从 2,157 行涨到 6,044 行，还长出了 3,115 行的本地 Web 看板。连续高频使用暴露出一批第一阶段没预料到的结构故障：单日抽样的 43 条外部事件里有 39 条（90.7%）绕过分拣直冲主会话；一项没有明确停止边界的功能在 84 分钟里连跑 10 轮审查仍不收敛；为了防模型传话走样而层层追加的 Markdown 文本块解析和正则拦截，又引发了误拒重试、上屏截断与早期版本中的拍板断链。</p>
+<p>复盘这批故障可以得出一个更底层的判断：注意力损耗只是表象，跨层异步委托中的信息失真、路由错位与上屏不可读才是根源。当所有外部输入、状态同步和拍板指令都要挤过主会话这一个大模型节点做自然语言转述时，或者当交回给人的结论塞满内部代号、必须打开文件才能看懂时，压缩输出带宽只会迫使人花双倍精力去核实和纠偏。</p>
+<p>第二阶段将核心问题重新定义为多任务异步委托下的信息路由、原文保真与上屏可读，坚持做减法，围绕四个架构决定收敛系统：在全量入站分拣基座上拆开“后台唤醒负责 agent 干活”与“打断人拍板”两条通路，面板与编号短答优先沿用本会话原生 <code>write agent://</code> 直送，配合逐事件送达收据；契约与提问全面迁入工具的 JSON Schema 和持久任务卡，废除用正则表达式抠自由文本的脆弱协议；砍掉插件级多轮审查状态机且不另起任何独立 reviewer，改用绑定产物版本的轻量程序门禁与负责 agent 按验收条件逐项自核并附证据；终端对话流与 <code>Alt+J</code> 待定面板先做到不打开文件就能看懂并原地拍板，其余多端写能力暂列「待观察」不提前叠层。本文记录这一转向的事实依据、备选方案取舍、各子系统边界条件及三批演进路线。所有来自真实工作的数据均已做匿名化处理。</p>
+<h2 id="s-1"><a class="anchor" href="#s-1" aria-hidden="true" tabindex="-1">#</a>1. 三周实测暴露的真问题：注意力损耗是信息流失真的症状</h2>
+<h3 id="s-1-1"><a class="anchor" href="#s-1-1" aria-hidden="true" tabindex="-1">#</a>1.1 代码涨了近三倍，机制本身开始制造摩擦</h3>
+<p>第一阶段结束时（2026 年 11 月 20 日，提交 <code>fa4e486</code>），调度台还是一个很薄的扩展。随后二十天里，为了堵住实际使用中冒出的传话走样、外部消息漏拦、状态看不全和外发抢跑，仓库连续合入 33 个 PR（<code>165a414</code>），并在 12 月 10 日开出尝试做减法的 4 个在途 PR（<code>#34</code>–<code>#37</code>，经多轮修复后最新提交分别为 <code>3ee1230</code>、<code>6d11604</code>、<code>d5bccbd</code>、<code>0ba0ab0</code>）。初版、主线与减法初版三个时间点的规模变化如下表所示（行数按仓库文件换行符统计，提示词按非空白字符与汉字分别统计；<code>#37</code> 补齐原生决定直送与版本校验后的最新提交 <code>0ba0ab0</code> 插件核心为 5,863 行，仍低于主线）：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr><th>模块与指标</th><th>11 月 20 日初版（<code>fa4e486</code>）</th><th>12 月 10 日主线（<code>165a414</code>）</th><th>12 月 10 日减法初版（<code>4b0ff42</code>）</th></tr>
+</thead>
+<tbody>
+<tr><td>插件核心 <code>src/*.ts</code>（非测试行数）</td><td>2,157</td><td>6,044</td><td>5,792</td></tr>
+<tr><td>消息源与分拣 <code>sources/</code>（含测试行数）</td><td>776</td><td>2,237</td><td>2,390</td></tr>
+<tr><td>本地看板 <code>scripts/board*</code>（不含第三方库行数）</td><td>0</td><td>3,115</td><td>3,093</td></tr>
+<tr><td>规则提示词 <code>prompts/*.md</code>（非空白字符 / 汉字）</td><td>7,919 / 5,495</td><td>12,652 / 8,705</td><td>10,172 / 6,838</td></tr>
+<tr><td>全仓自动化测试用例数（<code>*.test.ts</code>）</td><td>65</td><td>281</td><td>279</td></tr>
+</tbody>
+</table></div>
+<p>把主线合并的 33 个 PR 连同 4 个在途 PR 按交付主题归类，能直接看出这二十天的精力花在了哪里：外部输入源与分拣降噪占 12 个，Web 看板与开销归因占 11 个，任务账本、交接契约与待定面板（即记录立项与进展的事件账本、主会话派活约束，以及收拢需人工拍板事项的交互列表）占 8 个，PR 合并闸门占 2 个，外部原厂子代理（Claude Code、Codex、AGY）、CI 检查、调研与减法重构各占 1 到 2 个。</p>
+<p>本机演进前段的事件账本样本（942 条有效记录，覆盖 20 个实际任务、51 个去重事项——在调度台里，一个“任务”对应一条独立工作线及其专属负责 agent，订阅、提问与最终关单都挂在任务上；“事项”是该任务下拆分出的具体执行步骤）同样反映出运行摩擦：负责 agent 交回了结果却漏调工具记账的 <code>unrecorded</code> 事件出现 78 次，超过了独立审查记录（67 次）和登记提问（57 次）；57 个登记给人的提问里，有 18 个（31.6%）最终由模型侧撤回或随纠正结案联动关闭。代码和规则越叠越厚，单靠“补一条规则或加一道文本拦截”已经压不住系统内部的协调损耗。</p>
+<h3 id="s-1-2"><a class="anchor" href="#s-1-2" aria-hidden="true" tabindex="-1">#</a>1.2 五个真实故障现场</h3>
+<p>第一个现场是入站旁路淹没了控制面。早期的分拣器只管团队大频道里不紧急且没绑任务的消息；私信、频道点名、挂了任务的讨论串和代码评审投票一律走快路径直达主会话。单日 43 条外部事件里，有 39 条（90.7%）走这条旁路直接唤醒主会话，其中包含大量群聊日常寒暄、会议通知和单张赞成票。在途分支 <code>#35</code> 把全部消息先收进 <code>inbox/raw</code> 缓冲 120 秒再统一分拣，回放当天剔除投票后的 37 条真实消息：17 条直接丢弃，12 条静默记入任务，只有 8 条需要唤醒。初版实现仍暴露出三处边界缺陷：下游 <code>tiers.ts</code> 队列对分拣后重新写入的消息二次扣押最多 30 分钟（合计滞留 32 到 33 分钟），模型前用死正则无语境丢弃“没问题”“没意见”会误吞审批串里的真实放行，<code>liveWatch</code> 用子串匹配可能误撤父频道或短编号 PR。<code>#35</code> 后续提交（<code>2a7a4ec</code>、<code>6d11604</code>）已分别修掉这三处缺陷，当前剩余的架构缺口是三态输出（<code>drop / task / wake</code>）尚未把“后台唤醒负责 agent 干活”与“打断人拍板”拆开。</p>
+<p>第二个现场是缺乏边界契约时的 10 轮审查死循环。12 月 4 日合入的交接改造（<code>#26</code>）已经做到让主会话、负责 agent 和审查者共用同一张任务卡，由程序原样转交失败发现、原样贴出汇报前 12 行（12 月 9 日当天正常贴出 18 条汇报）。同一天下午，一项关于“外发回执自动对账”的事项却在 84 分钟里（13:32 至 14:56）用 Claude Opus 5.5 连续跑了 10 轮审查仍未收敛，账本记下 7 条失败记录（另有 1 次因审查者命名不合规范被工具拒收，次日修复提交还出现了第 11 轮审查）。复盘确认信息转交没有走样，病根在于这项辅助功能开工时没有约定“对账做到哪一步算合格”，而审查提示词要求“搜同类、试着找出不成立的地方”。前 7 轮里审查者每轮试出一种新的 bash 命令拼接写法，负责 agent 就跟着补一层解析；主会话直到第 8 轮后才第一次定下合同，随后在 14:50 和 14:56 又连改两次合同，到了第 10 轮，审查者仍把 4 条“只报不拦”的提示类边缘情形判为阻断。本机五方同口径实测（用 Hermes、OpenClaw、Paperclip、Multica 与调度台跑同一组 6 张标准小任务卡，统计从派发到关单的完整会话与模型请求数，见 <code>docs/research/omp-hands-on.md</code>）也印证了这套机制的固定税：一张正常通过的小卡至少要拉起 3 段会话进程（执行、主会话派审、审查子代理），消耗 16 到 20 次模型调用。</p>
+<p>第三个现场是用正则表达式抠自然语言文本充当协议带来的误拒税。为了让待定卡片不依赖会话上下文就能读懂，主线（<code>#31</code>）规定负责 agent 必须在 Markdown 汇报文件的前 20 个非空行手写一套固定语法块（<code>要你定：</code>、<code>- 选项 → 后果</code>、<code>推荐：</code>），由程序用正则解析并计算块哈希；<code>#36</code> 初版为防止块里出现正文才定义的内部编号（如 <code>M1</code>），加了一条匹配“一到两个大写字母加一到三位数字”的硬拒收正则，结果把 <code>S3</code>、<code>EC2</code>、<code>P0</code>、<code>P99</code>、<code>L7</code>、<code>V8</code> 等日常工程词全部封杀（<code>87fd977</code> 已改为只拦明确的正文指针、放行自解释术语）；<code>#37</code> 早期版本砍掉审查者后，在 <code>tool_call</code> 钩子里用正则同时拦截主会话发往负责 agent 的每一次 <code>task</code> 和 <code>write</code> 调用，漏写三行契约就拒收。即便 <code>d48c68b</code> 已将拦截范围收窄到仅拦 <code>task</code> 首次派活（放行日常 <code>write</code>），注册 <code>tool_call</code> 本身依然会关闭 omp 对批量子代理的预启动优化，且用正则解析手写文本块和行头字段本质上仍是脆弱协议。</p>
+<p>第四个现场是冷恢复掉档与早期版本中的唤醒断链。12 月 9 日重启会话后，4 个负责 agent 被唤醒续跑时，因宿主按默认 <code>task</code> 角色重新解析模型，静默从派出时的 Opus 掉到 Sonnet 5.5 跑了 599 次请求（<code>#34</code> 已在 <code>3df45b1</code> 修复派出模型恢复，并在 <code>db0ad8e</code> 补齐保留会话内主动切换的模型）。而在减法分支 <code>#37</code> 的早期提交（<code>f4df2d9</code>）里，为了不让主会话在中间复述，代码直接删掉了用户在 <code>Alt+J</code> 待定面板拍板后通知主会话的 <code>tellMain</code> 回调，导致停驻等决定的负责 agent 醒不过来。后续提交（<code>d48c68b</code>–<code>0ba0ab0</code>）已经改用本会话 OMP 原生 <code>write agent://</code> 绕过主会话模型直送决定，并补齐了未送达持久挂任务卡、汇报变更拒收和飞书纯编号短答直复；当前仍待补齐的是持久会话冷重启（<code>omp -c</code>）下的原生直投实测，以及重启后的逐事件送达收据语义。</p>
+<p>第五个现场是汇报上屏不可读与窄屏截断。即便汇报原文没有被主会话改写，早期终端折叠汇报行也会被 <code>clipTo</code> 按屏幕列宽一刀截断后半句；分屏窄终端里左栏挤压右栏正文；发件箱在右栏顶部堆砌十多行“选项 1 放行 → 按这一版终稿发出”的固定套话，把真正要审的终稿正文挤出首屏；而三千多行的 Web 看板只读不写，看完长文仍要复制编号回终端粘贴。<code>#36</code> 后续提交（<code>87fd977</code>、<code>d5bccbd</code>）已修通终端内的核心可读性问题（结论段折行、52 列单栏自适应、顶栏全屏恢复可点击且窄屏保留新回复提示、发件箱目标后直出终稿正文），接下来需要把“不打开文件就能看懂并拍板”固化为每一批改造的硬验收线。</p>
+<h3 id="s-1-3"><a class="anchor" href="#s-1-3" aria-hidden="true" tabindex="-1">#</a>1.3 节流思维的盲区：压低带宽救不了有损传话</h3>
+<p>第一阶段把问题定义为“人的注意力稀缺”，设计重心自然落在“节流”上：限制主会话回复不超过 15 行、被叫醒回合不超过 5 行、每次最多问 3 件事、把执行细节挡在主会话外面。这些手段挡住了早期的长篇大论，却保留了一个致命拓扑——主会话仍然是所有外部输入、跨任务协调、子代理交回和用户拍板的唯一必经节点。</p>
+<p>学术界和工业界过去一年半的实证研究，从三个角度揭示了这种星型传话拓扑的上限：</p>
+<ul>
+<li><strong>转述必然丢失行动背后的隐含决定</strong>。Cognition 的 Walden Yan 在《Don't Build Multi-Agents》（2025 年 6 月）中指出，拆解任务前的澄清、工具返回与中间动作都携带隐含决定；只靠上游给下游转述一段任务简报，下游看不到前序轨迹与完整上下文，做出的局部合理选择合在一起就会互相冲突。Anthropic 在同月发表的多代理研究系统总结里直接将协调器的逐层汇总称为传话筒效应（game of telephone），他们的工程解法是让子代理把产物直接写入外部文件系统持久化，只把轻量引用交回协调器，同时测出多代理系统的总 Token 消耗约为普通单会话聊天的 15 倍。</li>
+<li><strong>多代理失败的大头出在契约规格与跨代理失配</strong>。UC Berkeley 等机构在 NeurIPS 2025 发表的 MAST 研究（Cemri 等，基于 7 个多代理框架的 1,642 条标注轨迹，标注一致性 $\kappa = 0.88$）将失败归纳为三大类：系统设计与规格问题占 44.2%（其中未识别终止条件占 12.4%、重复步骤占 15.7%、未遵守任务规格占 11.8%），跨代理失配占 32.3%（推理与行动不一致占 13.2%、应澄清未澄清占 6.8%），任务验证缺陷占 23.5%（验证错误占 9.1%、缺少或未完成验证占 8.2%）。当契约边界和终止条件本身含糊时，增加代理层数只会放大失配。</li>
+<li><strong>强制所有事件经过路由模型会显著推高开销</strong>。DeepSeek Harness 团队在 Super-agent 原型的合成基准实验（每组 5 次运行，每次约 300 条外部消息、20 个工作请求）中做过一组消融对比：去掉“已订阅线程直投执行者”的快路径、强制每条后续消息都经过路由层模型判断后，任务完成时间几乎没变，但路由层决策次数增加约 30%，缓存读取量（cache read）从 23.23M 涨到 31.77M，增长约 37%。</li>
+</ul>
+<p>当中间传话既丢信息又烧预算时，单靠限制主会话“少说几行”解决不了问题。输出压得越短，被掩盖的前提缺口和证据偏差就越多，最终还是会变成用户的追问和返工。</p>
+<h2 id="s-2"><a class="anchor" href="#s-2" aria-hidden="true" tabindex="-1">#</a>2. 第一性原理重定问题：三条物理约束与三个职责环节</h2>
+<h3 id="s-2-1"><a class="anchor" href="#s-2-1" aria-hidden="true" tabindex="-1">#</a>2.1 三条绕不开的物理约束</h3>
+<p>单人驱动多个异步编码与事务 agent 的系统受制于三条硬约束：</p>
+<ol>
+<li><strong>人的决策带宽是串行且易疲劳的，只能消费在不可逆的价值判断上</strong>。定目标、做业务取舍、批准对外表态必须由人拍板；日常进度播报、频繁的低风险权限弹窗则会迅速耗尽人的警觉。Anthropic 在 1,053 人参与的受控实验中测量过审批疲劳（见仓库调研 <code>docs/research/longrunning.md</code>）：常规工具权限提示的通过率高达 93% 到 97%，单条权限被拒仅 3%（而前置计划审批被拒率达 39%）；当实验在流程中插入明显危险的命令时，人工只拦下了 13.6%，且拦截率从早期的约 17% 跌到 50 次提示后的约 5%，同期自动分类门禁则拦下了 89%。高频低价值的打断既省不下注意力，也守不住安全。</li>
+<li><strong>每一次跨大模型的自然语言转述，都会同时支付语义失真与唤醒成本</strong>。主会话不持有代码工作树和外部讨论串的一手现场。让主会话把用户的原话改写成派活简报、把外部消息概括后再喂给负责 agent、或者把负责 agent 的报告改写成摘要给用户看，每一跳都在做有损压缩，还要额外跑一轮带几千字符上下文的模型推理。</li>
+<li><strong>程序擅长确定性的结构校验与状态路由，模型擅长给定边界内的语义推理，两者的交界处必须使用类型化数据结构</strong>。工具调用的 JSON Schema 天生服务于机器校验；Markdown 文档天生服务于人的阅读。在自由文本里发明自定义标记再拿正则表达式去抠字段，违背了这一分工。</li>
+</ol>
+<h3 id="s-2-2"><a class="anchor" href="#s-2-2" aria-hidden="true" tabindex="-1">#</a>2.2 拆解三个职责分明的环节</h3>
+<p>基于上述约束，第二阶段要解决的核心问题定义为：<strong>在单人并发推进多条异步工作线时，以最小人工打断把外部信号、人的意图与执行产物路由到目标节点，在已分流的跨节点传递中保持原文零转述失真，并保证交回给人的东西不打开文件就能看懂、能据此做决定，最终收敛到可验证的交付。</strong></p>
+<p>把读者和上屏可读明确写进问题定义很关键：如果只盯着“路由”和“零转述”，就会漏掉另一个真实高频现场——汇报确实原样转回来了，但开头塞满内部代号、正文指针，或者折叠行被窄屏腰斩，人展开之后依然看不懂、做不了决定。只有路由保真与上屏自足同时成立，人才能省下翻查和追问的精力。</p>
+<p>围绕同一份持久化任务账本，整个系统拆解为三个职责分明的环节：</p>
+<ul>
+<li><strong>信号路由（Signal Routing）</strong>：依据账本中的盯办订阅判定新信号归哪条工作线，拆开“后台唤醒负责 agent 干活”与“打断人拍板”两条通路，并以逐事件收据保证送达不丢不重。</li>
+<li><strong>契约真源与上屏可读（Contract Truth &amp; Readable Delivery）</strong>：在账本与任务目录中持久化目标、交付物、验收条件、用户已拍板决定和产物版本哈希，向所有执行节点和终端界面提供同一份原文，确保交回给人的结论段与待定卡不打开文件即可看懂并拍板。</li>
+<li><strong>程序门禁与按契约自核（Objective Gates &amp; Contract Self-Check）</strong>：对照账本中的契约与产物哈希，用轻量确定性程序门禁挡住未合 PR、红灯检查和改稿后发件；测试覆盖不到的语义，由负责 agent 按验收条件逐项核对并附证据，不再另起 reviewer。</li>
+</ul>
+<figure class="diagram" id="fig-1"><pre class="mermaid-src" hidden>flowchart TB
+    subgraph IN[&quot;外部信号与全量分拣（#35 基座）&quot;]
+        direction LR
+        FEED[&quot;Slack · 飞书 · PR · 提醒&quot;] --&gt; RAW[(&quot;inbox/raw&lt;br/&gt;2 分钟对话聚合&quot;)]
+        RAW --&gt; TRI{&quot;分拣器&lt;br/&gt;归属 × 动作&quot;}
+    end
+
+    TRI -- &quot;drop（噪音）&quot; --&gt; TLOG[(&quot;triage.jsonl&quot;)]
+    TRI -- &quot;note（纯背景）&quot; --&gt; TINBOX[(&quot;lines/任务/inbox.jsonl&lt;br/&gt;下次醒来读，不唤醒&quot;)]
+    TRI -- &quot;act（推进执行，不打扰人）&quot; --&gt; ROUTE[&quot;后台路由&lt;br/&gt;过渡 RELAY / 上游直投原语&quot;]
+    TRI -- &quot;ask_user（需人拍板或新立项）&quot; --&gt; MAIN[&quot;主会话（极薄控制面）&lt;br/&gt;立项 · 跨线统筹 · 异常处理&quot;]
+
+    subgraph TRUTH[&quot;单一结构化真源（events.jsonl + 任务持久目录）&quot;]
+        CARD[&quot;结构化任务卡 &amp; 待定对象&lt;br/&gt;目标 · 交付物 · 验收条件 · 决定原文 · 逐事件收据&quot;]
+    end
+
+    ROUTE --&gt; OWNER[&quot;任务负责 agent&lt;br/&gt;隔离 worktree 执行 · 按验收条件逐项自核&quot;]
+    MAIN -- &quot;立项写入结构化契约&quot; --&gt; CARD
+    CARD -. &quot;每次请求原样注入&quot; .-&gt; OWNER
+    OWNER -- &quot;结构化登记提问/发件 + 纯正文汇报&quot; --&gt; CARD
+    OWNER -- &quot;关单前校验&quot; --&gt; GATE{&quot;轻量程序门禁&lt;br/&gt;PR 合并 · 提审检查 · 终稿哈希&quot;}
+    GATE -- &quot;通过&quot; --&gt; DONE([&quot;交付完成&quot;])
+
+    subgraph UI[&quot;终端原地闭环（不打开文件即可看懂拍板）&quot;]
+        direction LR
+        PANEL[&quot;终端结论行 · Alt+J 面板 · 编号短答&lt;br/&gt;只读看板精读长文 · 飞书编号短答&quot;]
+    end
+
+    CARD &lt;--&gt;|&quot;读取待定 · 版本校验写回决定&quot;| PANEL
+    PANEL -- &quot;本会话原生 write agent:// 直送（绕过主会话模型）&quot; --&gt; OWNER
+</pre><div class="diagram-view" role="img" aria-label="图 1"><p class="diagram-wait">图 1 加载中…</p></div><figcaption><span>图 1</span><button type="button" class="zoom" aria-label="放大图 1">放大</button></figcaption></figure>
+<p>图 1：第二阶段目标拓扑。控制面（主会话）退居立项与跨线异常处理；面板与编号短答经本会话原生 <code>write agent://</code> 绕过主会话模型直达负责 agent，后台 <code>act</code> 外部推进信号经逐事件收据路由，交回结果以终端上屏可读为核心验收线。</p>
+<h3 id="s-2-3"><a class="anchor" href="#s-2-3" aria-hidden="true" tabindex="-1">#</a>2.3 调度台不做什么：坚持减法，砍掉重复层与中间改写</h3>
+<p>OpenClaw 在 <code>2026.9.7</code>（PR <code>#159179</code>）正式退役了内置的通用任务账本 Tasks 与 TaskFlow，官方给出的理由值得警醒：定时任务、子代理、ACP 会话各自已经持有真实的运行与完成状态，通用账本重复记录执行态，最终导致回执、卡状态与实际进程频繁分叉（社区基于它搭建的多级编排层曾出现任务已回奏完成却未进终态，605 秒后被巡检重新派发一轮的事故，见 <code>docs/research/openclaw-practice-products.md</code>）。同期多位长期运行多 agent 框架的开发者也在一两个月后把四五个固定职能角色归档合并，砍掉高频轮询心跳，回归“极简协调器 + 按任务隔离子代理 + 确定性脚本”（见 <code>docs/research/openclaw-practice-users.md</code> 与 <code>hermes-practice-users.md</code>）。</p>
+<p>吸收这些教训，每个机制上线前都过一道减法问题——**“去掉它，我会不会少拿到一个必要的答案？”**据此划出三条清晰边界：</p>
+<ul>
+<li><strong>任务表只存跨会话的契约义务、人类决议与送达收据，不重复存储运行态细节</strong>。目标、交付物、验收条件、盯办订阅、已拍板决定、正式产出引用与逐事件送达收据归 <code>events.jsonl</code>；子代理此刻在跑哪条命令归 omp 的 Agent Hub，PR 的实时评审票数与 CI 灯号归代码平台与 <code>state/pr.json</code> 缓存。</li>
+<li><strong>取消一切要求中间模型“复述”“改写”或二次评审的环节</strong>。前期尝试过的开工前复述交回、独立审查者（<code>*Review</code> 代理与内部另起 reviewer）、主会话压缩汇报正文、纠正时强制附带规则提议提问、以及用正则解析 bash 输出做外发回执自动对账，在第二阶段全部移除。</li>
+<li><strong>不为设想中的场景提前叠新界面或复杂状态机</strong>。Web 看板写接口、3 秒撤销手势、<code>b</code> 键跳转与飞书全量简报全部移入「待观察」，等前三批稳定跑过真实日常后再按实际痛点决定是否单独立项。</li>
+</ul>
+<h2 id="s-3"><a class="anchor" href="#s-3" aria-hidden="true" tabindex="-1">#</a>3. 信号路由：拆开“唤醒 Agent 干活”与“打断人拍板”</h2>
+<h3 id="s-3-1"><a class="anchor" href="#s-3-1" aria-hidden="true" tabindex="-1">#</a>3.1 在 <code>#35</code> 全量分拣基座上拆开 <code>act</code> 与 <code>ask_user</code></h3>
+<p>在途分支 <code>#35</code>（<code>7ceabbf</code>–<code>6d11604</code>）已经完成了外部输入最关键的减法收口：把所有外部消息统一收进 <code>inbox/raw</code> 缓冲 120 秒，由 <code>triage_poll.py</code> 每 60 秒批量分拣为 <code>drop</code>（丢弃）、<code>task</code>（记入任务不叫醒）或 <code>wake</code>（叫醒主会话）。</p>
+<p>这套基座值得完整保留，但三态模型把“归属哪条线”和“谁需要动”压在了一个维度上。在真实研发协作里，大量外部消息属于**“人类此刻完全不必看，但负责 agent 应当立刻在后台动手处理”**的推进信号：同事在盯办的讨论串里补发了报错日志、评审者在 PR 上留了修改意见、或者此前卡在“等别人确认”的事项收到了对方一句“没问题，按这版合吧”。按三态模型判成 <code>task</code>，负责 agent 躺着不醒；判成 <code>wake</code>，又会把主会话叫醒并在用户终端刷屏，退回拿人当传声筒的老路。</p>
+<p>这也是 2025 至 2026 年主流异步编码 agent 共同收敛的方向。Cursor 在 2026 年 8 月上线的 Cloud Agents Subscriptions 让后台 agent 自动订阅自己创建的 PR，收到 CI 失败或评审评论时直接唤醒原任务 agent 修复，不经总管会话打扰开发者；Linear Agents 则在协议层显式区分后台自治运行与需要人类介入的 <code>elicitation</code>（<code>awaitingInput</code>）状态。</p>
+<p>第二阶段不重造分拣框架，只在 <code>#35</code> 现有 <code>triage_poll.py</code> 上把 <code>wake</code> 一分为二，形成轻量的二维四态输出（<code>note</code> 即 <code>#35</code> 原有的 <code>task</code> 静默留档）：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr><th>分拣状态</th><th>归属</th><th>谁需要动</th><th>系统动作</th><th>典型场景</th></tr>
+</thead>
+<tbody>
+<tr><td><code>drop</code></td><td>无</td><td>无人</td><td>只记 <code>state/triage.jsonl</code> 备查</td><td>群聊寒暄、团建通知、无关 PR 讨论、正在实时对话中的纯礼貌附和</td></tr>
+<tr><td><code>note</code></td><td>已知任务 <code>T</code></td><td>无人（留档）</td><td>追加至 <code>lines/&lt;T&gt;/inbox.jsonl</code>，负责 agent 下次醒来在任务卡读取</td><td>同事同步已知进展、不改变计划的背景补充</td></tr>
+<tr><td><code>act</code></td><td>已知任务 <code>T</code></td><td><strong>负责 agent 后台执行</strong></td><td>落盘 <code>lines/&lt;T&gt;/inbox.jsonl</code> 并记入账本待送达事件，后台唤醒 <code>T</code> 的负责 agent，<strong>不打扰用户</strong></td><td>同事补发日志、PR 收到修改意见或凑齐可合并条件、等待中的审批收到肯定答复</td></tr>
+<tr><td><code>ask_user</code></td><td>已知任务 <code>T</code>、多任务冲突或未归属 <code>?</code></td><td><strong>主会话 / 用户</strong></td><td>送入主会话研判立项，或直接生成待定事项推上用户面板</td><td>点名要求用户本人表态的提问、同一链接命中多个进行中任务、缓冲期内原任务已关闭、新需求立项</td></tr>
+</tbody>
+</table></div>
+<figure class="diagram" id="fig-2"><pre class="mermaid-src" hidden>flowchart LR
+    EV[&quot;外部事件&lt;br/&gt;（inbox/raw 2 分钟聚合）&quot;] --&gt; DET{&quot;确定性规则直判？&quot;}
+    DET -- &quot;到期提醒&quot; --&gt; ASK[&quot;ask_user&lt;br/&gt;唤醒主会话 / 上待定面板&quot;]
+    DET -- &quot;已盯办 PR 可合并 / 要求修改 / 已合并&quot; --&gt; ACT[&quot;act&lt;br/&gt;后台唤醒任务负责 agent&quot;]
+    DET -- &quot;其余消息&quot; --&gt; LLM{&quot;轻量模型分拣&lt;br/&gt;（带对话上下文与任务清单）&quot;}
+    LLM -- &quot;无关噪音&quot; --&gt; DROP[&quot;drop&lt;br/&gt;仅写 triage.jsonl&quot;]
+    LLM -- &quot;纯背景留档&quot; --&gt; NOTE[&quot;note&lt;br/&gt;写 lines/任务/inbox.jsonl&quot;]
+    LLM -- &quot;推进已知任务 / 解除等待&quot; --&gt; ACT
+    LLM -- &quot;需人拍板 / 新线索立项 / 调用失败&quot; --&gt; ASK
+</pre><div class="diagram-view" role="img" aria-label="图 2"><p class="diagram-wait">图 2 加载中…</p></div><figcaption><span>图 2</span><button type="button" class="zoom" aria-label="放大图 2">放大</button></figcaption></figure>
+<p>图 2：入站信号四态路由。沿用 <code>#35</code> 的聚合与批量分拣管线，只把原来的 <code>wake</code> 细分为后台推进 <code>act</code> 与人工介入 <code>ask_user</code>，调用失败时回退到 <code>ask_user</code> 保证不丢消息。</p>
+<h3 id="s-3-2"><a class="anchor" href="#s-3-2" aria-hidden="true" tabindex="-1">#</a>3.2 <code>#35</code> 已修复的收口项与剩余边界</h3>
+<p>在进入四态拆分之前，<code>#35</code> 的两轮修复（<code>2a7a4ec</code>、<code>6d11604</code>）已经清掉了初版最突出的三处数据面故障：</p>
+<ul>
+<li><strong>消除分拣后的 <code>tiers.ts</code> 二次扣押（<code>6d11604</code>）</strong>：分拣器已判出需要唤醒的事件（带 <code>triage</code> 理由）在 <code>src/tiers.ts</code> 直接归为 <code>high</code> 档立即投递，彻底消除原先最长 30 分钟的二次滞留。</li>
+<li><strong>保留任务语境里的短确认（<code>2a7a4ec</code>）</strong>：不再把带任务语境的“没问题”“没意见”“好的”在送模型前用正则一刀切丢弃，由模型结合讨论串首帖、<code>operator_said</code> 与任务状态判断是闲聊致谢还是业务放行。</li>
+<li><strong>精确比对盯办回收链接（<code>6d11604</code>）</strong>：<code>liveWatch</code> 改用整条链接集合精确比对，杜绝 <code>String.includes()</code> 子串匹配把父级 Slack 频道或短编号 PR（如 <code>pull/3</code> 被 <code>pull/30</code> 命中）静默撤掉。</li>
+</ul>
+<p>第二阶段在输入管道上只剩两处轻量收尾：拆出 <code>act</code> 后，已走全量分拣的事件一律不再经过 <code>tiers.ts</code> 队列等待（每条消息按 <code>inbox/raw</code> 写入时间满 120 秒出队，常规端到端延迟收敛至 2 到 3.5 分钟，仅未开分拣的裸跑模式保留 60 秒防抖）；若 120 秒聚合窗口内原任务已关闭，或同一条消息等强度命中多个进行中任务，<code>act</code> 自动降级为 <code>ask_user</code> 交主会话裁决，避免误唤醒已结案或错误的负责 agent。</p>
+<h3 id="s-3-3"><a class="anchor" href="#s-3-3" aria-hidden="true" tabindex="-1">#</a>3.3 保留原生直送，明确 <code>[RELAY]</code> 只是过渡办法</h3>
+<p>把用户拍板结果和外部 <code>act</code> 推进事件送到负责 agent，绕不开宿主 omp 的扩展能力边界。回顾 <code>#37</code> 在 12 月 10 日的演进，可以清楚区分早期断链与当前已跑通的方案：</p>
+<ul>
+<li><strong>早期断链（<code>f4df2d9</code> / <code>4b0ff42</code>）</strong>：为了消除主会话复述，直接删掉了面板拍板后的 <code>tellMain</code> 通知，导致停驻等决定的负责 agent 永远醒不过来。</li>
+<li><strong>当前原生直送实现（<code>d48c68b</code>–<code>0ba0ab0</code>）</strong>：面板拍板、终端纯编号短答与飞书纯编号短答在原子记账后，直接通过本会话的 <code>pi.pi.AgentRegistry.global()</code> 拿到当前活跃主会话的原生 <code>write</code> 工具，执行 <code>write agent://&lt;owner&gt;</code> 把决定原样交给负责 agent，<strong>完全绕过主会话模型轮</strong>。同时，<code>0ba0ab0</code> 补齐了四项关键收口：终端纯编号短答不提前认领收件箱也不启动主会话回合；飞书纯编号短答由程序直接回复确认结果而不进主会话跑一轮模型；原生 <code>write</code> 失败时在 <code>events.jsonl</code> 持久化记一条 <code>undelivered</code> 事件并持续显示在负责 agent 的 <code>&lt;task-card&gt;</code> 上（直到负责 agent 自己记账才清除）；面板提交前核对渲染时看到的汇报哈希，汇报已改则拒绝记账并刷新提示。</li>
+</ul>
+<p>基于这一现状，第二阶段确立三条明确的路由演进原则：</p>
+<ol>
+<li><strong>优先保留并验收本会话原生 <code>write agent://</code> 直送</strong>：面板与编号短答不走主会话模型回合，绝不把 <code>[RELAY]</code> 当成面板拍板的必经路径。第一批合入后的首要实测项是<strong>持久会话冷重启（<code>omp -c</code> 续会话）</strong>——核验休眠在磁盘上的负责 agent 在冷重启后，经原生 <code>write agent://</code> 能否稳定唤醒并维持原有模型。</li>
+<li><strong>明确 <code>[RELAY]</code> 静默路由帧只是过渡办法</strong>：原生直送目前依赖当前活跃主会话实例且仅接入了拍板入口。对于后台 <code>tick</code> 触发的外部 <code>act</code> 推进事件，或者冷重启实测中原生 <code>write</code> 无法命中休眠子代理的兜底场景，才临时启用基于账本的 <code>[RELAY]</code> 静默路由帧（注入 <code>customType: &quot;dispatch-desk-relay&quot;</code>，约束主会话只调用一次 <code>write agent://&lt;owner&gt;</code> 原样转交、不改写且不向用户播报）。这里必须直白点出它的代价：<strong>每一次 <code>[RELAY]</code> 仍会占用主会话一个模型回合，本质上仍是经主会话中转（只是禁止改写和刷屏）</strong>。它仅用于尚未被原生直投覆盖的入口，不作为终态架构。</li>
+<li><strong>以 OMP 上游公开直投原语为目标架构前提</strong>：向 omp 上游提议在扩展上下文公开 <code>sendAgentMessage(agentId, content, { triggerTurn: true })</code>。该公开接口落地后，插件不再需要通过内部 <code>AgentRegistry</code> 借用 <code>write</code> 工具，后台 <code>act</code> 推进与冷重启补投也全部迁入原生直投，<code>[RELAY]</code> 正式退场。在 §7.1 第二批验收中，将直接统计<strong>主会话因为路由多出来的回合数</strong>来度量这一过渡开销。</li>
+</ol>
+<figure class="diagram" id="fig-3"><pre class="mermaid-src" hidden>sequenceDiagram
+    actor U as 用户
+    participant P as Alt+J 面板 / 编号短答
+    participant E as 账本 events.jsonl
+    participant X as 调度台插件
+    participant M as 主会话（仅过渡兜底）
+    participant O as 任务负责 agent
+
+    U-&gt;&gt;P: 拍板选定选项或发送纯编号短答
+    P-&gt;&gt;E: 校验汇报哈希未变，写入 decision + ask_close + 待送达标记
+    P-&gt;&gt;X: 触发本会话原生直送（不启动主会话模型轮）
+    X-&gt;&gt;E: 落标「送达待核对」
+    X-&gt;&gt;O: 调用本会话原生 write agent://Owner 原样送达
+    alt 写入返回成功
+        X-&gt;&gt;E: 记该事件收据为「已收」
+    else 写入失败或结果未知
+        X-&gt;&gt;E: 保持「送达待核对」并留 undelivered 挂任务卡
+    end
+
+    Note over X,M: 过渡路径（仅用于原生直投尚未覆盖的后台 act 入口，待上游 sendAgentMessage 落地后移除）
+    X-&gt;&gt;E: 5 秒 tick 扫描未确认的后台 act 事件
+    X-&gt;&gt;M: 注入 [RELAY] 过渡路由帧（计入主会话路由额外回合数）
+    M-&gt;&gt;O: write agent://Owner 原样转交
+    X-&gt;&gt;E: 确认后记该事件收据为「已收」
+</pre><div class="diagram-view" role="img" aria-label="图 3"><p class="diagram-wait">图 3 加载中…</p></div><figcaption><span>图 3</span><button type="button" class="zoom" aria-label="放大图 3">放大</button></figcaption></figure>
+<p>图 3：原生直送主路径与过渡路由兜底。面板与编号短答已通过本会话原生 <code>write agent://</code> 绕过主会话模型；过渡 <code>[RELAY]</code> 仅服务于尚未覆盖的后台 <code>act</code> 入口，待 OMP 上游公开直投原语后移除。</p>
+<h3 id="s-3-4"><a class="anchor" href="#s-3-4" aria-hidden="true" tabindex="-1">#</a>3.4 逐事件送达收据与后台执行边界</h3>
+<p>无论走原生 <code>write agent://</code> 还是过渡 <code>[RELAY]</code>，仅靠单一“最新事件序号 vs <code>relayed</code> 游标”来判断重启补投，都会在两个常见异常下出错：</p>
+<ul>
+<li><strong>已写未记导致重启重复投递</strong>：负责 agent 已经收到 <code>write</code>，插件还没把 <code>relayed</code> 写进 <code>events.jsonl</code> 进程就退出了；重启后游标停在旧位置，盲目重发会把同一条决定或指令再投一遍。</li>
+<li><strong>按批只确认最新序号跳过更早未送达事件</strong>：同一任务连续产生事件 A 和事件 B，A 投递失败、B 投递成功，若只把单游标推进到 B 的序号，A 就被永久跳过。</li>
+</ul>
+<p>修正方法不需要另起复杂消息队列，只需在现有 <code>events.jsonl</code> 中按事件 ID 维护逐事件收据状态，区分三态：</p>
+<ul>
+<li><strong><code>待送达</code></strong>：决定或 <code>act</code> 事件已落账，尚未尝试投递。</li>
+<li><strong><code>送达待核对</code></strong>：发起 <code>write agent://</code> 之前先落标；若写入期间超时、抛错或进程在拿到返回前退出，重启后该事件停在 <code>送达待核对</code> 状态。此时<strong>严禁盲目重发</strong>，必须先只读核对负责 agent 会话日志或任务表是否已有对应受理或记账记录：确认已收到则直接补记 <code>已收</code>，确认未收到才补发。</li>
+<li><strong><code>已收</code></strong>：<code>write</code> 明确返回成功，或经只读核对确认负责人已受理记账。</li>
+</ul>
+<p>待投递集合只推进**连续已确认（<code>已收</code>）**的事件；只要更早的一条事件处于失败或 <code>送达待核对</code>，即便更晚的事件已标记 <code>已收</code>，也不能跳过前条，未确认事件继续留在对应任务的 <code>&lt;task-card&gt;</code>（复用 <code>#37</code> 已有的 <code>undelivered</code> 展示）和待核对清单里。第二批必须覆盖两条专项验收用例：</p>
+<ol>
+<li><strong>“已写/未记收据”冷重启</strong>：模拟 <code>write agent://</code> 已写入负责 agent 会话，但在落盘 <code>已收</code> 前进程退出并重启；验证重启后识别为 <code>送达待核对</code>，先核对负责人记录并补记 <code>已收</code>，不产生重复投递。</li>
+<li><strong>“前条失败/后条成功”乱序结果</strong>：同一任务连续产生事件 A 与事件 B，模拟 A 投递失败、B 投递成功；验证 B 标记 <code>已收</code> 的同时 A 仍保持未送达并留在任务卡中，不被 B 的序号抹平跳过。</li>
+</ol>
+<p>同时，后台 <code>act</code> 提前执行必须守住四条轻量硬边界：</p>
+<ul>
+<li><strong>外部输入永不扩权</strong>：<code>act</code> 正文包裹在不可信数据块内；后台唤醒回合默认只拥有只读查证、在任务专属 <code>git worktree</code> 改代码跑测试、更新任务表事项和起草终稿的权限。</li>
+<li><strong>远端副作用一律挂起待放行</strong>：对外发消息、推非白名单分支、合并 PR、改工单或操作生产环境，即使外部消息要求立即执行，也只能登记待定项等待用户放行。</li>
+<li><strong>幂等去重与连续唤醒上限</strong>：按来源事件 ID 去重；同一任务在无人工交互下连续自动 <code>act</code> 唤醒超过 3 次仍未收敛，自动升级为 <code>ask_user</code> 交人介入，防止外部机器人互触发循环。</li>
+<li><strong>静默不等于吞掉故障</strong>：接收程序断连、凭据失效、分拣超时或目标会话文件丢失时，必须在状态栏健康灯与固定区显式告警。</li>
+</ul>
+<h2 id="s-4"><a class="anchor" href="#s-4" aria-hidden="true" tabindex="-1">#</a>4. 契约与状态真源：结构归工具 Schema，正文归自由 Markdown</h2>
+<h3 id="s-4-1"><a class="anchor" href="#s-4-1" aria-hidden="true" tabindex="-1">#</a>4.1 废除自由文本正则协议</h3>
+<p>回顾第一阶段末期的几次返工，大量摩擦来自让模型在自然语言文本里按固定版式手写结构化字段，再用正则表达式去校验和提取。我们在三套曾被采用或演进中的方案之间做了同维度比较：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr><th>维度</th><th>方案 A：Markdown 头部语法块 + 正则抠取（<code>#31</code>/<code>#36</code> 做法）</th><th>方案 B：<code>tool_call</code> 拦截自由文本简报校验行头（<code>#37</code> 做法）</th><th>方案 C：工具 JSON Schema 承载结构 + Markdown 只写自由正文（第三批采用）</th></tr>
+</thead>
+<tbody>
+<tr><td>格式可靠性与重试税</td><td><code>#36</code>（<code>87fd977</code>）虽已放行 <code>S3</code>/<code>P0</code> 等术语，但模型漏空行或换箭头符号仍会解析失败并拒收</td><td><code>d48c68b</code> 虽已收窄到仅拦 <code>task</code> 首次派活（放行日常 <code>write</code>），但自由文本行头正则仍有漏写重来税</td><td>由模型原生工具调用 Schema 约束类型与必填项，一次成型率最高</td></tr>
+<tr><td>上下文持久性</td><td>绑在单份汇报文件上，块哈希与正文哈希容易失步</td><td>留在首次派活的聊天消息里，长会话压缩后契约直接丢失</td><td>写入 <code>events.jsonl</code> 并每次请求重建注入 <code>&lt;task-card&gt;</code>，不受会话历史压缩影响</td></tr>
+<tr><td>宿主性能影响</td><td>无额外钩子开销</td><td>只要注册 <code>tool_call</code> 就会关闭 omp 批量派生子代理的预启动优化</td><td>仅用既有工具定义与 <code>before_subagent_spawn</code>，完整保留子代理预启动</td></tr>
+<tr><td>人类阅读体验</td><td>汇报开头堆满机器解析用的死板字段</td><td>派活正文夹杂固定模板抬头</td><td>面板渲染干净的结构化选项，汇报文件保持自然流畅的结论与证据</td></tr>
+</tbody>
+</table></div>
+<p>外部实证同样支持彻底放弃方案 A 和方案 B。2026 年 10 月的一项跨模型研究（Verma，覆盖 9 种模型配置、3,997 次提示词格式约束生成）显示，在 681 次因包裹了 Markdown 代码围栏而解析失败的输出中，即便用脚本剥去围栏，也只有 48.0% 能通过完整字段校验，其余仍存在字段缺失或类型违规；而使用 API 原生 Schema 约束（如 OpenAI Structured Outputs）可将复杂结构合规率从不足 40% 提升至接近 100%。Anthropic 在长周期 agent 工程总结中也指出，把功能验收清单存入结构化 JSON 并限制可改字段，能大幅减少模型在多轮迭代中误删或篡改验收标准的现象。</p>
+<h3 id="s-4-2"><a class="anchor" href="#s-4-2" aria-hidden="true" tabindex="-1">#</a>4.2 立项契约结构化入表，由派生钩子守门</h3>
+<p>第三批删除 <code>#37</code> 临时引入的 <code>src/brief.ts</code> 及 <code>pi.on(&quot;tool_call&quot;)</code> 文本拦截，把任务契约放回它真正所属的实体——任务表：</p>
+<ul>
+<li><strong>立项必填结构化契约</strong>：在 <code>tasktable_task</code> 工具的 JSON 参数中，新建任务时强制要求填写 <code>goal</code>（含目的、读者与用户原话）、<code>deliverable</code>（具体交付物形态与位置）和 <code>done_when</code>（可核对的验收条件，如测试命令、产物路径或需回答的问题清单）。拆分子事项时，<code>tasktable_update</code> 支持可选的结构化 <code>done_when</code> 字段覆盖局部事项标准。“汇报格式”属于全局统一规范，固定写在注入给负责 agent 的系统规则中，不再要求主会话每次派活手抄。</li>
+<li><strong>在子代理派生入口做唯一一次确定性守门</strong>：利用插件已经注册的 <code>before_subagent_spawn</code> 钩子检查目标任务——若主会话尚未为该任务调用 <code>tasktable_task</code> 填妥 <code>deliverable</code> 与 <code>done_when</code>，直接拒绝首次派生负责 agent 并提示先立项；一旦负责 agent 已经存在，后续所有 <code>write agent://&lt;owner&gt;</code> 增量沟通零拦截放行，同时恢复 omp 批量子代理预启动优化。</li>
+<li><strong>冷恢复精确保持模型且尊重会话内手动切模</strong>：沿用 <code>#34</code>（<code>3df45b1</code>、<code>db0ad8e</code>）已落地的恢复机制，在 <code>before_agent_start(reason=&quot;revive&quot;)</code> 中恢复派出时的 <code>session_init.resolvedModel</code> 与思考档，并在倒序扫描中若发现 <code>session_init</code> 之后用户显式切换过模型的 <code>model_change</code> 记录，保留切换后的模型不覆盖。</li>
+</ul>
+<h3 id="s-4-3"><a class="anchor" href="#s-4-3" aria-hidden="true" tabindex="-1">#</a>4.3 负责 Agent 直接登记结构化待定，汇报文件只写正文</h3>
+<p>过去“负责 agent 在汇报 Markdown 开头手写 <code>要你定：</code> 块 → 交回主会话 → 主会话或程序用正则抠出选项建卡”是一条典型绕路。第三批将提问与发件登记直接对齐到结构化工具：</p>
+<ul>
+<li><strong>向负责 agent 开放结构化 <code>tasktable_ask</code></strong>：遇到需要用户拍板的分歧，或准备好了对外发送的终稿时，负责 agent 直接调用 <code>tasktable_ask(action=&quot;open&quot; | &quot;send&quot;)</code>，通过 JSON 参数提交 <code>text</code>（一句话问题）、<code>background</code>（不打开文件也能读懂的两句背景）、<code>options</code>（选项与后果数组）、<code>recommend</code>、<code>why</code> 以及关联的 <code>report</code> 文件路径。工具层直接校验字段完整性与选项匹配，彻底淘汰 <code>parseBlock</code> 正则解析器和 <code>writeAskFile</code> 反向拼装逻辑（仅对历史存量旧文件保留只读兼容回退）。</li>
+<li><strong>只拦真正的阅读障碍，放行通用术语</strong>：延续 <code>#36</code>（<code>87fd977</code>）废除宽泛 <code>[A-Z]{1,2}\d{1,3}</code> 正则的修复，工具校验只硬拒两类真正的上屏阅读障碍：一是正文指针（<code>见正文</code>、<code>见下文</code>、<code>§3</code> 等迫使人翻全文才看得懂的指代）；二是当前任务表里实际登记过的内部事项编号（如把 <code>T4</code> 原样塞进提问而不写明那是什么事）。<code>S3</code>、<code>P0</code>、<code>Q1</code>、<code>V8</code> 等日常技术词汇正常放行。</li>
+<li><strong>防伪造与任务级持久目录</strong>：<code>&lt;task-card&gt;</code> 由插件在每次请求末尾从 <code>events.jsonl</code> 实时生成，模型在对话或 Markdown 里手写同名 XML 标签不会触发任何状态变更。每个任务在数据目录下拥有独立的持久文件夹 <code>lines/&lt;任务&gt;/</code>（存放 <code>rules.md</code> 写入白名单、<code>inbox.jsonl</code> 背景消息、<code>reports/</code> 汇报与终稿），无论换了新的主会话重派替补 agent，还是通过 <code>dispatch_harness</code> 委派给外部 Claude Code、Codex、AGY 工作进程，都能挂载同一份结构化上下文。</li>
+</ul>
+<h2 id="s-5"><a class="anchor" href="#s-5" aria-hidden="true" tabindex="-1">#</a>5. 验证与风险闸门：轻量程序门禁加按契约逐项自核</h2>
+<h3 id="s-5-1"><a class="anchor" href="#s-5-1" aria-hidden="true" tabindex="-1">#</a>5.1 无客观锚点的多轮互审为什么停不下来</h3>
+<p>移除插件内置的 <code>tasktable_review</code> 工具、<code>待审查</code> 状态和全局审查循环后，必须把背后的收敛条件和替代防线交代清楚，避免从无休止互审滑向“完全听信执行者自述”的另一端。</p>
+<p>学术界对大模型无锚点自审与互审已有明确的定量结论。Google DeepMind 与 UIUC 在 ICLR 2024 发表的研究（Huang 等，《Large Language Models Cannot Self-Correct Reasoning Yet》）表明，在没有外部客观验证器（oracle / 单元测试 / 编译器反馈）给出停止信号时，让模型多轮自我挑刺修改反而会导致准确率退化：GPT-4 在 GSM8K 上初答准确率为 95.5%，自修一轮降至 91.5%，两轮降至 89.0%（而接入外部 oracle 决定何时停手时可达 97.5%）。NeurIPS 2025 的《Debate or Vote》（Choi 等）进一步在 7 个基准上证明，当平级代理之间没有引入新的可复核外部证据时，多轮辩论对正确答案的后验信念构成数学上的鞅（martingale）——下一轮的期望正确率等于当前轮，反复拉锯除了消耗 Token 不会带来单调收敛。</p>
+<p>反观软件工程领域真正跑通大规模无人值守交付的系统，无一例外采用了**“确定性外部反馈 + 严格有界的修复轮次”**。Agentless（Xia 等，2024）在 SWE-bench Lite 上仅靠加入回归测试与自动生成的复现测试过滤候选补丁，就把解决数从多数投票的 77/300 推高到 96/300；Stripe 在 2026 年 2 月公开的 Minions 架构（每周合并超过 1,300 个由 agent 生成、经人工终审的 PR）把代码检查、测试与 CI 放进确定性流水线节点，测试失败最多只给 agent <strong>一次</strong>自动修复重推的机会，第二次仍不过就立即停手交回人类工程师。</p>
+<p>12 月 9 日的 10 轮审查之所以停不下来，正是因为“外发回执对账”没有可执行测试充当客观停止点，两个同为 Opus 5.5 的代理在自然语言层面无限穷举边缘情况；而 12 月 10 日初版四个在途 PR 的描述之所以一致把“宿主机真实 <code>state/pr.json</code> 污染单测”错写成“跟日期有关，主线本来就失败”，又说明一旦完全撤掉对真实运行证据的核对、只看执行者的文字自述，归因幻觉就会畅通无阻（随后 <code>#34</code> 的提交 <code>3ee1230</code> 已修复 <code>scripts/board.test.ts</code>，改为显式传入空 PR 状态，不再读取宿主机 <code>state/pr.json</code>）。</p>
+<h3 id="s-5-2"><a class="anchor" href="#s-5-2" aria-hidden="true" tabindex="-1">#</a>5.2 用轻量程序门禁和按契约自核替代全局审查状态机</h3>
+<p>填补砍掉全局审查状态机后的质量防线，坚持做减法：能由代码确定性核实的留给轻量程序门禁，测试覆盖不到的业务语义交由负责 agent 按立项时的 <code>done_when</code> 逐项自核并附可复核证据，<strong>不再另起任何独立 reviewer</strong>。</p>
+<figure class="diagram" id="fig-4"><pre class="mermaid-src" hidden>stateDiagram-v2
+    state &quot;执行中（隔离 worktree）&quot; as run
+    state &quot;按验收条件逐项自核并附证据&quot; as selfcheck
+    state &quot;轻量程序门禁校验&quot; as gate
+    state &quot;挂起待人拍板 / 发件放行&quot; as hold
+    state &quot;已完成&quot; as done
+
+    [*] --&gt; run: 立项齐备（含交付物与验收条件）
+    run --&gt; selfcheck: 产物与自测完成
+    selfcheck --&gt; run: 自核发现缺口当场补齐
+    selfcheck --&gt; gate: 附上命令、出处与未核实项
+    gate --&gt; run: PR 未合 / 提审检查红灯 / 产物缺失（硬拒收）
+    gate --&gt; hold: 含待放行外发终稿或未决提问
+    hold --&gt; gate: 用户原地拍板 / 放行当前终稿哈希
+    gate --&gt; done: 客观条件与当前版本一致
+    done --&gt; [*]
+</pre><div class="diagram-view" role="img" aria-label="图 4"><p class="diagram-wait">图 4 加载中…</p></div><figcaption><span>图 4</span><button type="button" class="zoom" aria-label="放大图 4">放大</button></figcaption></figure>
+<p>图 4：有界交付状态流。砍掉插件级审查循环和任何另起 reviewer，收口为“负责 agent 按 <code>done_when</code> 逐项自核附证据 + 轻量程序硬门禁”。</p>
+<p>具体落实为三项轻量程序门禁和一条契约自核约定，不另起复杂状态机：</p>
+<ul>
+<li><strong>沿用现有 PR 合并闸门，补齐事项提审时的 CI 检查</strong>：继续使用仓库现有的 <code>prs.ts</code> 关单硬条件——任务不挂 PR 时，关单只校验无未答提问、子事项全部关闭且登记了可读的正式产出；挂接了 PR 时，只要还有开放 PR 未合并或未按用户处置决定关闭，拒绝记「完成」「取消」「不归我们」，平台离线且缓存未确认合并时同样拒收并报明查询错误。第三批只在事项级（<code>tasktable_update</code>）补一处小闭环：事项报“可合并/完成”时，顺手读取开放 PR 当前 HEAD 的 <code>statusCheckRollup</code>（GitHub）或阻断策略（Azure DevOps），存在失败红灯或必跑检查未结束则拒绝提前报完，只允许报阻塞或继续修复。同时沿用 <code>#34</code>（<code>3ee1230</code>）修妥的 <code>scripts/board.test.ts</code> 空 PR 状态隔离，确保本地与 CI <code>bun test</code> 零宿主机污染。</li>
+<li><strong>汇报与发件终稿的版本哈希强绑定</strong>：登记完成汇报时校验产物路径可读且非空。登记发件箱（<code>tasktable_ask(action=&quot;send&quot;)</code>）时锁定 <code>(收件目标 to, 发送身份 as, 终稿 SHA-256 哈希)</code> 三元组，文件或目标一旦改动，<code>releaseState</code> 立即失效作废；<code>#37</code>（<code>0ba0ab0</code>）已在面板拍板前核对渲染时看到的汇报哈希，汇报在阅读后被改写则直接拒绝记账并刷新提示。执行外发后遇超时结果未知时，必须先只读查目标会话或 PR 确认未送达再重试，严禁盲目重发。</li>
+<li><strong>诚实定位同 UID 写盘边界</strong>：正如 <code>omp-hands-on.md</code> 实测指出的，只要负责 agent 运行在同一操作系统用户下且拥有 <code>bash</code> 工具，插件工具层防的是模型误操作、偷懒自批和归因幻觉，挡不住 shell 命令直接改写 <code>events.jsonl</code>。单机单用户下真正不可绕过的安全边界是代码平台的受保护分支规则（Branch Protection），以及不为无人值守会话挂载高危生产写凭据。</li>
+<li><strong>按 <code>done_when</code> 逐项自核，不再另起 reviewer</strong>：针对单元测试覆盖不到的业务语义、调研推论与对外文档，落实 12 月 10 日已定决定——立项时写清 <code>deliverable</code> 和 <code>done_when</code>，负责 agent 在报“做完”前自己对照 <code>done_when</code> 逐条核对，并在汇报里附上每条核对的命令、出处、实际值与核对时间；做不到、没通过或存在取舍争议的如实写进“未核实或待定”交人裁决。<strong>彻底放弃另起任何独立 reviewer</strong>——另起一个没看过过程的评审者本质上是在系统里再加一层转述和反复重写，与第二阶段的减法方向背道而驰。</li>
+</ul>
+<h2 id="s-6"><a class="anchor" href="#s-6" aria-hidden="true" tabindex="-1">#</a>6. 终端上屏可读闭环与待观察方向</h2>
+<h3 id="s-6-1"><a class="anchor" href="#s-6-1" aria-hidden="true" tabindex="-1">#</a>6.1 先把终端内“看懂即拍板”做到位</h3>
+<p>人的注意力在日常使用中主要消耗在终端里：深度交谈立项在主对话流，快速批复在 <code>Alt+J</code> 待定面板和编号短答，长文图表巡检在本地只读看板，离开电脑时偶尔通过飞书单聊回一条编号短答。第二阶段不做大而全的多端控制台扩张，先守住一条最直接的体验底线：<strong>交回给人的东西，在终端里不打开文件就能看懂结论、看清选项后果，并原地完成拍板。</strong></p>
+<p>据此明确当前各触点的轻量职责分工：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr><th>触点</th><th>主要场景</th><th>当前主方案能力</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>终端主对话流</strong></td><td>深度交谈与立项、扫一眼新交回结论</td><td>汇报结论段按终端宽度折行上屏；纯编号短答（<code>3 放行</code>）直接记账并原生直投负责人，不启动主会话模型轮</td></tr>
+<tr><td><strong>终端 <code>Alt+J</code> 待定面板</strong></td><td>终端内快速审稿与拍板</td><td>窄屏自动单栏；发件箱目标后直出终稿原文；拍板前校验汇报版本哈希；点击或数字键直接记账并原生直投负责人</td></tr>
+<tr><td><strong>本地 Web 看板（保持只读）</strong></td><td>离开半天后的全景巡检与长文精读</td><td>全局依赖进度图、多格式产物（Markdown/Mermaid/PDF/图片）预览、分拣与开销审计，暂不开写接口</td></tr>
+<tr><td><strong>飞书机器人单聊</strong></td><td>离开终端时应急编号短答</td><td>纯编号短答直接记账、原生直投负责人并直接回复确认结果（<code>#37</code> <code>0ba0ab0</code> 已落地），不再进主会话白跑模型轮</td></tr>
+</tbody>
+</table></div>
+<h3 id="s-6-2"><a class="anchor" href="#s-6-2" aria-hidden="true" tabindex="-1">#</a>6.2 已落地与近期收口的终端可读性减负</h3>
+<p>围绕“不打开文件即可看懂并拍板”，<code>#36</code>（<code>87fd977</code>、<code>d5bccbd</code>）和 <code>#37</code>（<code>0ba0ab0</code>）已经落地了核心改造，配合第三批只需补上几处轻量减负：</p>
+<ol>
+<li><strong>发件箱目标后直出终稿原文（<code>#36</code> <code>d5bccbd</code> 已落地）</strong>：当待定项是发件箱（<code>kind === &quot;send&quot;</code>）时，紧跟 <code>发到 &lt;目标&gt; · 以 &lt;名义&gt;</code> 直接展示终稿原文，把“选项和后果”放到终稿下方和底部操作栏，避免满屏固定套话把真正要审的文字挤出首屏。</li>
+<li><strong>窄屏自适应单栏与顶栏修复（<code>#36</code> <code>87fd977</code>、<code>d5bccbd</code> 已落地）</strong>：终端列宽 <code>&lt; 72</code>（含 52 列左右分屏场景）自动收起左侧列表栏，把全部列宽留给当前待定项内容和底部可点按钮；顶栏「全屏」恢复可点击，窄屏全屏状态与主会话新回复提示同步保留。</li>
+<li><strong>汇报结论段按列宽折行防截断（<code>#36</code> <code>87fd977</code> 已落地）</strong>：主对话流里 <code>dispatch-desk-report</code> 按当前终端宽度调用 <code>wrap()</code> 折行并限制未展开行数（超出时显示 <code>… Ctrl+O 展开结论</code>），解决单长段被 <code>clipTo</code> 截断后半句的问题；第三批取消 Markdown 头部语法块后，结论提取器直接跳过 <code>#</code> 标题取首段正文。</li>
+<li><strong>拍板前版本哈希校验与纯编号短答零模型轮（<code>#37</code> <code>0ba0ab0</code> 已落地）</strong>：面板渲染时记录当时看到的汇报哈希，拍板前若文件已被负责 agent 改写，直接拒绝记账并刷新提示，避免照着旧稿放行新稿；终端与飞书的纯编号短答均直接记账并走本会话原生 <code>write agent://</code> 直投，不认领收件箱也不启动主会话回合。</li>
+<li><strong>随第二、三批顺手清理的三处轻量视觉减负</strong>：全局清掉砍掉审查层后已无意义的 <code>· 未核对</code> 标签；将过渡 <code>[RELAY]</code> 和后台流转提示压成无粗标头的单行暗色微轨迹（全宽粗横线 <code>━━━</code> 只留给正式回答、汇报结论与新冒出的阻塞告警）；精简输入框上下双栏重复出现的待定计数，避免窄屏截断看板端口。</li>
+</ol>
+<h3 id="s-6-3"><a class="anchor" href="#s-6-3" aria-hidden="true" tabindex="-1">#</a>6.3 待观察（暂不立项）</h3>
+<p>以下四项交互与多端扩展按减法原则暂不立项，移出本设计主方案。<strong>等前三批稳定跑上一段时间，真实使用证实终端面板确实不够用时，再按实际痛点单独立项：</strong></p>
+<ul>
+<li><strong>Web 看板本地写接口（<code>POST /api/decide</code>）</strong>：当前看板保持只读，省去本地写入口的攻击面与跨端状态协调复杂度。若后续实测频繁出现“在看板精读带图表长文后切回终端复制编号”的真实阻塞，再单独立项，并强制落实五项前提：仅监听 <code>127.0.0.1</code>、校验 <code>Host</code> 与 <code>Origin</code>、页内注入内存随机 CSRF 令牌、与终端共享 <code>flock</code> 文件锁，以及选项合法性与版本哈希 <code>409</code> 冲突拦截。</li>
+<li><strong>发件箱 3 秒写前撤销</strong>：普通拍板选择保持单次提交不加延迟；仅对不可逆的外发确认，若实测发现手滑误放行频发再考虑引入 3 秒写前倒计时，且<strong>发件倒计时仅在原卡可见时运行，切卡或按 <code>Esc</code> 离开面板时立即取消该未提交选择</strong>，绝不后台静默自动放行。</li>
+<li><strong>面板 <code>b</code> 键一键打开看板</strong>：等实测确认需要在 <code>Alt+J</code> 面板内高频跳浏览器查看 Mermaid 图表或宽表格时再加。</li>
+<li><strong>飞书版本绑定自足批复简报</strong>：当前 <code>#37</code>（<code>0ba0ab0</code>）已支持飞书单聊纯编号短答直投并直接回确认；是否进一步在单聊推送中拼齐任务背景、全部选项与后果并做版本绑定，视离开终端时的真实批复频次决定。</li>
+</ul>
+<h2 id="s-7"><a class="anchor" href="#s-7" aria-hidden="true" tabindex="-1">#</a>7. 演进路线与衡量指标</h2>
+<h3 id="s-7-1"><a class="anchor" href="#s-7-1" aria-hidden="true" tabindex="-1">#</a>7.1 收敛为三批的落地顺序</h3>
+<p>沿现有主线和 4 个在途 PR（<code>#34</code>–<code>#37</code>），整个第二阶段收敛为<strong>三批</strong>，每批都能独立验收和回退，且<strong>每一批的完成判据都必须包含一条真实终端上屏可读实查</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr><th>批次</th><th>对应范围与动作</th><th>完成判据（含上屏可读实查）</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>第一批：止血与直投基线验收</strong></td><td>合入 <code>#34</code>–<code>#37</code> 最新修复（<code>revive</code> 保留派出与手动切换模型、<code>board.test.ts</code> 空 PR 隔离、<code>triage</code> 全量分拣与 <code>liveWatch</code> 精确比对、终端窄屏单栏与发件终稿前置、本会话原生 <code>write agent://</code> 直送、飞书编号短答直复、<code>undelivered</code> 持久挂任务卡、汇报变更拒收）；重点实测<strong>持久会话冷重启（<code>omp -c</code>）下的原生直投唤醒</strong></td><td>1. 重启恢复后负责 agent 保持派出或手动切换的模型，本地与 CI <code>bun test</code> 100% 通过；<br>2. <code>omp -c</code> 冷重启后在面板与编号短答拍板能稳定唤醒休眠负责 agent，送达失败时 <code>undelivered</code> 留在任务卡不静默丢失；<br>3. <strong>上屏可读实查</strong>：在真实终端（含约 52–72 列分屏）不打开任何文件，直接看上屏的汇报结论行和 <code>Alt+J</code> 待定卡，能当场说出结论和要定什么</td></tr>
+<tr><td><strong>第二批：路由收尾与逐事件送达收据</strong></td><td>将 <code>#35</code> 的 <code>wake</code> 拆为后台推进 <code>act</code> 与人工介入 <code>ask_user</code>（缓冲期内任务已关闭或命中多任务自动降级 <code>ask_user</code>）；在 <code>events.jsonl</code> 落地逐事件送达收据（<code>待送达 / 送达待核对 / 已收</code>），仅推进连续已确认事件；为原生直投尚未覆盖的后台 <code>act</code> 入口接上过渡 <code>[RELAY]</code> 路由帧（降级为单行暗色微轨迹），同步向 OMP 上游推进公开 <code>sendAgentMessage</code> 原语作为 <code>[RELAY]</code> 退场前提</td><td>1. 通过两条专项验收用例：“已写/未记收据”冷重启识别为 <code>送达待核对</code> 并先核对不重发；“前条失败/后条成功”时不跳过前条；<br>2. 外部 <code>act</code> 推进事件在 2 到 3.5 分钟内唤醒负责 agent；<br>3. 量化记录<strong>主会话因为路由多出来的回合数</strong>，确立过渡 <code>[RELAY]</code> 的退场基线；<br>4. <strong>上屏可读实查</strong>：真实终端连续跑完外部推进与交回后，不打开文件直接读对话流与固定区上屏的几行文字，能说清哪条线刚推进了什么、哪件事需要人定，不被路由提示打断</td></tr>
+<tr><td><strong>第三批：契约与提问结构化进 Schema</strong></td><td>废弃 <code>#37</code> 的 <code>src/brief.ts</code> 与 <code>pi.on(&quot;tool_call&quot;)</code> 文本拦截，把 <code>deliverable</code>、<code>done_when</code> 迁入 <code>tasktable_task</code> JSON Schema 并由 <code>before_subagent_spawn</code> 唯一守门；向负责 agent 开放结构化 <code>tasktable_ask</code>，淘汰 Markdown 头部语法块正则解析；补齐 <code>prs.ts</code> 事项提审时的当前提交 CI 状态读取，清除已废弃的 <code>· 未核对</code> 标签</td><td>1. 日常 <code>write agent://</code> 零格式拒收，OMP 批量子代理预启动恢复，协议重试税降至 5% 以内；<br>2. 挂接未合 PR 或提审检查红灯时无法误记完成；<br>3. <strong>上屏可读实查</strong>：负责 agent 走结构化 <code>tasktable_ask</code> 与纯正文汇报交回后，在真实终端不打开汇报文件，仅看上屏结论行与面板卡片就能说出结论、选项后果与要定什么，无未解释代号或“见正文”跳转</td></tr>
+</tbody>
+</table></div>
+<h3 id="s-7-2"><a class="anchor" href="#s-7-2" aria-hidden="true" tabindex="-1">#</a>7.2 怎么验证方向走对了：信息流与注意力的双账本指标</h3>
+<p>第一阶段的 <code>attention-stats</code> 技能只统计了“用户发了多少条消息、读了多少字回复、其中多少字来自被叫醒回合”。在信息流视角下，光看字数不够——主会话字数变少，既可能是系统变聪明了，也可能是有效事件被死正则错吞了、或者交回文字省掉关键信息迫使人去翻原文。</p>
+<p>第二阶段在保留原有注意力账单的基础上，新增五项直接可量的信息流与可读性指标，从 <code>events.jsonl</code>、<code>triage.jsonl</code>、会话日志和真实终端抽查导出：</p>
+<ol>
+<li><strong>不打开原文即可拍板率与上屏可读性实查</strong>：负责 agent 交回汇报与待定事项后，用户不打开原文件、不追问“这是什么 / 指哪个代号”即直接看懂结论并完成拍板的比例（目标高于 90%），配合每周在真实终端抽查上屏的汇报结论行与面板卡片，检验看这几行能否准确说出结论和要定什么。</li>
+<li><strong>数据面直通率与主会话路由额外回合数</strong>：归属已知任务的外部推进事件（<code>act</code> + <code>note</code>）以及用户拍板决定中，绕过主会话自由文本改写送达负责 agent 的比例（目标高于 85%）；同时单独计数<strong>主会话因为路由多出来的回合数</strong>，用来直接衡量原生直投覆盖率与过渡 <code>[RELAY]</code> 的真实成本，目标是在上游公开 <code>sendAgentMessage</code> 就绪后归零。</li>
+<li><strong>协议重试税（Format Retry Tax）</strong>：主会话与负责 agent 调用 <code>tasktable_*</code>、<code>task</code>、<code>write</code> 工具时，因格式或必填项校验失败被程序拒收打回的比例。迁入 JSON Schema 并移除自由文本正则拦截后，该比例应降至 5% 以内。</li>
+<li><strong>单事项收敛代价</strong>：每个已完成事项消耗的模型请求总次数、平均费用以及因程序客观门禁（测试/CI/PR 状态）打回的次数，对比第一阶段五方实测“每张通过卡 3 段进程、16 到 20 次调用”的基线。</li>
+<li><strong>送达收据完整性</strong>：面板、终端编号短答与飞书编号短答记录的决定以及后台 <code>act</code> 事件中，完成 <code>已收</code> 确认或显式停在任务卡待核对的覆盖率须达到 100%，零静默丢单、零重启盲目重复投递。</li>
+</ol>
+<p>三批改造上线稳定运行两周后，拿同口径账单与第一阶段对比：如果某个新增机制（例如 <code>act</code> 后台提前执行或某类新输入源）带来的误唤醒纠正成本超过了它省下的人工转述次数，就按模块直接关停或退回 <code>note</code> 静默留档，不保留负收益的代码。</p>
+<h2 id="refs"><a class="anchor" href="#refs" aria-hidden="true" tabindex="-1">#</a>参考</h2>
+<ul>
+<li>stofancy，<a href="./article.html">《注意力稀缺下的 harness 调度》</a>（2026 年 11 月），以及仓库内的 18 份外部系统调研与五方本机实测 <a href="https://github.com/stofancy/omp-dispatch-desk/blob/main/docs/research/README.md" rel="noopener">docs/research/README.md</a></li>
+<li>Walden Yan（Cognition），<a href="https://cognition.com/blog/dont-build-multi-agents" rel="noopener">Don't Build Multi-Agents</a>（2025 年 6 月）；<a href="https://cognition.com/blog/multi-agents-working" rel="noopener">Multi-Agents: What's Actually Working</a>（2026 年 4 月）</li>
+<li>Erik Schluntz、Barry Zhang（Anthropic），<a href="https://www.anthropic.com/research/building-effective-agents" rel="noopener">Building effective agents</a>（2024 年 12 月）；Jeremy Hadfield 等（Anthropic），<a href="https://www.anthropic.com/research/multi-agent-research-system" rel="noopener">How we built our multi-agent research system</a>（2025 年 6 月）；Anthropic，<a href="https://www.anthropic.com/research/effective-context-engineering-for-ai-agents" rel="noopener">Effective context engineering for AI agents</a>（2025 年 9 月）、<a href="https://www.anthropic.com/research/effective-harnesses-for-long-running-agents" rel="noopener">Effective harnesses for long-running agents</a>（2025 年 11 月）</li>
+<li>Mert Cemri 等（UC Berkeley 等），<a href="https://arxiv.org/html/2503.13657v3" rel="noopener">Why Do Multi-Agent LLM Systems Fail?</a>（NeurIPS 2025 Datasets and Benchmarks Track）</li>
+<li>Jie Huang 等（Google DeepMind、UIUC），<a href="https://proceedings.iclr.cc/paper_files/paper/2024/file/8b4add8b0aa8749d80a34ca5d941c355-Paper-Conference.pdf" rel="noopener">Large Language Models Cannot Self-Correct Reasoning Yet</a>（ICLR 2024）；Ryo Kamoi 等，<a href="https://aclanthology.org/2024.tacl-1.78/" rel="noopener">When Can LLMs Actually Correct Their Own Mistakes? A Critical Survey of Self-Correction of LLMs</a>（TACL 2024）</li>
+<li>Hyeong Kyu Choi、Xiaojin Zhu、Sharon Li，<a href="https://arxiv.org/html/2508.17536" rel="noopener">Debate or Vote: Which Yields Better Decisions in Multi-Agent Large Language Models?</a>（NeurIPS 2025）</li>
+<li>Chunqiu Steven Xia 等，<a href="https://arxiv.org/html/2407.01489v2" rel="noopener">Agentless: Demystifying LLM-based Software Engineering Agents</a>（2024）；Alistair Gray（Stripe），<a href="https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2" rel="noopener">Minions: Stripe's one-shot, end-to-end coding agents—Part 2</a>（2026 年 2 月）</li>
+<li>OpenAI，<a href="https://openai.com/index/introducing-structured-outputs-in-the-api/" rel="noopener">Introducing Structured Outputs in the API</a>（2024 年 8 月）；Amit Verma，<a href="https://arxiv.org/abs/2610.33949" rel="noopener">Why Does Structured Output Fail? An Empirical Study of Prompt-Enforced Pydantic Schemas Across Nine LLMs</a>（arXiv 2026 年 10 月）</li>
+<li>DeepSeek Harness 团队，<a href="https://offloop.org/learn/exploring-deepseek-super-agent-design" rel="noopener">Exploring Super-agent Design: Towards a More Autonomous Agent System</a> 及原型 <a href="https://github.com/deepseek-ai/dsh-superagent-prototype" rel="noopener">dsh-superagent-prototype</a></li>
+<li>Cursor，<a href="https://cursor.com/changelog/02-26-26" rel="noopener">Bugbot Autofix</a>、<a href="https://cursor.com/changelog/06-18-26" rel="noopener">Improvements to Cursor Automations</a>、<a href="https://cursor.com/changelog/08-19-26" rel="noopener">Cloud Agents and Cursor Harness Improvements</a>（2026）</li>
+<li>Linear，<a href="https://linear.app/changelog/2025-07-30-agent-interaction-guidelines-and-sdk" rel="noopener">Agent Interaction Guidelines and SDK</a>（2025 年 7 月）、<a href="https://linear.app/changelog/2026-06-11-coding-sessions" rel="noopener">Coding sessions in Linear</a>（2026 年 6 月）、<a href="https://linear.app/changelog/2026-09-03-priority-inbox" rel="noopener">Priority inbox</a>（2026 年 9 月）</li>
+<li>OpenAI，<a href="https://openai.com/index/introducing-codex/" rel="noopener">Introducing Codex</a>（2025 年 5 月）、<a href="https://openai.com/index/introducing-the-codex-app/" rel="noopener">Introducing the Codex app</a>（2026）；GitHub，<a href="https://github.blog/changelog/2025-10-28-a-mission-control-to-assign-steer-and-track-copilot-coding-agent-tasks/" rel="noopener">A mission control to assign, steer, and track Copilot coding agent tasks</a>（2025 年 10 月）、<a href="https://github.blog/changelog/2026-05-18-one-click-fixes-for-failing-actions-with-copilot-cloud-agent/" rel="noopener">One-click fixes for failing Actions with Copilot cloud agent</a>（2026 年 5 月）</li>
+</ul>
+
+    </article>
+  </main>
+</div>
+
+<footer class="foot">
+  <p>© 2026 stofancy · <a href="https://github.com/stofancy/omp-dispatch-desk/blob/main/LICENSE" rel="noopener">MIT License</a> · <a href="./">项目主页</a></p>
+  <a class="gh" href="https://github.com/stofancy/omp-dispatch-desk" rel="noopener" aria-label="GitHub 仓库"><svg width="20" height="20" aria-hidden="true"><use href="#gh-mark"/></svg></a>
+</footer>
+
+<dialog class="zoom-dialog" aria-label="放大的图">
+  <form method="dialog"><button class="close" aria-label="关闭">关闭</button></form>
+  <div class="zoom-body"></div>
+</dialog>
+</body>
+</html>

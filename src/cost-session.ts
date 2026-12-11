@@ -21,10 +21,10 @@ export function readSessionTiming(path: string, main: boolean): SessionTiming | 
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw error;
 	}
-	for (const line of raw.slice(0, raw.lastIndexOf("\n") + 1).split("\n")) {
+	for (const line of raw.split("\n")) {
 		let e;
 		try { e = JSON.parse(line); } catch { continue; }
-		const at = Date.parse(e.timestamp);
+		const at = typeof e?.timestamp === "number" ? e.timestamp : Date.parse(e?.timestamp);
 		if (!Number.isFinite(at)) continue;
 		const m = e.message;
 		if (m?.role === "user" && !m.steering || e.type === "custom_message" && e.customType?.startsWith("irc:incoming")) {

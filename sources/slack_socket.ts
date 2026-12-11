@@ -6,7 +6,7 @@
 // 写进 inbox/raw，由分拣（triage_poll.py）定去向：丢掉、记进任务、叫醒主会话；没配分拣时直接叫醒。
 // 断线期间的事件 Slack 不会补发，由 slack_poll.py 定时补读关注的地方；两边写同一条消息只进一次。
 // 连接会悄悄死掉（切 VPN、机器休眠后进程和连接都还在，但再也收不到东西）：每 30 秒发一次心跳，90 秒没回音就重连。
-import { openTaskNames, readSecret, slackWatch, writeEvent, writeHealth } from "./config";
+import { config, openTaskNames, readSecret, slackWatch, writeEvent, writeHealth } from "./config";
 
 const slack = config.slack;
 if (!slack) throw new Error("config.json 里没有 slack 配置");

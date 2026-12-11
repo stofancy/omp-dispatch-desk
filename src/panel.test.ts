@@ -440,13 +440,56 @@ test("高度很小时从次要的行省起，按钮太多挤不下时换成一�
 		expect(stripAnsi(painted.lines.at(-1)!)).toBe(`╰${"─".repeat(58)}╯`);
 	}
 	const squeezed = paintPanel([p], { sel: 0, scroll: 0, full: false }, 60, 8);
-	expect(plainOf(squeezed.lines).join("\n")).toContain("数字 选 · e 写 · o 全文 · Esc 关");
+	expect(squeezed.canEnter).toBe(false);
+	expect(plainOf(squeezed.lines).join("\n")).toContain("按钮已折叠：f 全屏 · 1-9/e/o/Esc");
 	expect(squeezed.hits.filter(h => h.act.t === "pick")).toEqual([]);
 	const roomy = paintPanel([p], { sel: 0, scroll: 0, full: false }, 60, 24);
+	expect(roomy.canEnter).toBe(true);
 	expect(roomy.hits.filter(h => h.act.t === "pick").length).toBe(8);
 	const empty = paintPanel([], { sel: 0, scroll: 0, full: false }, 60, 20);
+	expect(empty.canEnter).toBe(false);
 	expect(plainOf(empty.lines)).toEqual([expect.stringContaining("╭─ 待定 0 件"), expect.stringContaining("没有等你的事。"), `╰${"─".repeat(58)}╯`]);
 	for (const l of empty.lines) expect(visibleWidth(l)).toBe(60);
+});
+
+test("窄屏按钮折叠时禁止左右移动隐藏焦点与 Enter 盲确认，提示按 f 全屏，直达键照常生效", () => {
+	const sendItem: Pending = {
+		...base,
+		key: "#45",
+		kind: "send",
+		n: 45,
+		title: "发版通知终稿",
+		options: [
+			{ option: "放行并立即发送全员通知", consequence: "立即发出" },
+			{ option: "暂缓并等待二次复核确认", consequence: "暂不发出" },
+			{ option: "改发到内部灰度观察频道", consequence: "灰度发送" },
+			{ option: "取消本次外发并归档草稿", consequence: "直接归档" },
+		],
+		recommend: "放行并立即发送全员通知",
+		path: "/nonexistent/send.md",
+		reportHash: "h",
+		reportText: "终稿正文",
+		send: { to: "DM Alice", as: "Operator", path: "/nonexistent/send.md", hash: "h" },
+		release: "waiting",
+	};
+	const st: PanelState = { sel: 0, scroll: 0, full: false, btn: 0, focus: "nav" };
+	const painted = paintPanel([sendItem], st, 38, 12);
+	const plain = plainOf(painted.lines).join("\n");
+	expect(painted.canEnter).toBe(false);
+	expect(plain).toContain("按钮已折叠：f 全屏 · 1-9/e/o/Esc");
+	expect(plain).toContain("按 f 全屏用方向键 · 1-9/e/o/f 直达");
+	expect(plain).not.toContain("Enter 确认");
+	for (const key of ["left", "h", "right", "l", "enter", "return"]) {
+		expect(keyAction(key, [sendItem], st, painted.page!, { canEnter: painted.canEnter })).toBeUndefined();
+	}
+	// 在正文焦点下按 Enter 仍可安全回到 nav，不触发拍板
+	expect(keyAction("enter", [sendItem], { ...st, focus: "body" }, painted.page!, { canEnter: painted.canEnter })).toEqual({ focus: "nav" });
+	// 直达键与全屏键照常生效
+	expect(keyAction("f", [sendItem], st, painted.page!, { canEnter: painted.canEnter })).toEqual({ t: "full" });
+	expect(keyAction("1", [sendItem], st, painted.page!, { canEnter: painted.canEnter })).toEqual({ t: "pick", option: "放行并立即发送全员通知" });
+	expect(keyAction("e", [sendItem], st, painted.page!, { canEnter: painted.canEnter })).toEqual({ t: "text" });
+	expect(keyAction("o", [sendItem], st, painted.page!, { canEnter: painted.canEnter })).toEqual({ t: "open" });
+	expect(keyAction("escape", [sendItem], st, painted.page!, { canEnter: painted.canEnter })).toEqual({ t: "close" });
 });
 
 test("omp 传来深色或浅色 theme：底色、强调色、盒框都走它的，每行照样正好铺满；主题缺色也不抛错", () => {

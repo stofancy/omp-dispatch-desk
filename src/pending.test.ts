@@ -143,6 +143,33 @@ test("同一个文件同时挂在任务和事项上只送达一次；换个事�
 	}
 });
 
+test("两个独立任务引用同一份共享汇报文件时各自交付，同任务内仍只送一次", () => {
+	const dir = mkdtempSync(join(tmpdir(), "notice-shared-file-"));
+	try {
+		const file = join(dir, "shared.md");
+		writeFileSync(file, "共享发布检查单");
+		const reg = [
+			ev(0, "notice", "A", { key: "start" }),
+			ev(1, "task", "A", { agent: "OwnerA", done_when: "x", report: file }),
+			ev(2, "item", "A", { id: "T1", title: "A 的检查", report: file }),
+			ev(3, "task", "B", { agent: "OwnerB", done_when: "x" }),
+			ev(4, "item", "B", { id: "T1", title: "B 的检查", report: file }),
+		];
+		const due = dueNotices(foldEvents(reg));
+		expect(due.map(n => n.key)).toEqual(["report:A/", "report:B/T1"]);
+		expect(due[0].model).toContain("[REPORT · task A]");
+		expect(due[1].model).toContain("[REPORT · task B / T1]");
+		const shownA = [...reg, ev(5, "notice", "A", { key: due[0].key, hash: due[0].hash })];
+		// 任务 A 已送达不影响任务 B 仍待送达；任务 A 内重复挂同一文件也不再送
+		const onlyB = dueNotices(foldEvents([...shownA, ev(6, "item", "A", { id: "T2", title: "A 另一项", report: file })]));
+		expect(onlyB.map(n => n.key)).toEqual(["report:B/T1"]);
+		const bothShown = [...shownA, ev(7, "notice", "B", { key: due[1].key, hash: due[1].hash })];
+		expect(dueNotices(foldEvents(bothShown))).toEqual([]);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
 test("升级前记下的送达指纹（登记时间 + 路径 + 内容哈希）照样认：老汇报不重播，改了内容才再送", () => {
 	const dir = mkdtempSync(join(tmpdir(), "notice-old-"));
 	try {

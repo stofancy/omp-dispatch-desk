@@ -263,32 +263,27 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	};
 	const showStatus = (ctx: Ctx) => ctx.ui.setStatus?.(STATUS_KEY, isOn(session) ? status(ctx) : undefined);
 
-	// ---------- 汇报和外发：登记了汇报就在会话里报一行（标未核对，核对结果到了再补一行），汇报本身不贴；没放行就发出的外发马上报 ----------
+	// ---------- 汇报和外发：登记了汇报就在会话里报一行，汇报本身不贴；没放行就发出的外发马上报 ----------
 	const deliverReports = () => {
 		const s = session;
 		if (!s || !isOn(s)) return;
-		// 锁内：重读任务表，确认该由这个会话送，把要送的每一条先记成已送达。
-		// 几个进程和各自的定时器同时跑到这里，同一条只有一个拿得到
-		const due = withTableLock(() => {
+		// 锁内逐条「先送后记」：多进程并发互斥不重送；某条送出后若进程中途退出，已送条已落盘不重复，剩余条未记账重启后照常补送
+		withTableLock(() => {
 			const l = readTable();
-			if (l.lastInputSid && l.lastInputSid !== s && isOn(l.lastInputSid)) return []; // 和外部消息一样：只交给最近发话的会话
+			if (l.lastInputSid && l.lastInputSid !== s && isOn(l.lastInputSid)) return; // 和外部消息一样：只交给最近发话的会话
 			if (!l.noticeFrom) {
 				record({ sid: s, kind: "notice", key: "start", hash: "" }); // 从现在起报；之前登记的汇报不补报
-				return [];
+				return;
 			}
-			const notices = dueNotices(l);
-			for (const n of notices) record({ sid: s, kind: "notice", key: n.key, hash: n.hash });
-			return notices;
-		}) ?? []; // 拿不到锁：这一轮跳过，下一轮再看
-		// 出锁后逐条送
-		for (const n of due) {
-			try {
-				pi.sendMessage({ customType: "dispatch-desk-report", content: `${n.row}\n${n.model}`, display: true, attribution: "agent" }, { deliverAs: n.urgent ? "steer" : "nextTurn", triggerTurn: true });
-			} catch (err) {
-				logError("report notice", err);
-				record({ sid: s, kind: "notice", key: n.key, hash: "" }); // 没送出去：撤掉占位，下一轮重送
+			for (const n of dueNotices(l)) {
+				try {
+					pi.sendMessage({ customType: "dispatch-desk-report", content: `${n.row}\n${n.model}`, display: true, attribution: "agent" }, { deliverAs: n.urgent ? "steer" : "nextTurn", triggerTurn: true });
+					record({ sid: s, kind: "notice", key: n.key, hash: n.hash });
+				} catch (err) {
+					logError("report notice", err);
+				}
 			}
-		}
+		});
 	};
 
 	// ---------- 外部消息：只交给打开了调度器模式、用户最近发话的会话；分三档（见 tiers.ts），到点的连同攒着的合成一条消息 ----------
@@ -646,7 +641,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					},
 					onKey: (k: { id?: string; kind?: string } | string) => {
 						if (typeof k === "object" && k?.kind === "release") return false; // 只认按下和长按重复，松开不算一次按键
-						return apply(keyAction(typeof k === "string" ? k : (k?.id ?? ""), items, st, painted?.page ?? Math.max(1, height() - 8)));
+						return apply(keyAction(typeof k === "string" ? k : (k?.id ?? ""), items, st, painted?.page ?? Math.max(1, height() - 8), { canEnter: painted?.canEnter ?? false }));
 					},
 					onMouse: (e: { row: number; col: number; button?: string; action?: string }) => {
 						return apply(mouseAction(e, painted, st.scroll) as Hit);

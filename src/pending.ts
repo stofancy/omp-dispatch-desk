@@ -270,12 +270,16 @@ export function dueNotices(l: Table): Notice[] {
 	const out: Notice[] = [];
 	const from = l.noticeFrom;
 	if (!from) return out;
-	// 同一个文件的同一版只送一次：它同时挂在任务和事项上、或换个事项重新登记，都算已经送过
+	// 按任务去重：同一任务内同时挂在任务和事项上、或换事项重新登记同一份内容只送一次；不同独立任务引用同一共享文件各自交付
+	const taskVersion = (task: string, full: string, fileHash: string) => `${task}\0${versionOf(full, fileHash)}`;
 	const delivered = new Set<string>();
 	for (const [key, prev] of l.notified) {
 		if (!key.startsWith("report:")) continue;
+		const slash = key.lastIndexOf("/");
+		if (slash < 7) continue;
+		const task = key.slice(7, slash);
 		const v = deliveredVersion(prev);
-		if (v) delivered.add(versionOf(v.full, v.fileHash));
+		if (v) delivered.add(taskVersion(task, v.full, v.fileHash));
 	}
 	const report = (task: string, item: string | undefined, title: string, path: string | undefined, at: string | undefined, by: string) => {
 		if (!path || !at || at < from) return;
@@ -283,9 +287,10 @@ export function dueNotices(l: Table): Notice[] {
 		const full = reportPath(path);
 		const fileHash = readReport(path)?.hash ?? "";
 		const hash = versionOf(full, fileHash);
+		const scopeHash = taskVersion(task, full, fileHash);
 		const prev = l.notified.get(key);
-		if (matchesNotified(prev, path, full, fileHash) || delivered.has(hash)) return;
-		delivered.add(hash);
+		if (matchesNotified(prev, path, full, fileHash) || delivered.has(scopeHash)) return;
+		delivered.add(scopeHash);
 		// 这个任务或事项名下送达过别的版本、这次内容确实变了：卡片上标「已更新」
 		const before = prev ? deliveredVersion(prev) : undefined;
 		const updated = !!before && before.fileHash !== "" && before.fileHash !== fileHash;

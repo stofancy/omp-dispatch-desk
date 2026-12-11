@@ -12,8 +12,8 @@ export type Hit = { row: number; from: number; to: number; act: PanelAction | { 
 // focus：方向键现在管哪一块。nav = 上下切待定项、左右选底部操作；body = 上下逐行滚右侧正文
 export type PanelFocus = "nav" | "body";
 export interface PanelState { sel: number; scroll: number; full: boolean; btn?: number; focus?: PanelFocus }
-// shown：画面上那份汇报的哈希，拍板时核对没被换掉；page：正文区的行数，翻页按它走
-export interface Painted { lines: string[]; hits: Hit[]; maxScroll: number; shown?: string; page?: number }
+// shown：画面上那份汇报的哈希，拍板时核对没被换掉；page：正文区的行数，翻页按它走；canEnter：当前画面画出了可确认按钮，未折叠成压缩提示时才允许 Enter 执行
+export interface Painted { lines: string[]; hits: Hit[]; maxScroll: number; shown?: string; page?: number; canEnter?: boolean }
 
 const LIST_MAX = 34;
 export const statusOf = (p: Pending): string => {
@@ -163,7 +163,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	if (!items.length) {
 		lines.push(framed("toolPendingBg", ` ${theme.fg("muted", "没有等你的事。")}`));
 		lines.push(bottomEdge());
-		return { lines, hits, maxScroll: 0, page: 1 };
+		return { lines, hits, maxScroll: 0, page: 1, canEnter: false };
 	}
 	const p = items[sel];
 
@@ -261,7 +261,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 
 	// ---------- 分隔线、按钮、提示行、底边 ----------
 	if (sepRow) lines.push(surface("toolPendingBg", narrow ? `${frame(box.teeRight)}${rule(cols - 2)}${frame(box.teeLeft)}` : `${frame(box.teeRight)}${rule(left)}${theme.fg(divTone, box.teeUp)}${rule(right + 2)}${frame(box.teeLeft)}`));
-	if (fallback) lines.push(framed("toolPendingBg", ` ${theme.fg("muted", clipAnsi(p.kind === "do" ? "d 做完了 · e 写 · o 全文 · Esc 关" : "数字 选 · e 写 · o 全文 · Esc 关", cols - 4))}`));
+	if (fallback) lines.push(framed("toolPendingBg", ` ${theme.fg("warning", clipAnsi(p.kind === "do" ? "按钮已折叠：f 全屏 · d/e/o/Esc" : "按钮已折叠：f 全屏 · 1-9/e/o/Esc", cols - 4))}`));
 	else {
 		for (const cells of btnRows) {
 			for (const c of cells) hits.push({ row: lines.length, from: c.from, to: c.to, act: c.act });
@@ -272,11 +272,13 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 		const direct = p.kind === "do" ? "d/e/o/f" : "1-9/e/o/f";
 		const hint = focus === "body"
 			? theme.fg("muted", clipAnsi("↑↓ 逐行滚动 · PgUp/PgDn 翻页 · Home/End 首尾 · Tab/Enter 回操作栏", cols - 4))
-			: clipAnsi(`${theme.fg("muted", "↑↓ 切待定 · ←→ 选操作 · ")}${theme.fg("accent", `Enter 确认「${btns[curBtn].label}」`)}${theme.fg("muted", ` · Tab 滚正文 · ${direct} 直达`)}`, cols - 4);
+			: fallback
+				? theme.fg("muted", clipAnsi(`按 f 全屏用方向键 · ${direct} 直达`, cols - 4))
+				: clipAnsi(`${theme.fg("muted", "↑↓ 切待定 · ←→ 选操作 · ")}${theme.fg("accent", `Enter 确认「${btns[curBtn].label}」`)}${theme.fg("muted", ` · Tab 滚正文 · ${direct} 直达`)}`, cols - 4);
 		lines.push(framed("statusLineBg", ` ${hint}`));
 	}
 	lines.push(bottomEdge());
-	return { lines, hits, maxScroll, shown, page: body };
+	return { lines, hits, maxScroll, shown, page: body, canEnter: !fallback };
 }
 
 // 动作要落到的那件，按现在的任务表确认：已经不在待定里、带编号的提问已关、或归属（任务/事项/汇报路径/类型）刚变更过，返回 undefined（不记账）
@@ -319,7 +321,7 @@ export function hitAt(p: Painted, row: number, col: number): Hit["act"] | undefi
 // 按键 → 动作或状态变化；返回 undefined 表示不处理。
 // 方向键：上下在 nav 焦点切待定项、在 body 焦点逐行滚正文；左右在底部操作栏里移动；Enter 执行聚焦的那个操作；Tab 换焦点。
 // 字母和数字直达键照旧：1-9 选选项、d 做完了、e 自己写、o 全文、f 全屏、q 或 Esc 关
-export function keyAction(id: string, items: Pending[], st: PanelState, page: number): Partial<PanelState> | PanelAction | undefined {
+export function keyAction(id: string, items: Pending[], st: PanelState, page: number, opts?: { canEnter?: boolean }): Partial<PanelState> | PanelAction | undefined {
 	const key = id.length > 1 ? id.toLowerCase() : id;
 	const p = items[st.sel];
 	const focus: PanelFocus = st.focus === "body" ? "body" : "nav";
@@ -339,11 +341,12 @@ export function keyAction(id: string, items: Pending[], st: PanelState, page: nu
 	if (key === "home") return { scroll: 0 };
 	if (key === "end") return { scroll: 1_000_000 }; // 外层按实际行数夹到最后一屏
 	if (!p) return undefined;
+	const canEnter = opts?.canEnter !== false;
 	const btns = allButtonsOf(p);
 	const cur = Math.min(Math.max(0, st.btn ?? defaultButton(p)), btns.length - 1);
-	if (key === "left" || key === "h") return { btn: Math.max(0, cur - 1), focus: "nav" }; // 到头就停，不绕到另一端
-	if (key === "right" || key === "l") return { btn: Math.min(btns.length - 1, cur + 1), focus: "nav" };
-	if (key === "enter" || key === "return") return focus === "body" ? { focus: "nav" } : btns[cur].act; // 在正文里按 Enter 只回到操作栏，不拍板
+	if (key === "left" || key === "h") return canEnter ? { btn: Math.max(0, cur - 1), focus: "nav" } : undefined; // 按钮被折叠不可见时不移动隐藏焦点
+	if (key === "right" || key === "l") return canEnter ? { btn: Math.min(btns.length - 1, cur + 1), focus: "nav" } : undefined;
+	if (key === "enter" || key === "return") return focus === "body" ? { focus: "nav" } : canEnter ? btns[cur].act : undefined; // 按钮不可见时禁止 Enter 盲确认
 	if (key === "e") return { t: "text" };
 	if (key === "o") return { t: "open" };
 	if (key === "d" && p.kind === "do") return { t: "done" };

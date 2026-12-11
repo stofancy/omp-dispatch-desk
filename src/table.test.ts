@@ -48,16 +48,26 @@ test("子代理的名字对到任务：登记的名字精确比较；旧任务�
 test("所有任务继续占用已登记的负责 agent 名，按成本归属口径匹配并排除当前任务", () => {
 	const l = foldEvents([
 		ev("task", "A", { agent: "ProjA", done_when: "x" }),
+		ev("task", "A", { agent: "ProjA-2" }),
 		ev("task", "B", { agent: "DoneOwner", status: "完成" }),
 		ev("task", "C", { agent: "CancelledOwner", status: "取消" }),
 		ev("task", "D", { agent: "ClosedOwner", status: "不归我们" }),
 	]);
+	expect(l.tasks.get("A")).toMatchObject({ agent: "ProjA-2", usedAgents: ["ProjA", "ProjA-2"] });
 	expect(agentTaken(l, "ProjA", "C")).toBe(true);
 	expect(agentTaken(l, "proj-a", "C")).toBe(true);
+	expect(agentTaken(l, "ProjA-2", "C")).toBe(true);
 	expect(agentTaken(l, "Proj-A", "A")).toBe(false);
+	expect(agentTaken(l, "ProjA-2", "A")).toBe(false);
 	for (const agent of ["DoneOwner", "CancelledOwner", "ClosedOwner"]) expect(agentTaken(l, agent, "E")).toBe(true);
 	expect(agentTaken(l, "DoneOwner", "B")).toBe(false);
 	expect(agentTaken(l, "DoneOwner-2", "E")).toBe(false);
+});
+
+test("同一任务表拒绝把 ParsePDF 的大小写变体登记给另一任务", () => {
+	const l = foldEvents([ev("task", "A", { agent: "ParsePDF" }), ev("task", "B", { agent: "Writer" })]);
+	expect(agentTaken(l, "ParsePdf", "B")).toBe(true);
+	expect(agentTaken(l, "ParsePdf", "A")).toBe(false);
 });
 
 test("旧数据里的「待审查」按进行中算：状态认得出、不进需要整理；新记的待审查拒收", () => {

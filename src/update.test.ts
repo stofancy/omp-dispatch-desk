@@ -88,6 +88,16 @@ toolTest("拒绝登记归属名冲突的新任务，旧任务可以重提交当�
 	assert.equal(readTable().tasks.get("B").title, "补充另一任务标题");
 `);
 
+toolTest("tasktable_task 保留换名后的曾用名，原任务可以切回", `
+	await task({ task: "A", agent: "ProjA", done_when: "验收结果" });
+	await task({ task: "A", agent: "ProjA-2" });
+	await assert.rejects(task({ task: "B", agent: "ProjA", done_when: "验收结果" }), /owner agent name ProjA is already used/);
+	assert.equal(readTable().tasks.has("B"), false);
+	await task({ task: "A", agent: "ProjA" });
+	assert.equal(readTable().tasks.get("A").agent, "ProjA");
+	assert.deepEqual(readTable().tasks.get("A").usedAgents, ["ProjA", "ProjA-2"]);
+`);
+
 toolTest("负责 agent 交回时停止写入 unrecorded，等待后台任务的交回仍可补送", `
 	const { readFileSync } = await import("node:fs");
 	const { join } = await import("node:path");

@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Step, dueHandbacks, lastStep } from "./agents";
+import { type DirectHeartbeat, activeDirectSessions } from "./binding";
 import { type Trigger, headLabel, headLine, reportWhat, rowFor, tailTriggers } from "./heads";
 import { type Fault, faults, readHealth } from "./health";
 import { HEADS, HELD, PLUGIN_ROOT, WATCH_PLAN } from "./paths";
@@ -62,6 +63,7 @@ export interface ScreenDeps {
 	sessionDir(): string | undefined; // 主会话的子代理会话文件所在目录
 	userTurn(): boolean; // 这一轮是用户发话引起的
 	send(message: Message): void; // 给主会话送一条消息并叫醒它：只用于被 omp 压着的交回
+	directSessions?(): DirectHeartbeat[]; // 在线直连会话（只读展示用，默认从心跳文件读取）
 }
 
 const cols = () => process.stdout.columns ?? 100;
@@ -236,6 +238,10 @@ export function createScreen(deps: ScreenDeps) {
 			if (row) (late ? slow : busy).push(row);
 		}
 		if (busy.length) tail.push({ tone: "muted", text: `🏃 在跑：${busy.join("；")}` });
+		const directs = (deps.directSessions?.() ?? activeDirectSessions()).map(d =>
+			`${d.task}（${d.busy ? (d.step ? `运行中 · ${d.step}` : "运行中") : "空闲"}）`,
+		);
+		if (directs.length) tail.push({ tone: "accent", text: `🔗 直连中：${directs.slice(0, 3).join("；")}${directs.length > 3 ? ` 等 ${directs.length} 个` : ""}` });
 		for (const row of slow.slice(0, 3)) tail.push({ tone: "warning", text: `⏱ 久未交回：${row}` });
 		if (slow.length > 3) tail.push({ tone: "warning", text: `… 另有 ${slow.length - 3} 个` });
 		if (current.length) tail.push({ tone: "warning", text: `⚠️ 告警：${current.map(f => f.text).join("；")}` });

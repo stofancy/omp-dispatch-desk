@@ -18,8 +18,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { holdHandback, releaseHandback } from "./agents";
-import { bindTask, boundTask, directSessionOf, unbindTask } from "./binding";
+import { holdHandback, lastStep, releaseHandback } from "./agents";
+import { bindTask, boundTask, clearDirectHeartbeat, directSessionOf, touchDirectHeartbeat, unbindTask } from "./binding";
 import { stats } from "./derive";
 import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, projectProfile, pushFeishuAsk, replyFeishu, rememberOwnerChat, runLark } from "./feishu";
 import { HARNESSES, startHarness, type HarnessHost } from "./harness-workers";
@@ -430,12 +430,28 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		}
 	};
 
+	// 直连会话写入极轻的只读心跳，让调度主会话固定区看得到「哪些任务正在另开窗口直连推进」；不交出控制权
+	const refreshDirectHeartbeat = (ctx: Ctx, busy?: boolean) => {
+		const sid = session;
+		if (!sid || isOn(sid)) return;
+		const task = directOf(sid);
+		if (!task) return;
+		const file = ctx.sessionManager?.getSessionFile?.();
+		const step = file ? lastStep(file) : undefined;
+		const isBusy = busy ?? !ctx.isIdle();
+		try {
+			touchDirectHeartbeat(sid, task, { busy: isBusy, ...(isBusy && step?.what && !step.ended ? { step: step.what } : {}) });
+		} catch (err) {
+			logError(`direct heartbeat ${task}`, err);
+		}
+	};
+
 	const tick = async () => {
 		const ctx = ui;
 		const sid = session;
 		if (!ctx || !sid) return;
 		if (!isOn(sid)) {
-			// 直连任务的会话：认领归到本任务的常规消息，刷新状态栏（等你几件）。不贴汇报、不起任何回合
+			// 直连任务的会话：认领归到本任务的常规消息，续写只读心跳，刷新状态栏（等你几件）。不贴汇报、不起任何回合
 			const direct = directOf(sid);
 			if (!direct) return;
 			try {
@@ -443,6 +459,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			} catch (err) {
 				logError(`direct inbox ${direct}`, err);
 			}
+			refreshDirectHeartbeat(ctx);
 			showStatus(ctx);
 			return;
 		}
@@ -481,8 +498,11 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	// ---------- 会话与开关 ----------
 
 	const attach = (ctx: Ctx) => {
+		const prev = session;
 		session = sessionOf(ctx);
+		if (prev && prev !== session) clearDirectHeartbeat(prev);
 		ui = ctx;
+		refreshDirectHeartbeat(ctx);
 		showStatus(ctx);
 		screen.clear(ctx.ui); // 换了会话：上一个会话的固定区撤掉，开着调度器模式的下一拍重画
 		if (isOn(session)) screen.writePlan();
@@ -515,6 +535,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		attach(ctx);
 		await syncTools().catch(err => logError("tools", err));
 		ctx.setInterval(tick, TICK_MS); // 会话结束时 omp 自动清掉；两样都没开时每拍直接返回
+	});
+
+	pi.on("session_shutdown", () => {
+		clearDirectHeartbeat(session);
 	});
 
 	// /resume、/new 在同一进程里换会话：重置这个会话自己的状态
@@ -626,6 +650,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (current && current !== name) record({ sid, kind: "direct_unbind", line: current });
 			record({ sid, kind: "direct_bind", line: name });
 			await syncTools().catch(err => logError("tools", err));
+			refreshDirectHeartbeat(ctx, false);
 			showStatus(ctx);
 			const handover = task.agent ? `；已交接为本直连会话负责；调度台与飞书对该任务的决定不再发给旧子代理 agent://${task.agent}` : "";
 			ctx.ui.notify(`已直连任务 ${name}：本会话共享任务表、待定面板和任务收件箱，无主会话中转${handover}${isDone(task.status) ? `（这个任务已记成「${task.status}」）` : ""}`, "info");
@@ -1089,11 +1114,14 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		if (typeof e.systemPrompt === "string") return { systemPrompt: `${e.systemPrompt}\n${stable}` };
 	});
 	pi.on("agent_start", async (_e: unknown, ctx: Ctx) => {
-		if (isMain(ctx) && on(ctx)) screen.turnStart();
+		if (!isMain(ctx)) return;
+		if (on(ctx)) screen.turnStart();
+		else refreshDirectHeartbeat(ctx, true);
 	});
 	pi.on("agent_end", async (e: { messages?: Array<{ role?: string; content?: unknown }>; awaitingAsyncWork?: boolean }, ctx: Ctx) => {
 		if (isMain(ctx)) {
 			if (on(ctx)) screen.turnEnd(ctx.ui);
+			else refreshDirectHeartbeat(ctx, false);
 			userTurn = false;
 			feishuTurn = undefined;
 			return;

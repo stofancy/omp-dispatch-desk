@@ -31,7 +31,7 @@ export function buttonsOf(p: Pending): PanelButton[] {
 	const mk = (key: string, text: string, act: PanelAction, recommended = false): PanelButton => ({
 		key,
 		text,
-		label: `(${key}) ${text}${recommended ? "★" : ""}`,
+		label: `(${key})${text}${recommended ? "★" : ""}`,
 		act,
 		...(recommended ? { recommended } : {}),
 	});
@@ -99,15 +99,19 @@ export function reportLines(p: Pending, room: number, rawTheme?: unknown, opts: 
 	if (p.options.length) {
 		heading("选项");
 		p.options.forEach((o, i) => {
+			if (i > 0) out.push(""); // 选项之间留一空行，与项内折行及后果行拉开分组间距
 			const rec = o.option === p.recommend;
-			const keyTag = `${theme.fg("warning", `(${i + 1})`)} `;
-			const optWidth = Math.max(4, width - 4 - (rec ? 1 : 0));
+			const keyRaw = `(${i + 1})`;
+			const keyW = visibleWidth(keyRaw);
+			const keyTag = theme.fg("warning", keyRaw);
+			const indent = " ".repeat(keyW);
+			const optWidth = Math.max(4, width - keyW - (rec ? 1 : 0));
 			const optLines = wrapText(o.option.replace(/\t/g, "  "), optWidth);
 			optLines.forEach((l, idx) => {
 				const star = rec && idx === optLines.length - 1 ? theme.fg("warning", "★") : "";
-				out.push(`${idx === 0 ? keyTag : "    "}${strong(l)}${star}`);
+				out.push(`${idx === 0 ? keyTag : indent}${strong(l)}${star}`);
 			});
-			hang("    ", o.consequence, muted);
+			hang(indent, o.consequence, muted);
 		});
 	}
 	if (p.kind === "do" && p.why) {
@@ -135,7 +139,7 @@ export function reportLines(p: Pending, room: number, rawTheme?: unknown, opts: 
 		heading(stripped ? "补充正文" : "汇报原文");
 		const rows = renderMdLines(body, width, theme);
 		if (rows.length) out.push(...rows);
-		else add(stripped ? "(以上已含全部要点，按 (O) 可查原文)" : "(汇报是空的)", dim);
+		else add(stripped ? "(以上已含全部要点，按(O)可查原文)" : "(汇报是空的)", dim);
 	}
 	return out;
 }
@@ -156,15 +160,15 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	const sel = items.length ? Math.min(Math.max(0, st.sel), items.length - 1) : 0;
 	const focus: PanelFocus = st.focus === "body" && items.length ? "body" : "nav";
 
-	// ---------- 顶栏：╭─ 批示台 · N 件 (i/N) [· 正文滚动] [· ● 会话有新回复] ─── (F) 全屏 ─╮ ----------
+	// ---------- 顶栏：╭─ 批示台 · N 件 (i/N) [· 正文滚动] [· ● 会话有新回复] ─── (F)全屏 ─╮ ----------
 	const cursorGlyph = theme.symbols.glyph("nav.cursor", "❯");
 	const dotGlyph = theme.symbols.glyph("status.enabled", "●");
 	const downGlyph = theme.symbols.glyph("nav.collapse", "▾");
 	interface Seg { text: string; tone: FgToken; bold?: boolean }
 	const fullKeyPart = "(F)";
 	const fullTextPart = st.full ? "退出全屏" : "全屏";
-	const fullLabel = `${fullKeyPart} ${fullTextPart}`;
-	const fullStyled = `${theme.fg("accent", fullKeyPart)} ${theme.fg("text", fullTextPart)}`;
+	const fullLabel = `${fullKeyPart}${fullTextPart}`;
+	const fullStyled = `${theme.fg("accent", fullKeyPart)}${theme.fg("text", fullTextPart)}`;
 	const fullWidth = visibleWidth(fullLabel);
 	const count = (short: boolean): Seg => ({ text: items.length ? (short ? `批示台 ${sel + 1}/${items.length}` : `批示台 · ${items.length} 件 (${sel + 1}/${items.length})`) : "批示台 · 0 件", tone: "text", bold: true });
 	const bodyTag: Seg[] = focus === "body" ? [{ text: "正文滚动", tone: "borderAccent", bold: true }] : [];
@@ -172,7 +176,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	const SEP = " · ";
 	const segsWidth = (segs: Seg[]) => segs.reduce((n, s) => n + visibleWidth(s.text), 0) + visibleWidth(SEP) * Math.max(0, segs.length - 1);
 	const paintSegs = (segs: Seg[]) => segs.map((s, i) => `${i ? theme.fg("muted", SEP) : ""}${s.bold ? theme.bold(theme.fg(s.tone, s.text)) : theme.fg(s.tone, s.text)}`).join("");
-	// 右侧保留 (F) 全屏 贴边可点；左侧放不下时依次缩略
+	// 右侧保留 (F)全屏 贴边可点；左侧放不下时依次缩略
 	const leftBudget = Math.max(4, cols - 6 - fullWidth - 3);
 	const leftPlans: Seg[][] = [
 		[count(false), ...bodyTag, ...news],
@@ -211,7 +215,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	let x = 2; // 外框 1 列 + 左侧 1 列留白
 	const maxLabelW = Math.max(4, cols - 10);
 	btns.forEach((b, i) => {
-		const keyPrefix = `(${b.key}) `;
+		const keyPrefix = `(${b.key})`;
 		const recSuffix = b.recommended ? "★" : "";
 		const clippedText = clipAnsi(b.text, Math.max(1, maxLabelW - visibleWidth(keyPrefix) - visibleWidth(recSuffix)));
 		const label = `${keyPrefix}${clippedText}${recSuffix}`;
@@ -228,10 +232,10 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 		const star = c.rec ? theme.fg("warning", "★") : "";
 		if (focus === "nav" && c.i === curBtn) {
 			if (!theme.native) return theme.focus(` ${cursorGlyph} ${c.label} `);
-			const inner = ` ${theme.bold(theme.fg("accent", cursorGlyph))} ${theme.bold(theme.fg(keyTone, `(${c.key})`))} ${theme.bold(theme.fg("text", c.text))}${star} `;
+			const inner = ` ${theme.bold(theme.fg("accent", cursorGlyph))} ${theme.bold(theme.fg(keyTone, `(${c.key})`))}${theme.bold(theme.fg("text", c.text))}${star} `;
 			return theme.bgFill("selectedBg", inner);
 		}
-		return `   ${theme.fg(keyTone, `(${c.key})`)} ${theme.bold(theme.fg("text", c.text))}${star} `;
+		return `   ${theme.fg(keyTone, `(${c.key})`)}${theme.bold(theme.fg("text", c.text))}${star} `;
 	};
 
 	// ---------- 竖向分配：顶栏 + 列标题两行 + 正文 + 分隔线 + 按钮 + 提示行 + 底边；高度不够时从次要的行省起 ----------
@@ -265,23 +269,24 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 		lines.push(surface("toolPendingBg", narrow ? `${frame(box.teeRight)}${rule(cols - 2)}${frame(box.teeLeft)}` : `${frame(box.teeRight)}${rule(left)}${theme.fg(divTone, box.cross)}${rule(right + 2)}${frame(box.teeLeft)}`));
 	}
 
-	// ---------- 左列：地方够每件两行（编号 + 徽章 + 任务名 / 标题），不够退成每件一行 ----------
-	const twoRow = body >= items.length * 2 && body >= 4;
-	const per = twoRow ? 2 : 1;
-	const first = twoRow ? 0 : Math.max(0, Math.min(sel - Math.floor(body / 2), items.length - body));
+	// ---------- 左列：空间充裕每件 2 行 + 项间 1 空行（明确区分项内折行与不同事项）；放不下全部则退成每件 1 行 ----------
+	const spaced = body >= items.length * 3 - 1 && body >= 4;
+	const per = spaced ? 3 : 1;
+	const first = spaced ? 0 : Math.max(0, Math.min(sel - Math.floor(body / 2), items.length - body));
 	const keyWidth = Math.min(8, Math.max(...items.map(it => visibleWidth(keyLabel(it)))));
 	const listCell = (r: number): { text: string; chosen: boolean } => {
+		if (spaced && r % 3 === 2) return { text: " ".repeat(left), chosen: false };
 		const i = first + Math.floor(r / per);
 		const it = items[i];
 		if (!it) return { text: " ".repeat(left), chosen: false };
 		const chosen = i === sel;
-		const second = twoRow && r % 2 === 1;
+		const second = spaced && r % 3 === 1;
 		const room = Math.max(1, left - 4); // 左侧 3 列标记/缩进，右侧留 1 列呼吸空隙
 		let cell: string;
 		if (second) cell = `   ${theme.fg(chosen ? "text" : "muted", clipAnsi(it.title, room))}`;
 		else {
 			const key = padAnsi(clipAnsi(keyLabel(it), keyWidth), keyWidth);
-			const name = clipAnsi(twoRow ? it.task : it.title, Math.max(1, room - keyWidth - 8));
+			const name = clipAnsi(spaced ? it.task : it.title, Math.max(1, room - keyWidth - 8));
 			cell = `${chosen ? ` ${theme.bold(theme.fg("accent", cursorGlyph))} ` : "   "}${chosen ? theme.bold(key) : theme.fg("muted", key)} ${kindBadge(it.kind, theme)} ${chosen ? theme.bold(name) : name}`;
 		}
 		hits.push({ row: lines.length, from: 1, to: 1 + left, act: { t: "sel", i } });
@@ -305,7 +310,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 
 	// ---------- 分隔线、决策操作栏、底栏工具条、底边 ----------
 	if (sepRow) lines.push(surface("toolPendingBg", narrow ? `${frame(box.teeRight)}${rule(cols - 2)}${frame(box.teeLeft)}` : `${frame(box.teeRight)}${rule(left)}${theme.fg(divTone, box.teeUp)}${rule(right + 2)}${frame(box.teeLeft)}`));
-	if (fallback) lines.push(framed("toolPendingBg", ` ${theme.fg("warning", clipAnsi(p.kind === "do" ? "按钮折叠：(F) 全屏 · D/E/C 直达" : "按钮折叠：(F) 全屏 · 1-9/E/C 直达", cols - 4))}`));
+	if (fallback) lines.push(framed("toolPendingBg", ` ${theme.fg("warning", clipAnsi(p.kind === "do" ? "按钮折叠：(F)全屏 · D/E/C 直达" : "按钮折叠：(F)全屏 · 1-9/E/C 直达", cols - 4))}`));
 	else {
 		for (const cells of btnRows) {
 			for (const c of cells) hits.push({ row: lines.length, from: c.from, to: c.to, act: c.act });
@@ -315,10 +320,13 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	if (hintRow) {
 		const innerW = cols - 4;
 		const footRow = lines.length;
-		const pair = (k: string, label: string, tone: FgToken = "accent") => ({
-			plain: `${k} ${label}`,
-			styled: `${theme.fg(tone, k)} ${theme.fg("muted", label)}`,
-		});
+		const pair = (k: string, label: string, tone: FgToken = "accent") => {
+			const sep = k.endsWith(")") ? "" : " ";
+			return {
+				plain: `${k}${sep}${label}`,
+				styled: `${theme.fg(tone, k)}${sep}${theme.fg("muted", label)}`,
+			};
+		};
 		const openSeg = { ...pair("(O)", "原文"), act: { t: "open" } as PanelAction };
 		const closeSeg = { ...pair("(Esc)", "关闭"), act: { t: "close" } as PanelAction };
 		const toolsPlain = `${openSeg.plain}  ${closeSeg.plain}`;

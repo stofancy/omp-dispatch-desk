@@ -100,3 +100,22 @@ test("任务名含空格或有同前缀的任务时，按完整任务名认出�
 	expect(turnTasks(l, [{ role: "custom", customType: "dispatch-desk-inbox", content: "source=slack | who=Bo | task=Google AI 额度 | owner=agent://T0" }])).toEqual(["Google AI 额度"]);
 	expect(turnTasks(l, [{ role: "custom", customType: "dispatch-desk-report", content: "[REPORT · task Google AI 额度 / T1 · review passed by R]" }])).toEqual(["Google AI 额度"]);
 });
+
+test("程序贴的汇报卡片叫醒的一轮：标头写汇报备注和是哪份汇报，不退成「被叫醒」；任务级的汇报也认得出是哪个任务", () => {
+	const card = (what: string) => ({ role: "custom", customType: "dispatch-desk-report", timestamp: 8, content: `📄 汇报 · ${what}｜结论｜来自 Proj1｜lines/PROJ-1/reports/T1.md\n  结论一句\n[REPORT · task ${what}] The program showed the operator the card above…` });
+	expect(triggersOf(card("PROJ-1 / T1"))).toEqual([{ kind: "report", what: "PROJ-1 / T1" }]);
+	expect(headLabel(table, false, triggersOf(card("PROJ-1 / T1")), [])).toBe("📄 汇报备注 · PROJ-1 / T1");
+	expect(headLabel(table, false, triggersOf(card("PROJ-2")), ["Proj2"])).toBe("📄 汇报备注 · PROJ-2  ｜  📤 交出 · PROJ-2");
+	// 旧写法后面带审查结论：只取任务和事项
+	expect(triggersOf({ role: "custom", customType: "dispatch-desk-report", content: "[REPORT · task C / T1 · review passed by R]" })).toEqual([{ kind: "report", what: "C / T1" }]);
+	expect(triggersOf({ role: "custom", customType: "dispatch-desk-report", content: "没有给模型的那一行" })).toEqual([]);
+	expect(tailTriggers([card("PROJ-1")]).map(t => t.triggers[0].kind)).toEqual(["report"]);
+	// 屏幕上的摘要到给模型的那一行为止
+	expect(rowFor(table, "dispatch-desk-report", card("PROJ-1").content)).toBe("📄 汇报 · PROJ-1｜结论｜来自 Proj1｜lines/PROJ-1/reports/T1.md\n  结论一句");
+	// 任务级的汇报（方括号里只有任务名）也附上那个任务的任务卡；同前缀的任务不误认
+	expect(turnTasks(table, [card("PROJ-1")])).toEqual(["PROJ-1"]);
+	expect(turnTasks(table, [card("PROJ-1 / T1")])).toEqual(["PROJ-1"]);
+	const l = foldEvents(["Google AI 额度", "Google"].map((line, i) => JSON.stringify({ ts: "2026-12-01T00:00:00Z", sid: "s", kind: "task", line, agent: `T${i}`, done_when: "x" })));
+	expect(turnTasks(l, [card("Google AI 额度")])).toEqual(["Google AI 额度"]);
+	expect(turnTasks(l, [card("Google")])).toEqual(["Google"]);
+});

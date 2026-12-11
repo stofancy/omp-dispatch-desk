@@ -1,6 +1,6 @@
 // 任务表：全局一份只追加的事件日志 tasks/events.jsonl。所有状态都从事件折叠出来。
 // 事件里的字段名 line 就是任务名（沿用旧数据的字段名）。
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ERRLOG, TASKS } from "./paths";
 
@@ -371,6 +371,60 @@ function fold(l: Table, ev: Ev): void {
 export function append(ev: Omit<Ev, "ts">): void {
 	mkdirSync(dirname(EVENTS), { recursive: true });
 	appendFileSync(EVENTS, `${JSON.stringify({ ts: new Date().toISOString(), ...ev })}\n`);
+}
+
+// 任务表的跨进程锁：几个 omp 进程和各自的定时器都会「读表 → 判断 → 记一笔」，排队做才不会各自读到旧表后做两遍。
+// fn 要同步跑完。等了 waitMs 还拿不到锁返回 undefined（调用方这一轮跳过，下一轮再来）；
+// 持锁的进程崩了留下的锁文件，超过 LOCK_STALE_MS 后清掉
+const LOCK_STALE_MS = 10_000;
+let lockDepth = 0;
+const pause = (ms: number) => {
+	try {
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+	} catch {
+		// 环境不支持同步等待：立刻重试
+	}
+};
+export function withTableLock<T>(fn: () => T, opts: { path?: string; waitMs?: number } = {}): T | undefined {
+	if (lockDepth > 0) return fn(); // 同一进程里嵌套调用：外层已经拿着锁
+	const lock = opts.path ?? `${EVENTS}.lock`;
+	const deadline = Date.now() + (opts.waitMs ?? 1_500);
+	mkdirSync(dirname(lock), { recursive: true });
+	for (;;) {
+		try {
+			writeFileSync(lock, `${process.pid} ${Date.now()}\n`, { flag: "wx" });
+			break;
+		} catch (err) {
+			if ((err as { code?: string }).code !== "EEXIST") throw err;
+			let age: number;
+			try {
+				age = Date.now() - statSync(lock).mtimeMs;
+			} catch {
+				continue; // 刚好被释放：马上再拿
+			}
+			if (age > LOCK_STALE_MS) {
+				try {
+					unlinkSync(lock);
+				} catch {
+					// 别的进程先清掉了
+				}
+				continue;
+			}
+			if (Date.now() >= deadline) return undefined;
+			pause(20);
+		}
+	}
+	lockDepth++;
+	try {
+		return fn();
+	} finally {
+		lockDepth--;
+		try {
+			unlinkSync(lock);
+		} catch {
+			// 锁文件已经不在
+		}
+	}
 }
 
 export function writeAtomic(path: string, content: string): void {

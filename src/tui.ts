@@ -25,7 +25,7 @@ export interface UiTheme {
 	italic(text: string): string;
 	inverse(text: string): string;
 	focus(text: string): string; // 当前聚焦的按钮：主题的选中底色 + 强调色粗体；兜底用粗体反白
-	symbols: { box: BoxSymbols };
+	symbols: { box: BoxSymbols; glyph(key: string, fallback: string): string };
 }
 
 // ---------- 宽度、截断、折行 ----------
@@ -227,7 +227,7 @@ function fallbackTheme(): UiTheme {
 		italic: ansiItalic,
 		inverse: ansiInverse,
 		focus: text => (text === "" ? "" : `${ESC}[1;7m${text}${ESC}[22;27m`),
-		symbols: { box: FALLBACK_BOX },
+		symbols: { box: FALLBACK_BOX, glyph: (_key, fallback) => fallback },
 	};
 }
 
@@ -240,7 +240,7 @@ interface RawTheme {
 	bold?(text: string): unknown;
 	italic?(text: string): unknown;
 	inverse?(text: string): unknown;
-	symbols?: { box?: Record<string, unknown>; sharp?: Record<string, unknown> };
+	symbols?: { box?: Record<string, unknown>; sharp?: Record<string, unknown>; symbol?(key: string): unknown };
 }
 
 // omp 的 theme 遇到主题里没有的色会抛错：每次调用都接住，缺的色换相近色
@@ -313,6 +313,7 @@ function nativeTheme(raw: RawTheme): UiTheme {
 				teeRight: glyph(round.teeRight ?? sharp.teeRight, FALLBACK_BOX.teeRight), teeLeft: glyph(round.teeLeft ?? sharp.teeLeft, FALLBACK_BOX.teeLeft), teeDown: glyph(round.teeDown ?? sharp.teeDown, FALLBACK_BOX.teeDown),
 				teeUp: glyph(round.teeUp ?? sharp.teeUp, FALLBACK_BOX.teeUp), cross: glyph(round.cross ?? sharp.cross, FALLBACK_BOX.cross),
 			},
+			glyph: (key, fallback) => glyph(typeof raw.symbols?.symbol === "function" ? attempt(() => raw.symbols?.symbol?.(key)) : undefined, fallback),
 		},
 	};
 }

@@ -134,6 +134,11 @@ test("omp 传来的 theme：颜色、底色、盒框都用它的；缺某个色�
 	expect(resolveTheme({}).native).toBe(false);
 	expect(resolveTheme(null).native).toBe(false);
 	expect(resolveTheme(theme)).toBe(theme); // 已经适配过的原样用
+	// omp 传来的 symbols.symbol(key)：单列符号透传，宽于 1 列或缺失时回退默认值
+	const withSym = resolveTheme({ fg: (_t: string, s: string) => s, symbols: { symbol: (k: string) => (k === "nav.cursor" ? "➤" : k === "wide" ? "中文" : "") } });
+	expect(withSym.symbols.glyph("nav.cursor", "❯")).toBe("➤");
+	expect(withSym.symbols.glyph("wide", "❯")).toBe("❯");
+	expect(withSym.symbols.glyph("missing", "▎")).toBe("▎");
 });
 
 test("renderMdLines：标题、粗体、行内代码去掉标记并上色；列表续行悬挂缩进；每行都不超宽", () => {

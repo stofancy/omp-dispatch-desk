@@ -62,10 +62,9 @@ test("按 Down 选中第二件后重画：选中标记落在第二件，按钮�
 	const st1 = step(st0, "down");
 	const p1 = paintPanel(items, st1, 100, 14);
 	expect(marked(st1).join("\n")).toContain("第二件");
-	expect(marked(st1)[0]).toContain("> T2 [动手]");
-	expect(plainOf(p1.lines).join("\n")).toContain("> (D) 已完成");
+	expect(marked(st1)[0]).toContain("❯ T2 [动手]");
+	expect(plainOf(p1.lines).join("\n")).toContain("❯ (D) 已完成");
 	expect(plainOf(p1.lines).join("\n")).not.toContain("[ ("); // 无双重括号
-	expect(plainOf(p1.lines).join("\n")).not.toContain("★"); // 不用易错位的宽窄歧义星星
 	expect(keyAction("1", items, st1, 5)).toBeUndefined();
 	expect(keyAction("d", items, st1, 5)).toEqual({ t: "done" });
 	expect(keyAction("D", items, st1, 5)).toEqual({ t: "done" });
@@ -88,7 +87,7 @@ test("f 交给外层重开全屏；点操作栏、底栏工具和列表落到对
 	const listRow = plain.findIndex(l => l.includes("第二件"));
 	expect(hitAt(p, listRow, 1)).toEqual({ t: "sel", i: 1 });
 	expect(hitAt(p, listRow - 1, 5)).toEqual({ t: "sel", i: 1 }); // 一件占两行，两行都点得到
-	expect(buttonsOf(items[0]).map(b => b.label)).toEqual(["(1) 甲 推荐", "(2) 乙", "(E) 自定义批复", "(C) 会话追问"]);
+	expect(buttonsOf(items[0]).map(b => b.label)).toEqual(["(1) 甲★", "(2) 乙", "(E) 自定义批复", "(C) 会话追问"]);
 	expect(allButtonsOf(items[0]).map(b => b.act)).toEqual([{ t: "pick", option: "甲" }, { t: "pick", option: "乙" }, { t: "text" }, { t: "chat" }]);
 });
 
@@ -109,10 +108,10 @@ test("方向键：左右只在核心决策操作里移动，到头就停不绕�
 	const rec: Pending[] = [{ ...base, key: "#9", kind: "decide", n: 9, title: "t", options: opts, recommend: "乙" }];
 	expect(keyAction("enter", rec, { sel: 0, scroll: 0, full: false }, 5)).toEqual({ t: "pick", option: "乙" });
 	expect(keyAction("left", rec, { sel: 0, scroll: 0, full: false }, 5)).toEqual({ btn: 0, focus: "nav" });
-	// 画面上聚焦的按钮带 >，底栏收拢导航与工具键
+	// 画面上聚焦的按钮带 ❯，底栏收拢导航与工具键
 	const painted = plainOf(paintPanel(items, { ...st, btn: 1 }, 100, 14).lines).join("\n");
-	expect(painted).toContain("> (2) 乙");
-	expect(painted).not.toContain("> (1) 甲 推荐");
+	expect(painted).toContain("❯ (2) 乙");
+	expect(painted).not.toContain("❯ (1) 甲★");
 	expect(painted).toContain("↑↓ 切项  ←→ 选操作  Enter 确认  Tab 滚正文");
 	expect(painted).toContain("(O) 原文  (Esc) 关闭");
 });
@@ -134,9 +133,9 @@ test("切到另一件自动聚焦它推荐的选项、回到操作栏；已经�
 	expect(keyAction("k", list, { ...st, sel: 1 }, 5)).toEqual({ sel: 0, scroll: 0, btn: 0, focus: "nav" });
 	expect(keyAction("up", list, st, 5)).toEqual({ focus: "nav" });
 	expect(keyAction("down", list, { ...st, sel: 2 }, 5)).toEqual({ focus: "nav" });
-	// 新选中的那件画出来时 > 在它推荐的按钮上
+	// 新选中的那件画出来时 ❯ 在它推荐的按钮上
 	const next = { ...st, ...(keyAction("down", list, st, 5) as Partial<PanelState>) };
-	expect(plainOf(paintPanel(list, next, 100, 16).lines).join("\n")).toContain("> (2) 乙 推荐");
+	expect(plainOf(paintPanel(list, next, 100, 16).lines).join("\n")).toContain("❯ (2) 乙★");
 });
 
 test("Tab 把方向键交给正文：上下逐行滚，Enter 只回到操作栏不拍板；翻页、首尾键照常", () => {
@@ -177,11 +176,11 @@ test("Tab 把方向键交给正文：上下逐行滚，Enter 只回到操作栏�
 	const empty: PanelState = { sel: 0, scroll: 0, full: false };
 	for (const id of ["up", "down", "left", "right", "enter", "tab", "pageDown", "1", "e", "c"]) expect(keyAction(id, [], empty, 5)).toBeUndefined();
 	expect(keyAction("escape", [], empty, 5)).toEqual({ t: "close" });
-	// 焦点在正文时：顶栏标「正文滚动」，中缝换成强调色，没有按钮带 >，底栏换成滚动说明
+	// 焦点在正文时：顶栏标「正文滚动」，中缝换成强调色，没有按钮带 ❯，底栏换成滚动说明
 	const painted = paintPanel(items, body, 100, 14);
 	const plain = plainOf(painted.lines).join("\n");
 	expect(plain).toContain("正文滚动");
-	expect(plain).not.toContain("> (");
+	expect(plain).not.toContain("❯ (");
 	expect(plain).toContain("↑↓ 滚动  PgUp/PgDn 翻页  Tab/Enter 回操作栏");
 	expect(painted.lines[4]).toContain("\x1b[36m│"); // 兜底主题的 borderAccent
 	expect(paintPanel(items, nav, 100, 14).lines[4]).not.toContain("\x1b[36m│");
@@ -225,17 +224,17 @@ test("右栏分区：主标题、选项、推荐理由、背景依次出现，�
 	const painted = paintPanel([p], { sel: 0, scroll: 0, full: false }, 120, 40);
 	const plain = rightPane(painted.lines);
 	const at = (s: string) => plain.findIndex(l => l.includes(s));
-	const order = ["先修掉档吗", "选项", "(1) 甲 推荐", "推荐理由", "影响最大", "背景", "续上后掉到 sonnet", "汇报原文"].map(at);
+	const order = ["先修掉档吗", "▎ 选项", "(1) 甲★", "▎ 推荐理由", "影响最大", "▎ 背景", "续上后掉到 sonnet", "▎ 汇报原文"].map(at);
 	expect(order.every(i => i >= 0)).toBe(true);
 	expect([...order].sort((a, b) => a - b)).toEqual(order);
 	const raw = painted.lines.join("\n");
-	expect(raw).toContain("\x1b[1;7m > (1) 甲 推荐 \x1b[22;27m"); // 兜底主题：粗体反白整块胶囊，无外围方括号
+	expect(raw).toContain("\x1b[1;7m ❯ (1) 甲★ \x1b[22;27m"); // 兜底主题：粗体反白整块胶囊，无外围方括号
 	expect(raw).not.toContain("\x1b[1;30;46m");
-	// 没聚焦时：主选项键帽警示色、文字粗体、推荐绿色，次要操作键帽强调色+文字粗体
+	// 没聚焦时：主选项键帽警示色、文字粗体、紧凑星标警示色，次要操作键帽强调色+文字粗体
 	const other = paintPanel([p], { sel: 0, scroll: 0, full: false, btn: 1 }, 120, 40).lines.join("\n");
 	expect(other).toContain("\x1b[33m(1)");
-	expect(other).toContain("\x1b[32m推荐");
-	expect(other).toContain("\x1b[1;7m > (2) 乙 \x1b[22;27m");
+	expect(other).toContain("\x1b[33m★");
+	expect(other).toContain("\x1b[1;7m ❯ (2) 乙 \x1b[22;27m");
 	expect(other).toContain("\x1b[36m(E)");
 	expect(other).toContain("\x1b[1m");
 	expect(other).toContain("自定义批复");
@@ -260,12 +259,12 @@ test("顶栏：宽屏点「全屏」切换；窄屏全屏时写「退出全屏�
 	const p: Pending = { ...base, key: "#3", kind: "decide", n: 3, title: "t", options: opts };
 	const wide = paintPanel([p], { sel: 0, scroll: 0, full: false }, 120, 20, "会话有新回复");
 	const top = stripAnsi(wide.lines[0]);
-	expect(top.startsWith("╭─ 批示台 · 1 件 (1/1) · 会话有新回复 ─")).toBe(true);
+	expect(top.startsWith("╭─ 批示台 · 1 件 (1/1) · ● 会话有新回复 ─")).toBe(true);
 	expect(top.endsWith(" (F) 全屏 ─╮")).toBe(true);
 	const col = Bun.stringWidth(top.split("(F) 全屏")[0]);
 	expect(hitAt(wide, 0, col + 1)).toEqual({ t: "full" });
 	expect(hitAt(wide, 0, col - 1)).toBeUndefined();
-	expect(wide.lines[0]).toContain("\x1b[1m\x1b[33m会话有新回复"); // 警示色粗体
+	expect(wide.lines[0]).toContain("\x1b[1m\x1b[33m● 会话有新回复"); // 警示色粗体 + 圆点符号
 	expect(wide.lines[0].startsWith("\x1b[48;5;233m")).toBe(true); // 顶栏自己的底色
 	const narrow = stripAnsi(paintPanel([p], { sel: 0, scroll: 0, full: true }, 70, 20, "会话有新回复").lines[0]);
 	expect(narrow).toContain("(F) 退出全屏");
@@ -323,7 +322,7 @@ test("汇报开头的要你定块上面已经分区画过：正文里剥掉不�
 		// 整份汇报只有这个块：写一句说明
 		fs.writeFileSync(f, "要你定：今天上线吗\n- 做 → 今天全量上线\n- 不做 → 推到下周再发\n推荐：做（窗口今天关闭）\n");
 		const [only] = pendingList(foldEvents([ev("ask", { n: 6, text: "今天上线吗", report: f })]));
-		expect(rightPane(paintPanel([only], { sel: 0, scroll: 0, full: false }, 120, 40).lines).join("\n")).toContain("（以上已含全部要点，按 (O) 可查原文）");
+		expect(rightPane(paintPanel([only], { sel: 0, scroll: 0, full: false }, 120, 40).lines).join("\n")).toContain("(以上已含全部要点，按 (O) 可查原文)");
 		// 程序代写的提问文件里还有一行背景：上面的「背景」区画过，正文里也不重复
 		const g = `${dir}/ask.md`;
 		writeAskFile(g, { text: "先修掉档吗", background: "续上后掉到 sonnet", options: [{ option: "修", consequence: "续上后还是 opus" }, { option: "不修", consequence: "继续掉档" }], recommend: "修", why: "影响所有任务", body: "更多细节在这里" });
@@ -402,7 +401,7 @@ test("宽屏、标准屏、窄屏：行数正好、每一行正好铺满宽度�
 				expect(btnHits.map(h => h.act)).toEqual(buttons.map(b => b.act));
 				btnHits.forEach((h, i) => {
 					const focused = focus === "nav" && i === st.btn;
-					expect(colsOf(plain[h.row], h.from, h.to)).toBe(`${focused ? " > " : "   "}${buttons[i].label} `);
+					expect(colsOf(plain[h.row], h.from, h.to)).toBe(`${focused ? " ❯ " : "   "}${buttons[i].label} `);
 					expect(hitAt(painted, h.row, h.from)).toEqual(buttons[i].act);
 					expect(hitAt(painted, h.row, h.to - 1)).toEqual(buttons[i].act);
 					expect(hitAt(painted, h.row, h.to)).not.toEqual(buttons[i].act);
@@ -427,7 +426,7 @@ test("宽屏、标准屏、窄屏：行数正好、每一行正好铺满宽度�
 						expect(colsOf(plain[h.row], h.from, h.to).trim().length).toBeGreaterThan(0);
 					}
 					const chosen = selHits.filter(h => h.act.i === sel).map(h => plain[h.row]);
-					expect(chosen[0]).toContain(`┃ > ${sel === 1 ? "T20 " : `#45${sel === 0 ? 3 : 4}`} ${["[拍板]", "[动手]", "[放行]"][sel]} ${list[sel].task.slice(0, 6)}`);
+					expect(chosen[0]).toContain(`┃ ❯ ${sel === 1 ? "T20 " : `#45${sel === 0 ? 3 : 4}`} ${["[拍板]", "[动手]", "[放行]"][sel]} ${list[sel].task.slice(0, 6)}`);
 					expect(chosen[1].startsWith("┃   ")).toBe(true);
 					// 没选中的行：徽章和选中行的徽章在同一列
 					const badgeCol = (l: string) => Bun.stringWidth(l.slice(0, l.search(/\[(拍板|动手|放行)\]/)));
@@ -447,7 +446,7 @@ test("左列地方不够每件两行时退成每件一行，选中的那件留�
 	expect(selHits.length).toBe(painted.page);
 	const chosen = plain.filter(l => l.startsWith("┃"));
 	expect(chosen.length).toBe(1);
-	expect(chosen[0]).toContain("┃ > #8 [拍板] 第 8 件的标题");
+	expect(chosen[0]).toContain("┃ ❯ #8 [拍板] 第 8 件的标题");
 	for (const l of painted.lines) expect(visibleWidth(l)).toBe(100);
 	// 选中行整行铺选中底色
 	const raw = painted.lines[plain.findIndex(l => l.startsWith("┃"))];
@@ -535,13 +534,13 @@ test("omp 传来深色或浅色 theme：底色、强调色、盒框都走它的�
 				const body = l.slice(0, l.lastIndexOf("\x1b[49m"));
 				for (const m of body.matchAll(/\x1b\[(?:0|49)m/g)) expect(body.slice((m.index ?? 0) + m[0].length).startsWith(own)).toBe(true);
 			}
-			// 聚焦按钮：选中底色胶囊内保持双色键帽（警示色）+ 选项文字（主色粗体）+ 推荐（绿色）
-			const btnRow = painted.lines.find(l => stripAnsi(l).includes("> (1) 甲 推荐"))!;
+			// 聚焦按钮：选中底色胶囊内保持双色键帽（警示色）+ 选项文字（主色粗体）+ 紧凑星标（警示色）
+			const btnRow = painted.lines.find(l => stripAnsi(l).includes("❯ (1) 甲★"))!;
 			expect(btnRow).toContain(`${theme.bgOf("selectedBg")}`);
 			expect(btnRow).toContain(`${theme.fgOf("warning")}(1)`);
 			expect(btnRow).toContain(`${theme.fgOf("text")}甲`);
-			expect(btnRow).toContain(`${theme.fgOf("success")}推荐`);
-			expect([...theme.used]).toEqual(expect.arrayContaining(["statusLineBg", "toolPendingBg", "selectedBg", "border", "borderMuted", "borderAccent", "accent", "success", "muted", "warning"]));
+			expect(btnRow).toContain(`${theme.fgOf("warning")}★`);
+			expect([...theme.used]).toEqual(expect.arrayContaining(["statusLineBg", "toolPendingBg", "selectedBg", "border", "borderMuted", "borderAccent", "accent", "muted", "warning"]));
 			if (cols >= 72) expect(raw).toContain(theme.fgOf("mdCode")); // 背景区按 Markdown 上色
 		}
 	}

@@ -7,15 +7,16 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Step, dueHandbacks, lastStep } from "./agents";
-import { type Trigger, headLabel, headLine, rowFor, tailTriggers } from "./heads";
+import { type Trigger, headLabel, headLine, reportWhat, rowFor, tailTriggers } from "./heads";
 import { type Fault, faults, readHealth } from "./health";
 import { HEADS, HELD, PLUGIN_ROOT, WATCH_PLAN } from "./paths";
 import { settings } from "./rules";
 import { sources } from "./setup";
 import { pendingCards } from "./panel";
-import { pendingList } from "./pending";
+import { parseReportHead, pendingList } from "./pending";
 import { type Table, liveWatch, logError, openItems, openTasks, readTable, writeAtomic } from "./table";
 import type { Monitoring } from "./views";
+import { type FgToken, type UiTheme, clipAnsi, clipHead, fillSurface, padAnsi, renderMdLines, resolveTheme, visibleWidth, wrapText } from "./tui";
 import { observed, watchPlan } from "./watch";
 import { planWatching, readPrStatus } from "./prs";
 
@@ -49,7 +50,7 @@ const LOADED = codeStamp();
 interface Job { id: string; type?: string; agentId?: string; startTime?: number }
 interface Rows { render(width: number): string[] }
 interface Ui {
-	setWidget?(key: string, content: string[] | (() => Rows) | undefined, options?: { placement: "aboveEditor" | "belowEditor" }): void;
+	setWidget?(key: string, content: string[] | ((tui?: unknown, theme?: unknown) => Rows) | undefined, options?: { placement: "aboveEditor" | "belowEditor" }): void;
 	rerenderMessage?(timestamp: number): void;
 }
 interface Message { customType: string; content: string; display: boolean; attribution: "agent" }
@@ -61,52 +62,101 @@ export interface ScreenDeps {
 	send(message: Message): void; // 给主会话送一条消息并叫醒它
 }
 
-export const width = (s: string): number => (globalThis as { Bun?: { stringWidth(s: string): number } }).Bun?.stringWidth(s) ?? s.length;
 const cols = () => process.stdout.columns ?? 100;
-export function clipTo(s: string, max: number): string {
-	if (width(s) <= max) return s;
-	let out = s;
-	while (out.length > 1 && width(out) > max - 1) out = out.slice(0, -1);
-	return `${out}…`;
-}
 const minutes = (ms: number) => Math.max(0, Math.round(ms / 60_000));
 const span = (min: number) => (min < 60 ? `${min} 分钟` : `${Math.floor(min / 60)} 小时${min % 60 ? ` ${min % 60} 分` : ""}`);
 
-// 按宽度折行（按显示宽度，中文算两格）
-export function wrap(s: string, max: number): string[] {
+// ---------- 汇报卡片：四边闭合的圆角框 + 实心底色 ----------
+export const REPORT_FOLD = 5; // 折叠时正文显示的行数；只多出一行时不折
+// 卡片的每一行都铺满 max 列的底色，左右竖框贯穿全部正文行：长汇报滚到哪一行都看得出还在卡片里
+function reportCard(content: string, shownText: string, expanded: boolean, max: number, theme: UiTheme): string[] {
+	const user = shownText.split("\n");
+	const head = parseReportHead(user[0]) ?? { what: reportWhat(content) ?? "", title: user[0], updated: false, path: "" };
+	const gist = user.slice(1).map(l => (l.startsWith("  ") ? l.slice(2) : l)).join("\n");
+	const inner = max - 4;
+	if (inner < 8) return [`汇报 · ${head.what}`, head.title, ...gist.split("\n")].filter(Boolean).flatMap(l => wrapText(l, Math.max(1, max))).map(l => clipAnsi(l, max, ""));
+	const box = theme.symbols.box;
+	const edge = (t: string) => theme.fg(head.updated ? "warning" : "border", t);
+	const surface = (row: string) => fillSurface(theme, "customMessageBg", row, max);
+	const framed = (body: string) => surface(`${edge(box.vertical)} ${padAnsi(body, inner)} ${edge(box.vertical)}`);
+	// 上下边：╭─ 文字 ───╮。文字放不下就截断，至少留一格横线
+	const border = (left: string, right: string, text: string) => {
+		if (!text) return surface(edge(`${left}${box.horizontal.repeat(max - 2)}${right}`));
+		const fill = Math.max(1, max - 5 - visibleWidth(text));
+		return surface(`${edge(`${left}${box.horizontal}`)} ${text} ${edge(`${box.horizontal.repeat(fill)}${right}`)}`);
+	};
 	const out: string[] = [];
-	let rest = s;
-	while (width(rest) > max) {
-		let cut = rest.length;
-		while (cut > 1 && width(rest.slice(0, cut)) > max) cut--;
-		out.push(rest.slice(0, cut));
-		rest = rest.slice(cut);
+
+	const tag = head.updated ? " [已更新]" : "";
+	const label = clipAnsi(`汇报${head.what ? ` · ${head.what}` : ""}${head.source ? ` · 来自 ${head.source}` : ""}`, max - 6 - visibleWidth(tag));
+	out.push(border(box.topLeft, box.topRight, `${theme.bold(theme.fg("customMessageLabel", label))}${tag ? theme.bold(theme.fg("warning", tag)) : ""}`));
+
+	const body = renderMdLines(gist, inner, theme);
+	const titled = !!head.title && head.title !== head.what;
+	if (titled) {
+		const rows = wrapText(head.title, inner);
+		for (const t of rows.length > 2 ? [rows[0], clipAnsi(`${rows[1]}…`, inner)] : rows) out.push(framed(theme.bold(t)));
+		if (body.length) out.push(surface(`${edge(box.teeRight)}${theme.fg("borderMuted", box.horizontal.repeat(max - 2))}${edge(box.teeLeft)}`));
 	}
-	out.push(rest);
+
+	const foldable = body.length > REPORT_FOLD + 1;
+	const folded = foldable && !expanded;
+	for (const l of folded ? body.slice(0, REPORT_FOLD) : body) out.push(framed(l));
+
+	// 底边：折叠时写还有几行和展开键，展开的长汇报写明结束的是哪一份，路径放在最后（截开头、留文件名）
+	const room = max - 6;
+	const path = (used: number) => {
+		const left = room - used - 3;
+		return head.path && left >= 8 ? ` · ${theme.fg("dim", clipHead(head.path, left))}` : "";
+	};
+	let foot: string;
+	if (folded) {
+		const more = `▸ 还有 ${body.length - REPORT_FOLD} 行`;
+		const core = `${more} · 按 Ctrl+O 展开`;
+		foot = visibleWidth(core) > room ? theme.fg("accent", clipAnsi(core, room)) : `${theme.fg("accent", more)} · 按 ${theme.bold(theme.fg("accent", "Ctrl+O"))} 展开${path(visibleWidth(core))}`;
+	} else if (foldable) {
+		const tail = " · 按 Ctrl+O 折叠";
+		const what = head.what ? ` · ${clipAnsi(head.what, Math.max(4, room - visibleWidth(tail) - 8 - 14))}` : "";
+		const core = `汇报结束${what}${tail}`;
+		foot = visibleWidth(core) > room ? theme.fg("muted", clipAnsi(core, room)) : `${theme.fg("muted", "汇报结束")}${theme.fg("customMessageLabel", what)} · 按 ${theme.bold(theme.fg("accent", "Ctrl+O"))} 折叠${path(visibleWidth(core))}`;
+	} else foot = head.path ? theme.fg("dim", clipHead(head.path, room)) : "";
+	out.push(border(box.bottomLeft, box.bottomRight, foot));
 	return out;
 }
 
-// 插件自己送进会话的消息（外部消息、被压着的交回、久未交回）在屏幕上画成一行；展开（omp 的展开键）才显示给模型看的原文。
+// ---------- 外部消息、代送的交回、久未交回：一行事件条 ----------
+const BAR_TONE: Record<string, FgToken> = { "dispatch-desk-inbox": "warning", "dispatch-desk-handback": "borderAccent", "dispatch-desk-stall": "error" };
+// 左边一条语义色粗条 + 摘要 + 右边暗色的展开提示；展开后原文每行带一条连续的细竖线，和别的输出分得开
+function eventBar(customType: string, summary: string, content: string, expanded: boolean, max: number, theme: UiTheme): string[] {
+	const tone = BAR_TONE[customType] ?? "border";
+	const room = Math.max(1, max - 2);
+	const hint = ` · Ctrl+O ${expanded ? "折叠" : "展开"}`;
+	const withHint = room >= 30;
+	const lines = summary.split("\n").map((r, i) => {
+		const tail = i === 0 && withHint ? hint : "";
+		return clipAnsi(`${theme.fg(tone, "▎")} ${clipAnsi(r, room - visibleWidth(tail))}${tail ? theme.fg("dim", tail) : ""}`, max, "");
+	});
+	if (!expanded) return lines;
+	const rail = `${theme.fg("borderMuted", "│")}  `;
+	for (const raw of content.split("\n")) for (const piece of wrapText(raw.replace(/\t/g, "  "), Math.max(1, max - 3))) lines.push(clipAnsi(`${rail}${theme.fg("muted", piece)}`, max, ""));
+	return lines;
+}
+
+// 插件自己送进会话的消息在屏幕上怎么画。omp 把自己的 theme 作为第三个参数传进来（深浅主题跟着走）；没传就用兜底色。
 // omp 的界面组件只要求有 render(宽度)，这里不依赖它的组件库
-export function messageRow(message: { customType?: string; content?: unknown }, options?: { expanded?: boolean }) {
+export function messageRow(message: { customType?: string; content?: unknown }, options?: { expanded?: boolean }, rawTheme?: unknown) {
 	const content = typeof message.content === "string" ? message.content : "";
-	const row = rowFor(readTable(), message.customType ?? "", content) ?? content.split("\n")[0];
+	const type = message.customType ?? "";
+	const row = rowFor(readTable(), type, content) ?? content.split("\n")[0];
+	const report = type === "dispatch-desk-report";
 	return {
 		render(max: number): string[] {
-			const room = Math.max(2, max - 1);
-			if (message.customType === "dispatch-desk-report") {
-				const rows = row.split("\n").flatMap(r => wrap(r, room));
-				const limit = 6;
-				return (options?.expanded || rows.length <= limit
-					? rows
-					: [...rows.slice(0, limit - 1), clipTo("… Ctrl+O 展开结论", room)]).map(r => ` ${r}`);
-			}
-			const lines = row.split("\n").map(r => ` ${clipTo(r, room)}`);
-			if (!options?.expanded) return lines;
-			for (const raw of content.split("\n")) lines.push(...wrap(raw, Math.max(2, room - 2)).map(r => `   ${r}`));
-			return lines;
+			const theme = resolveTheme(rawTheme);
+			const width = Math.max(1, Math.floor(max));
+			return report ? reportCard(content, row, !!options?.expanded, width, theme) : eventBar(type, row, content, !!options?.expanded, width, theme);
 		},
-		isTranscriptBlockCompact: () => !options?.expanded,
+		// 汇报卡片不算紧凑块：和下面的工具日志、主会话发言之间留一行空
+		isTranscriptBlockCompact: () => (report ? false : !options?.expanded),
 	};
 }
 
@@ -153,7 +203,7 @@ export function createScreen(deps: ScreenDeps) {
 			turn.head = message.timestamp;
 			heads.set(message.timestamp, head);
 		}
-		return head.index === contentIndex ? `${headLine(head.label, cols(), width)}\n\n${text}` : undefined;
+		return head.index === contentIndex ? `${headLine(head.label, cols(), visibleWidth)}\n\n${text}` : undefined;
 	};
 
 	// ---------- 接收程序的故障、没人盯的盯办项 ----------
@@ -174,18 +224,27 @@ export function createScreen(deps: ScreenDeps) {
 	let shown = "";
 	const widget = (ui: Ui, jobs: Job[]) => {
 		const l = readTable();
-		const tail: string[] = [];
+		const tail: Array<{ tone: FgToken; text: string }> = [];
 		const busy = jobs.map(j => describe(l, j)).filter((s): s is string => !!s);
-		if (busy.length) tail.push(`🏃 在跑：${busy.join("；")}`);
-		if (current.length) tail.push(`⚠️ ${current.map(f => f.text).join("；")}`);
-		if (stale) tail.push("🔄 插件已更新：重启会话（omp -c）后生效");
+		if (busy.length) tail.push({ tone: "muted", text: `🏃 在跑：${busy.join("；")}` });
+		if (current.length) tail.push({ tone: "warning", text: `⚠️ 告警：${current.map(f => f.text).join("；")}` });
+		if (stale) tail.push({ tone: "accent", text: "🔄 插件已更新：重启会话（omp -c）后生效" });
 		const groups = pendingList(l);
 		const next = JSON.stringify([groups, tail]);
 		if (next === shown) return;
 		shown = next;
 		if (!groups.length && !tail.length) return ui.setWidget?.(WIDGET_KEY, undefined, { placement: "aboveEditor" });
-		// 画成行对象：按实际宽度折行，不受字符串数组 10 行的限制
-		ui.setWidget?.(WIDGET_KEY, () => ({ render: (w: number) => [...pendingCards(groups, w), ...tail.map(s => clipTo(s, Math.max(20, w - 1)))] }), { placement: "aboveEditor" });
+		// 画成行对象：按实际宽度排，不受字符串数组 10 行的限制；omp 把自己的 theme 作为第二个参数传给工厂函数
+		ui.setWidget?.(
+			WIDGET_KEY,
+			(_ui?: unknown, rawTheme?: unknown) => ({
+				render: (w: number) => {
+					const theme = resolveTheme(rawTheme);
+					return [...pendingCards(groups, w, theme), ...tail.map(t => theme.fg(t.tone, clipAnsi(t.text, Math.max(20, w - 1))))];
+				},
+			}),
+			{ placement: "aboveEditor" },
+		);
 	};
 
 	const stepOf = (agent: string): Step | undefined => {

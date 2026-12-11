@@ -866,3 +866,95 @@ test("直连与调度进程并发提问、放行、申请监听和记纠正，�
 		rmSync(root, { recursive: true, force: true });
 	}
 }, 10_000);
+
+test("直连会话只读心跳：过滤过期、已死 PID 与已解绑的陈旧心跳；unbindTask 顺带清理心跳", async () => {
+	const { activeDirectSessions, bindTask, touchDirectHeartbeat, unbindTask } = await import("./binding");
+	const dir = mkdtempSync(join(tmpdir(), "dispatch-hb-test-"));
+	try {
+		const now = 1_700_000_000_000;
+		bindTask("s1", "A", dir);
+		bindTask("s2", "B", dir);
+		bindTask("s3", "C", dir);
+		bindTask("s4", "D", dir);
+		touchDirectHeartbeat("s1", "A", { busy: true, step: "跑单元测试", pid: 1001, now }, dir);
+		touchDirectHeartbeat("s2", "B", { busy: false, pid: 1002, now: now - 35_000 }, dir); // 超 30s 过期
+		touchDirectHeartbeat("s3", "C", { busy: true, pid: 1003, now }, dir); // PID 已死
+		touchDirectHeartbeat("s4", "D", { busy: false, pid: 1004, now }, dir);
+		unbindTask("s4", dir); // 解绑顺带清心跳
+
+		const live = activeDirectSessions({ dir, now, checkPid: pid => pid !== 1003 });
+		expect(live.map(d => [d.task, d.busy, d.step])).toEqual([["A", true, "跑单元测试"]]);
+
+		// 心跳指向旧任务名（与绑定文件不一致）时也被忽略
+		touchDirectHeartbeat("s1", "OLD", { busy: false, pid: 1001, now }, dir);
+		expect(activeDirectSessions({ dir, now, checkPid: pid => pid !== 1003 })).toEqual([]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+deskTest("直连会话上线、上轮中断、新轮无工具、本轮第一步、空闲与退出时，调度主会话固定区按回合划界只读显示且 0 次 sendMessage", `
+	const { appendFileSync } = await import("node:fs");
+	const { createScreen } = await import("./screen");
+	const { stripAnsi } = await import("./tui");
+	registerTask("A", "OwnerA");
+	const directFile = join(HOME, "direct-a.jsonl");
+	// 1) 模拟上轮执行工具时被打断（JSONL 末尾留在旧工具调用，没有写最终回复）
+	writeFileSync(directFile, JSON.stringify({
+		type: "message",
+		timestamp: new Date().toISOString(),
+		message: { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { i: "上轮被打断的旧步骤" } }] },
+	}) + "\\n");
+
+	let idle = true;
+	ctx.isIdle = () => idle;
+	ctx.sessionManager.getSessionFile = () => directFile;
+	await start();
+	await commands.get("任务").handler("A", ctx);
+
+	const sends = [];
+	let widget = [];
+	const screen = createScreen({ on: () => true, session: () => "desk", sessionDir: () => undefined, userTurn: () => false, send: m => sends.push(m) });
+	const deskUi = { setWidget: (_key, content) => { widget = typeof content === "function" ? content().render(120).map(stripAnsi) : (content ?? []); } };
+
+	screen.tick(deskUi, []);
+	assert.ok(widget.some(l => l === "🔗 直连中：A（空闲）"), "刚绑定时显示空闲：" + JSON.stringify(widget));
+
+	// 2) 新一轮开始、尚未产出任何工具调用：仅显示「运行中」，绝不把上轮中断的旧步骤续报出来
+	idle = false;
+	await on.get("agent_start")({}, ctx);
+	screen.tick(deskUi, []);
+	assert.ok(widget.some(l => l === "🔗 直连中：A（运行中）"), "新轮未出工具时只显示运行中：" + JSON.stringify(widget));
+
+	// 首次模型响应慢、只写了新 user 消息，5 秒心跳再次续写时仍不泄露旧步骤
+	appendFileSync(directFile, JSON.stringify({
+		type: "message",
+		timestamp: new Date().toISOString(),
+		message: { role: "user", content: [{ type: "text", text: "接着跑新测试" }] },
+	}) + "\\n");
+	await tick();
+	screen.tick(deskUi, []);
+	assert.ok(widget.some(l => l === "🔗 直连中：A（运行中）"), "新轮持续等待响应时仍只显示运行中：" + JSON.stringify(widget));
+
+	// 3) 本轮发出第一步工具调用：心跳与固定区显示本轮新步骤
+	appendFileSync(directFile, JSON.stringify({
+		type: "message",
+		timestamp: new Date().toISOString(),
+		message: { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { i: "跑全量测试" } }] },
+	}) + "\\n");
+	await tick();
+	screen.tick(deskUi, []);
+	assert.ok(widget.some(l => l === "🔗 直连中：A（运行中 · 跑全量测试）"), "本轮新步骤出现后附带详情：" + JSON.stringify(widget));
+
+	// 4) 回合结束回到空闲
+	idle = true;
+	await on.get("agent_end")({ messages: [] }, ctx);
+	screen.tick(deskUi, []);
+	assert.ok(widget.some(l => l === "🔗 直连中：A（空闲）"), "回合结束切回空闲：" + JSON.stringify(widget));
+
+	// 5) 会话关闭：清掉心跳，固定区随之撤掉
+	await on.get("session_shutdown")({}, ctx);
+	screen.tick(deskUi, []);
+	assert.equal(widget.length, 0, "退出后直连状态撤掉：" + JSON.stringify(widget));
+	assert.equal(sends.length, 0, "纯只读展示：0 次 sendMessage");
+`);

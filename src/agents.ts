@@ -14,15 +14,19 @@ export interface Step {
 
 const TAIL_BYTES = 256 * 1024;
 
-// 读子代理会话文件的末尾，找它最近在做的那一步。读不到返回 undefined
-export function lastStep(file: string): Step | undefined {
+// 读会话文件的末尾，找最近在做的那一步。读不到返回 undefined。
+// sinceOffset：可选字节偏移，只看该偏移之后新追加的内容（用于按当前回合划界，避免上轮中断遗留的工具调用泄露到新回合）
+export function lastStep(file: string, opts?: { sinceOffset?: number }): Step | undefined {
+	const sinceOffset = Math.max(0, opts?.sinceOffset ?? 0);
 	let tail: string;
 	try {
 		const fd = openSync(file, "r");
 		try {
 			const size = fstatSync(fd).size;
-			const buf = Buffer.alloc(Math.min(size, TAIL_BYTES));
-			readSync(fd, buf, 0, buf.length, size - buf.length);
+			if (sinceOffset >= size) return undefined;
+			const start = Math.max(sinceOffset, size - TAIL_BYTES);
+			const buf = Buffer.alloc(size - start);
+			readSync(fd, buf, 0, buf.length, start);
 			tail = buf.toString("utf8");
 		} finally {
 			closeSync(fd);

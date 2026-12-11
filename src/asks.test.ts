@@ -21,7 +21,7 @@ test("常驻区每件一行：最多 6 件，等宽徽章上下对齐，标题�
 	];
 	const lines = pendingCards(items, 60);
 	const plain = lines.map(stripAnsi);
-	expect(plain[0]).toContain("等你 7 件 · Alt+J 打开 · 或回「1 做」");
+	expect(plain[0]).toContain("等你 7 件 · Alt+J 开批示台 · 或回「1 做」");
 	expect(plain[1]).toBe("  [拍板] #1 A · 今天上线吗 · 推荐 做");
 	expect(plain[2]).toBe("  [动手] T1 A · 核对");
 	expect(lines.length).toBe(1 + 6 + 1);

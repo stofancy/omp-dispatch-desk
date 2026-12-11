@@ -6,6 +6,7 @@
 
 - [项目主页](https://stofancy.github.io/omp-dispatch-desk/)：用几张会动的图讲这套做法，走一遍「一个上午，三件事」。
 - [《注意力稀缺下的 harness 调度》](docs/注意力稀缺下的harness调度.md)（[网页版](https://stofancy.github.io/omp-dispatch-desk/article.html)）：为什么这样设计、实践中踩过哪些坑、接下来往哪走。网页版由 `bun scripts/build-article.ts` 从这份 Markdown 生成。
+- [《从注意力节流到信息流保真：异步 harness 调度的第二阶段设计》](docs/从注意力节流到信息流保真.md)（[网页版](https://stofancy.github.io/omp-dispatch-desk/information-flow.html)）：三周高频使用暴露的五个信息流故障现场，以及四态信号路由、结构化契约、轻量程序门禁与终端上屏可读闭环的下一阶段设计。
 
 三层：
 

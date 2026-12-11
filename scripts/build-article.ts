@@ -8,16 +8,44 @@ import { join } from "node:path";
 const ROOT = join(import.meta.dir, "..");
 export const SOURCE = join(ROOT, "docs", "注意力稀缺下的harness调度.md");
 export const TARGET = join(ROOT, "docs", "article.html");
+export const FLOW_SOURCE = join(ROOT, "docs", "从注意力节流到信息流保真.md");
+export const FLOW_TARGET = join(ROOT, "docs", "information-flow.html");
 
 const REPO = "https://github.com/stofancy/omp-dispatch-desk";
-const SOURCE_URL = `${REPO}/blob/main/docs/${encodeURIComponent("注意力稀缺下的harness调度.md")}`;
-// 文章里指向本仓库其他文件的相对链接，网页版换成 GitHub 地址
-const LINKS: Record<string, string> = { "../README.md": `${REPO}#readme` };
+const DEFAULT_DESCRIPTION = "一个人同时推进几件事时，注意力花在派活验收和查看输入两条线上。这篇文章讲我们怎么把这两条线上的调度交给 harness，以及几天真实使用的初步数据。";
+// 文章里指向本仓库其他文件的相对链接，网页版换成站点或 GitHub 地址
+const LINKS: Record<string, string> = {
+	"../README.md": `${REPO}#readme`,
+	"注意力稀缺下的harness调度.md": "./article.html",
+	"从注意力节流到信息流保真.md": "./information-flow.html",
+	"research/README.md": `${REPO}/blob/main/docs/research/README.md`,
+};
 // 没有编号的章节给固定的锚点，方便从主页链过来
 const NAMED_IDS: Record<string, string> = { 作者与致谢: "thanks", 参考: "refs" };
 
+export interface ArticleOptions {
+	sourceFile?: string;
+	description?: string;
+}
+
 const strip = (html: string) => html.replace(/<[^>]+>/g, "");
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+// Bun 的 Markdown 渲染会对中文文件名做百分号编码，查表前先解码
+function resolveLink(href: string): string | undefined {
+	if (LINKS[href]) return LINKS[href];
+	const hashAt = href.indexOf("#");
+	const pathPart = hashAt >= 0 ? href.slice(0, hashAt) : href;
+	const hashPart = hashAt >= 0 ? href.slice(hashAt) : "";
+	let decoded = pathPart;
+	try {
+		decoded = decodeURIComponent(pathPart);
+	} catch {
+		return undefined;
+	}
+	const mapped = LINKS[decoded];
+	return mapped ? `${mapped}${hashPart}` : undefined;
+}
 
 function headingId(text: string, used: Set<string>): string {
 	const num = text.match(/^(\d+(?:\.\d+)*)\.?\s/);
@@ -28,7 +56,16 @@ function headingId(text: string, used: Set<string>): string {
 	return id;
 }
 
-export function buildArticle(md: string): string {
+export const FLOW_OPTIONS: ArticleOptions = {
+	sourceFile: "从注意力节流到信息流保真.md",
+	description: "多任务异步调度的瓶颈表面是人的注意力稀缺，根源是跨层委托中的信息失真与路由错位。本文记录调度台运行三周后的故障复盘与第二阶段架构设计。",
+};
+
+export function buildArticle(md: string, opts: ArticleOptions = {}): string {
+	const sourceFile = opts.sourceFile ?? "注意力稀缺下的harness调度.md";
+	const sourceUrl = `${REPO}/blob/main/docs/${encodeURIComponent(sourceFile)}`;
+	const description = opts.description ?? DEFAULT_DESCRIPTION;
+	const hasMorning = md.includes("<!-- morning -->");
 	const title = md.match(/^# (.+)$/m)?.[1].trim() ?? "";
 	const byline = md.match(/^# .+\n\n(.+)\n/)?.[1].trim() ?? "";
 	// 标题和署名放进页头，正文从第一段开始
@@ -51,7 +88,10 @@ export function buildArticle(md: string): string {
 	});
 	html = html.replace(/<table>([\s\S]*?)<\/table>/g, '<div class="table-wrap"><table>$1</table></div>');
 	html = html.replace(/<!-- morning -->/g, '<div class="morning" data-morning><p>这里有一个分步演示，需要 JavaScript；文字版就是下面的列表。</p></div>');
-	html = html.replace(/href="([^"]+)"/g, (all, href: string) => (LINKS[href] ? `href="${LINKS[href]}"` : all));
+	html = html.replace(/href="([^"]+)"/g, (all, href: string) => {
+		const mapped = resolveLink(href);
+		return mapped ? `href="${mapped}"` : all;
+	});
 	html = html.replace(/<a href="(https?:\/\/[^"]+)"/g, (all, href: string) => (href.startsWith("https://stofancy.github.io/omp-dispatch-desk/") ? all : `<a href="${href}" rel="noopener"`));
 
 	const chars = strip(html).replace(/\s/g, "").length;
@@ -67,11 +107,9 @@ export function buildArticle(md: string): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- 这个文件由 scripts/build-article.ts 从 Markdown 生成，不要手改 -->
 <title>${esc(title)} · 调度台</title>
-<meta name="description" content="一个人同时推进几件事时，注意力花在派活验收和查看输入两条线上。这篇文章讲我们怎么把这两条线上的调度交给 harness，以及几天真实使用的初步数据。">
+<meta name="description" content="${esc(description)}">
 <meta name="color-scheme" content="light dark">
-<link rel="stylesheet" href="article.css?v=1">
-<link rel="stylesheet" href="morning.css?v=1">
-<script src="morning.js?v=1" defer></script>
+<link rel="stylesheet" href="article.css?v=1">${hasMorning ? '\n<link rel="stylesheet" href="morning.css?v=1">\n<script src="morning.js?v=1" defer></script>' : ""}
 <script type="module" src="article.js?v=1"></script>
 </head>
 <body>
@@ -101,7 +139,7 @@ ${tocHtml}
   <main id="content">
     <header class="post-head">
       <h1>${esc(title)}</h1>
-      <p class="meta">${esc(byline)} · 约 ${minutes} 分钟读完 · <a href="${SOURCE_URL}" rel="noopener">在 GitHub 上看 Markdown 原文</a></p>
+      <p class="meta">${esc(byline)} · 约 ${minutes} 分钟读完 · <a href="${sourceUrl}" rel="noopener">在 GitHub 上看 Markdown 原文</a></p>
     </header>
     <article class="post">
 ${html}
@@ -125,5 +163,6 @@ ${html}
 
 if (import.meta.main) {
 	writeFileSync(TARGET, buildArticle(readFileSync(SOURCE, "utf8")));
-	console.log(`已生成 ${TARGET}`);
+	writeFileSync(FLOW_TARGET, buildArticle(readFileSync(FLOW_SOURCE, "utf8"), FLOW_OPTIONS));
+	console.log(`已生成 ${TARGET}、${FLOW_TARGET}`);
 }

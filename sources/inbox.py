@@ -243,36 +243,42 @@ def triage(items, tasks, watch=None, *, batch_log=None):
     tasks: [{name, title, goal, items}]，watch: {slack, github, ado}（插件写在 watch.json，items 是最近动过的未完成事项）。
     纯致谢不问模型，直接丢；其余用 omp 自己的打印模式调模型，模型默认是 omp 的 smol 角色。返回每条的 (category, task, summary, reason)；调用出错抛异常，由调用方把这批全部叫醒。
     """
-    prompt = f"{TRIAGE_PROMPT}\nThe operator: {TRIAGE.get('about') or '(not described)'}\nThe operator's open tasks:\n{task_list(tasks, watch)}\n"
-    names = {t["name"] for t in tasks}
-    # 短回复只有脱离业务语境时才直接忽略；确认可能出现在任务线程、私信或被点名的回复里。
-    acks = {id(m) for m in items if pure_ack(m.get("text")) and not (
-        m.get("task_hint") or m.get("thread") or m.get("earlier") or m.get("operator_said")
-        or m.get("in_thread") or m.get("directed")
-    )}
-    asked = [m for m in items if id(m) not in acks]
-    judged = []
-    for start in range(0, len(asked), TRIAGE_BATCH):
-        batch = asked[start:start + TRIAGE_BATCH]
-        with tempfile.TemporaryDirectory() as tmp:
-            # 消息放进文件、用 @ 引用：整批可能超过单个命令行参数的长度上限
-            path = Path(tmp) / "messages.jsonl"
-            path.write_text("\n".join(json.dumps({"i": i, **m}, ensure_ascii=False) for i, m in enumerate(batch)))
-            failed = True
-            try:
-                res = subprocess.run([TRIAGE.get("command") or "omp", "-p", "--no-session", "--model", TRIAGE.get("model") or "pi/smol", "--no-tools", "--no-skills", "--no-rules",
-                                      "--no-context-files", "--no-extensions", "--no-lsp", "--no-title", "--system-prompt", prompt, f"@{path}", "Triage the messages above."],
-                                     cwd=tmp, capture_output=True, text=True, timeout=180)
+    batches = 0
+    failed = True
+    try:
+        prompt = f"{TRIAGE_PROMPT}\nThe operator: {TRIAGE.get('about') or '(not described)'}\nThe operator's open tasks:\n{task_list(tasks, watch)}\n"
+        names = {t["name"] for t in tasks}
+        # 确认可能出现在任务线程、私信或被点名的回复里，只有脱离业务语境的短回复可以直接忽略。
+        acks = {id(m) for m in items if pure_ack(m.get("text")) and not (
+            m.get("task_hint") or m.get("thread") or m.get("earlier") or m.get("operator_said")
+            or m.get("in_thread") or m.get("directed")
+        )}
+        asked = [m for m in items if id(m) not in acks]
+        judged = []
+        for start in range(0, len(asked), TRIAGE_BATCH):
+            batch = asked[start:start + TRIAGE_BATCH]
+            with tempfile.TemporaryDirectory() as tmp:
+                # 消息文件通过 @ 引用，避免超过单个命令行参数的长度上限。
+                path = Path(tmp) / "messages.jsonl"
+                path.write_text("\n".join(json.dumps({"i": i, **m}, ensure_ascii=False) for i, m in enumerate(batch)))
+                try:
+                    res = subprocess.run([TRIAGE.get("command") or "omp", "-p", "--no-session", "--model", TRIAGE.get("model") or "pi/smol", "--no-tools", "--no-skills", "--no-rules",
+                                          "--no-context-files", "--no-extensions", "--no-lsp", "--no-title", "--system-prompt", prompt, f"@{path}", "Triage the messages above."],
+                                         cwd=tmp, capture_output=True, text=True, timeout=180)
+                except subprocess.TimeoutExpired:
+                    batches += 1
+                    raise
+                batches += 1
                 if res.returncode:
                     raise RuntimeError(f"omp exit {res.returncode}: {res.stderr.strip()[-200:]}")
                 judged += parse_triage(res.stdout, batch, names)
-                failed = False
-            finally:
-                if batch_log is not None:
-                    # items 记录本轮待分拣消息总数，含提前过滤的纯致谢。
-                    batch_log.append({"kind": "triage_batch", "items": len(items), "failed": failed})
-    it = iter(judged)
-    return [("drop", None, (m.get("text") or "")[:120], "pure thanks or acknowledgement") if id(m) in acks else next(it) for m in items]
+        it = iter(judged)
+        results = [("drop", None, (m.get("text") or "")[:120], "pure thanks or acknowledgement") if id(m) in acks else next(it) for m in items]
+        failed = False
+        return results
+    finally:
+        if batch_log is not None:
+            batch_log.append({"kind": "triage_run", "items": len(items), "batches": batches, "failed": failed})
 
 
 def task_dir(task):
@@ -361,7 +367,7 @@ def drain(context=None, now=None, delay=TRIAGE_DELAY_S):
 
 
 def log_triage(records):
-    """模型批次和逐条结果一起写入 state/triage.jsonl。at 沿用插件记录用户发话的 UTC 格式。"""
+    """分拣轮次和逐条结果一起写入 state/triage.jsonl。at 沿用插件记录用户发话的 UTC 格式。"""
     if not records:
         return
     STATE.mkdir(parents=True, exist_ok=True)

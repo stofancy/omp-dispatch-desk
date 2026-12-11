@@ -1,12 +1,12 @@
-// 开销统计：按 mtime+size 缓存各层会话 JSONL，从 stats.db 补充未扫描到的文件。
+// 开销统计：按文件标识、修改时间和大小缓存各层会话 JSONL，从 stats.db 补充未扫描到的文件。
 // 提供任务级、角色级（负责 agent / 帮手 / 审查者）、模型级精确统计，以及事项级开销（单事项与独立审查精确，多事项按时间段归属并标估）。
 import { Database } from "bun:sqlite";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { TRIAGE_LOG } from "./paths";
 import { type Ev, GENERAL, foldEvents, isDone, squash } from "./table";
-import { overlaps, readSessionTiming, recordedWaits, type SessionTiming, type Span, type Turn, unionMs } from "./cost-session";
+import { clearSessionTimingCache, overlaps, readSessionTiming, recordedWaits, type SessionTiming, type Span, timestampMs, type Turn, unionMs } from "./cost-session";
 
 export interface TokenStats {
 	input: number;
@@ -72,7 +72,10 @@ export interface CostOverview {
 	dedupedCalls: number;
 	dedupedUsd: number;
 	triageEvents: number; // 仅统计当前 state/triage.jsonl 中的消息结果行，不包含轮转归档
-	triageCalls: number | undefined; // 当前日志中的模型批调用数，缺少批记录时未知
+	triageCalls: number | undefined; // 当前日志完整覆盖时的模型批次启动数
+	triageBatchAttempts?: number;
+	triageBatchCoveredEvents?: number;
+	triageBatchSince?: string;
 	sessions: number;
 	total: CostBucket;
 	main: CostBucket;
@@ -110,10 +113,11 @@ interface SessionCalls {
 	rows: CallRow[];
 	firstTs: number;
 	startedAt?: number;
+	parentSession?: string;
 	unrecognized: number;
 }
 
-const sessionCache = new Map<string, SessionCalls & { mtimeMs: number; size: number }>();
+const sessionCache = new Map<string, SessionCalls & { ino: number; birthtimeMs: number; mtimeMs: number; size: number }>();
 
 export function emptyBucket(): CostBucket {
 	return { calls: 0, sideCalls: 0, failed429: 0, errors: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, usd: 0, sideUsd: 0, genSec: 0, maxReqSec: 0 };
@@ -227,19 +231,27 @@ function queryStatsDb(dbPath: string, sids: string[]): CallRow[] {
 	}
 }
 
-function parseSessionFile(filePath: string, st: Stats): SessionCalls | undefined {
+function parseSessionFile(filePath: string): SessionCalls | undefined {
 	const cached = sessionCache.get(filePath);
-	if (cached?.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+	let fd: number | undefined;
+	let st: Stats;
 	let raw: string;
 	try {
-		raw = readFileSync(filePath, "utf8");
+		fd = openSync(filePath, "r");
+		st = fstatSync(fd);
+		if (!st.isFile()) return;
+		if (cached?.ino === st.ino && cached.birthtimeMs === st.birthtimeMs && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+		raw = readFileSync(fd, "utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw error;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
 	}
 	const rows: CallRow[] = [];
 	let firstTs = Infinity;
 	let startedAt: number | undefined;
+	let parentSession: string | undefined;
 	let unrecognized = 0;
 	for (const line of raw.split("\n")) {
 		if (!line.trim()) continue;
@@ -251,20 +263,16 @@ function parseSessionFile(filePath: string, st: Stats): SessionCalls | undefined
 		}
 		if (!e) continue;
 		const typ = e.type;
-		const ts = typeof e.timestamp === "number" ? e.timestamp : Date.parse(String(e.timestamp ?? ""));
-		if (Number.isFinite(ts)) {
+		const msg = typ === "message" ? e.message as Record<string, unknown> | undefined : undefined;
+		const assistant = msg?.role === "assistant" ? msg : undefined;
+		const ts = timestampMs(assistant?.timestamp) ?? timestampMs(e.timestamp);
+		if (ts !== undefined) {
 			firstTs = Math.min(firstTs, ts);
 			if (typ === "session") startedAt ??= ts;
 		}
-		let src: Record<string, unknown> | undefined;
-		let isSide = false;
-		if (typ === "message") {
-			const msg = e.message as Record<string, unknown> | undefined;
-			if (msg?.role === "assistant") src = msg;
-		} else if (typ === "model_usage") {
-			src = e;
-			isSide = true;
-		}
+		if (typ === "session" && typeof e.parentSession === "string") parentSession ??= e.parentSession;
+		const isSide = typ === "model_usage";
+		const src = isSide ? e : assistant;
 		if (!src) continue;
 		const usage = src.usage as Record<string, unknown> | undefined;
 		const stopReason = src.stopReason;
@@ -272,7 +280,7 @@ function parseSessionFile(filePath: string, st: Stats): SessionCalls | undefined
 		rows.push({
 			sessionFile: filePath,
 			entryId: String(e.id ?? ""),
-			ts: Number.isFinite(ts) ? ts : 0,
+			ts: ts ?? 0,
 			model: String(src.model ?? "unknown"),
 			provider: String(src.provider ?? ""),
 			isSide,
@@ -286,7 +294,8 @@ function parseSessionFile(filePath: string, st: Stats): SessionCalls | undefined
 			durMs: Number(src.duration ?? 0),
 		});
 	}
-	const parsed = { mtimeMs: st.mtimeMs, size: st.size, rows, firstTs, startedAt, unrecognized };
+	const { ino, birthtimeMs, mtimeMs, size } = st;
+	const parsed = { ino, birthtimeMs, mtimeMs, size, rows, firstTs, startedAt, parentSession, unrecognized };
 	sessionCache.set(filePath, parsed);
 	return parsed;
 }
@@ -318,9 +327,8 @@ function normalizePath(path: string): string {
 function scanSessionFiles(sessionsDir: string, sids: string[]): Map<string, SessionCalls> {
 	const files = new Map<string, SessionCalls>();
 	if (!sids.length) return files;
-	const add = (path: string, st = sessionStat(path)) => {
-		if (!st?.isFile()) return;
-		const parsed = parseSessionFile(path, st);
+	const add = (path: string) => {
+		const parsed = parseSessionFile(path);
 		if (parsed) files.set(path, parsed);
 	};
 	const visited = new Set([normalizePath(sessionsDir)]);
@@ -333,7 +341,7 @@ function scanSessionFiles(sessionsDir: string, sids: string[]): Map<string, Sess
 			const path = join(dir, name);
 			const st = sessionStat(path);
 			if (st?.isDirectory() && !["blobs", "local", "url-search"].includes(name)) walk(path);
-			else if (st?.isFile() && name.endsWith(".jsonl")) add(path, st);
+			else if (st?.isFile() && name.endsWith(".jsonl")) add(path);
 		}
 	};
 	for (const proj of directoryEntries(sessionsDir)) {
@@ -344,7 +352,8 @@ function scanSessionFiles(sessionsDir: string, sids: string[]): Map<string, Sess
 		if (visited.has(real)) continue;
 		visited.add(real);
 		for (const sid of sids) {
-			add(join(projDir, `${sid}.jsonl`));
+			const main = join(projDir, `${sid}.jsonl`);
+			if (sessionStat(main)?.isFile()) add(main);
 			const sidDir = join(projDir, sid);
 			if (sessionStat(sidDir)?.isDirectory()) walk(sidDir);
 		}
@@ -385,9 +394,10 @@ function mergeSessionCalls(files: Map<string, SessionCalls>, dbRows: CallRow[], 
 		file.rows.push(row);
 		if (row.ts) file.firstTs = Math.min(file.firstTs, row.ts);
 	}
-	// Fork 的最早记录可以来自原会话。时间相同时用会话头区分创建时间，再按路径排序。
+	// Fork 可以保留原会话的最早记录。依次比较最早时间、创建时间、父会话标记和路径。
 	ordered.sort(([a, x], [b, y]) => x.firstTs - y.firstTs
 		|| (x.startedAt ?? x.firstTs) - (y.startedAt ?? y.firstTs)
+		|| Number(x.parentSession !== undefined) - Number(y.parentSession !== undefined)
 		|| (a < b ? -1 : a > b ? 1 : 0));
 	const seen = new Map<string, { path: string; index: number }>();
 	const rows: CallRow[] = [];
@@ -396,7 +406,7 @@ function mergeSessionCalls(files: Map<string, SessionCalls>, dbRows: CallRow[], 
 		unrecognized += file.unrecognized;
 		for (const r of file.rows) {
 			if (r.entryId) {
-				const dedupKey = JSON.stringify([r.entryId, r.model, r.provider, r.input, r.output, r.cacheRead, r.cacheWrite]);
+				const dedupKey = JSON.stringify([r.entryId, r.ts, r.model, r.provider, r.input, r.output, r.cacheRead, r.cacheWrite]);
 				const original = seen.get(dedupKey);
 				if (original && original.path !== path) {
 					const kept = rows[original.index];
@@ -421,39 +431,62 @@ function mergeSessionCalls(files: Map<string, SessionCalls>, dbRows: CallRow[], 
 	return { rows, unrecognized, missingCostCalls, dedupedCalls, dedupedUsd };
 }
 
-function countTriage(path: string): Pick<CostOverview, "triageEvents" | "triageCalls"> {
+function countTriage(path: string): Pick<CostOverview, "triageEvents" | "triageCalls" | "triageBatchAttempts" | "triageBatchCoveredEvents" | "triageBatchSince"> {
 	let raw: string;
 	try {
 		raw = readFileSync(path, "utf8");
 	} catch {
 		return { triageEvents: 0, triageCalls: undefined };
 	}
-	let eventCount = 0, batchCount = 0;
+	let eventCount = 0, uncoveredEvents = 0, recordedBatches = 0;
+	let sawMarker = false;
+	let firstMarkerAt: string | undefined;
 	for (const line of raw.split("\n")) {
 		if (!line.trim()) continue;
 		try {
-			if (JSON.parse(line)?.kind === "triage_batch") batchCount++;
-			else eventCount++;
+			const r = JSON.parse(line);
+			if (r?.kind === "triage_run" || r?.kind === "triage_batch") {
+				if (!sawMarker) {
+					sawMarker = true;
+					firstMarkerAt = typeof r.at === "string" && r.at ? r.at : undefined;
+				}
+				if (r.kind === "triage_batch") recordedBatches++;
+				else if (typeof r.batches === "number" && Number.isFinite(r.batches) && r.batches >= 0) recordedBatches += Math.floor(r.batches);
+			} else {
+				eventCount++;
+				if (!sawMarker) uncoveredEvents++;
+			}
 		} catch {} // 并发追加时可能读到半行
 	}
-	return { triageEvents: eventCount, triageCalls: batchCount > 0 ? batchCount : undefined };
+	if (!sawMarker) return { triageEvents: eventCount, triageCalls: undefined };
+	return {
+		triageEvents: eventCount,
+		triageCalls: uncoveredEvents === 0 ? recordedBatches : undefined,
+		triageBatchAttempts: recordedBatches,
+		triageBatchCoveredEvents: eventCount - uncoveredEvents,
+		...(firstMarkerAt ? { triageBatchSince: firstMarkerAt } : {}),
+	};
 }
 
+type AgentSpan = { task: string; startTs: number; endTs?: number };
+type AgentRole = { role: "owner" | "helper" | "reviewer"; fileBase: string };
 type RoleMatch =
 	| { kind: "main" }
-	| { kind: "task"; task: string; role: "owner" | "helper" | "reviewer"; fileBase: string }
+	| ({ kind: "task"; task: string } & AgentRole)
+	| ({ kind: "collided"; sid: string; agentName: string } & AgentRole)
 	| { kind: "unassigned" };
 
 function classifyFile(
 	filePath: string,
 	sids: string[],
-	sessionAgentToTask: Map<string, string>,
-	fallbackAgentToTask: Map<string, string>,
+	collidedAgents: ReadonlySet<string>,
+	resolveSessionAgent: (sid: string, rawName: string, callTs?: number) => string | undefined,
 ): RoleMatch {
 	const norm = filePath.replace(/\\/g, "/");
-	const resolve = (sid: string, rawName: string): string | undefined => {
-		const k = squash(rawName);
-		return sessionAgentToTask.get(`${sid}\0${k}`) ?? fallbackAgentToTask.get(k);
+	const matchAgent = (sid: string, agentName: string, role: AgentRole["role"], fileBase: string): RoleMatch | undefined => {
+		if (collidedAgents.has(`${sid}\0${squash(agentName)}`)) return { kind: "collided", sid, agentName, role, fileBase };
+		const task = resolveSessionAgent(sid, agentName);
+		if (task) return { kind: "task", task, role, fileBase };
 	};
 	for (const sid of sids) {
 		if (norm.endsWith(`/${sid}.jsonl`) || norm === `${sid}.jsonl`) return { kind: "main" };
@@ -462,27 +495,15 @@ function classifyFile(
 		if (idx < 0) continue;
 		const rel = norm.slice(idx + marker.length);
 		const parts = rel.split("/");
-		if (parts.length === 1 && parts[0].endsWith(".jsonl")) {
-			const name = parts[0].slice(0, -6);
-			const rev = /^(.+?)Review\d*$/i.exec(name);
+		if (parts.at(-1)!.endsWith(".jsonl")) {
+			const nested = parts.length > 1;
+			const fileBase = nested ? parts[0] : parts[0].slice(0, -6);
+			const rev = /^(.+?)Review\d*$/i.exec(fileBase);
 			if (rev) {
-				const task = resolve(sid, rev[1]);
-				if (task) return { kind: "task", task, role: "reviewer", fileBase: name };
+				const match = matchAgent(sid, rev[1], "reviewer", fileBase);
+				if (match) return match;
 			}
-			const task = resolve(sid, name);
-			if (task) return { kind: "task", task, role: "owner", fileBase: name };
-			return { kind: "unassigned" };
-		}
-		if (parts.length >= 2 && parts.at(-1)!.endsWith(".jsonl")) {
-			const parent = parts[0];
-			const rev = /^(.+?)Review\d*$/i.exec(parent);
-			if (rev) {
-				const task = resolve(sid, rev[1]);
-				if (task) return { kind: "task", task, role: "reviewer", fileBase: parent };
-			}
-			const task = resolve(sid, parent);
-			if (task) return { kind: "task", task, role: "helper", fileBase: parent };
-			return { kind: "unassigned" };
+			return matchAgent(sid, fileBase, nested ? "helper" : "owner", fileBase) ?? { kind: "unassigned" };
 		}
 	}
 	return { kind: "unassigned" };
@@ -500,6 +521,7 @@ function assignItemByTime(ts: number, timeline: Array<{ ts: number; id: string }
 
 export function clearHelperCache(): void {
 	sessionCache.clear();
+	clearSessionTimingCache();
 }
 
 export function buildCostOverview(events: Ev[], options: CostOptions = {}): CostOverview {
@@ -512,29 +534,24 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 	const table = foldEvents(events.map(e => JSON.stringify(e)));
 
 	const bornOf = new Map<string, string>();
-	// 按「会话 + agent」精确记录归属；若同名 agent 在不同会话归属不同任务，不互相覆盖，全局兜底仅保留无歧义的唯一映射
-	const sessionAgentToTask = new Map<string, string>();
+	const sessionAgentSpans = new Map<string, AgentSpan[]>();
+	const activeSpansByTask = new Map<string, Array<{ sid: string; agentKey: string; span: AgentSpan }>>();
 	const agentTaskSet = new Map<string, Set<string>>();
-	const recordAgent = (sid: string, agentName: string, taskName: string) => {
-		const k = squash(agentName);
+	const recordAgent = (k: string, taskName: string) => {
 		if (!k) return;
-		const sessionKey = `${sid}\0${k}`;
-		// 历史日志里的同会话重名沿用首次登记的归属。
-		if (sid && !sessionAgentToTask.has(sessionKey)) sessionAgentToTask.set(sessionKey, taskName);
 		let set = agentTaskSet.get(k);
 		if (!set) agentTaskSet.set(k, (set = new Set()));
 		set.add(taskName);
 	};
 	const itemTimeline = new Map<string, Array<{ ts: number; id: string }>>();
 	const reviewerToItem = new Map<string, string>(); // `${task}\0${squash(reviewer)}` -> itemId
+	const taskEvents: Array<{ ev: Ev; sid: string; line: string; ts: number }> = [];
 	for (const ev of events) {
 		const line = String(ev.line ?? "");
 		if (!line || line === GENERAL) continue;
 		const sid = String(ev.sid ?? "").trim();
 		if (ev.ts && !bornOf.has(line)) bornOf.set(line, ev.ts);
-		if (ev.kind === "task" && typeof ev.agent === "string" && ev.agent.trim()) {
-			recordAgent(sid, ev.agent.trim(), line);
-		}
+		if (ev.kind === "task") taskEvents.push({ ev, sid, line, ts: Date.parse(ev.ts) || 0 });
 		if (ev.kind === "item" && typeof ev.id === "string" && ev.id) {
 			const ts = Date.parse(ev.ts) || 0;
 			let tl = itemTimeline.get(line);
@@ -545,16 +562,67 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 			reviewerToItem.set(`${line}\0${squash(ev.by)}`, ev.item);
 		}
 	}
+	for (const { ev, sid, line, ts } of taskEvents.sort((a, b) => a.ts - b.ts)) {
+		const agentKey = typeof ev.agent === "string" ? squash(ev.agent.trim()) : "";
+		recordAgent(agentKey, line);
+		const list = activeSpansByTask.get(line) ?? [];
+		if (agentKey) {
+			const kept: typeof list = [];
+			let hasCurrent = false;
+			for (const item of list) {
+				if (item.sid === sid && item.agentKey === agentKey) {
+					hasCurrent = true;
+					kept.push(item);
+				} else {
+					item.span.endTs ??= ts;
+				}
+			}
+			if (sid && !hasCurrent) {
+				const key = `${sid}\0${agentKey}`;
+				const span: AgentSpan = { task: line, startTs: ts };
+				let spans = sessionAgentSpans.get(key);
+				if (!spans) sessionAgentSpans.set(key, spans = []);
+				spans.push(span);
+				kept.push({ sid, agentKey, span });
+			}
+			activeSpansByTask.set(line, kept);
+		}
+		if (typeof ev.status === "string" && isDone(ev.status)) {
+			for (const item of activeSpansByTask.get(line) ?? []) item.span.endTs ??= ts;
+			activeSpansByTask.delete(line);
+		}
+	}
 	for (const tl of itemTimeline.values()) tl.sort((a, b) => a.ts - b.ts);
 	for (const t of table.tasks.values()) {
 		if (t.name === GENERAL) continue;
-		if (t.agent) recordAgent("", t.agent, t.name);
-		if (!agentTaskSet.has(squash(t.name))) recordAgent("", t.name, t.name);
+		if (t.agent) recordAgent(squash(t.agent), t.name);
+		if (!agentTaskSet.has(squash(t.name))) recordAgent(squash(t.name), t.name);
 	}
 	const fallbackAgentToTask = new Map<string, string>();
 	for (const [k, set] of agentTaskSet) {
 		if (set.size === 1) fallbackAgentToTask.set(k, [...set][0]);
 	}
+	const collidedAgents = new Set<string>();
+	for (const [key, spans] of sessionAgentSpans) {
+		if (spans.some(span => span.task !== spans[0].task)) collidedAgents.add(key);
+	}
+	const resolveSessionAgent = (sid: string, rawName: string, callTs?: number): string | undefined => {
+		const k = squash(rawName);
+		if (!k) return;
+		const key = `${sid}\0${k}`;
+		const spans = sessionAgentSpans.get(key);
+		if (!spans) return fallbackAgentToTask.get(k);
+		if (!collidedAgents.has(key)) return spans[0].task;
+		if (callTs === undefined || !Number.isFinite(callTs) || callTs <= 0) return;
+		let matched: string | undefined;
+		for (const { task, startTs, endTs } of spans) {
+			if (startTs > callTs) break;
+			if (endTs !== undefined && callTs > endTs) continue;
+			if (matched !== undefined && matched !== task) return;
+			matched = task;
+		}
+		return matched;
+	};
 
 	const sessionFiles = scanSessionFiles(sessionsDir, sids);
 	const { rows: allRows, ...metadataCounts } = mergeSessionCalls(sessionFiles, queryStatsDb(dbPath, sids), sessionsDir);
@@ -615,7 +683,7 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 	const mainQuota: Span[] = [];
 	const waits = recordedWaits(events, now);
 	for (const path of new Set(allRows.map(r => r.sessionFile))) {
-		const match = classifyFile(path, sids, sessionAgentToTask, fallbackAgentToTask);
+		const match = classifyFile(path, sids, collidedAgents, resolveSessionAgent);
 		files.set(path, match);
 		if (match.kind === "unassigned") continue;
 		const data = readSessionTiming(path, match.kind === "main");
@@ -624,11 +692,30 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		if (match.kind === "main") {
 			turns.set(path, new Map(data.turns.flatMap(t => t.ids.map(id => [id, t] as const))));
 			mainQuota.push(...data.quota.values());
-		} else {
+		} else if (match.kind === "task") {
 			const a = accOf(match.task);
 			a.toolMs += unionMs(data.turns.flatMap(t => t.tool));
 			a.helperMs += unionMs(data.turns.flatMap(t => t.wait));
 			a.quota.push(...data.quota.values());
+		} else {
+			const byTask = new Map<string, { tool: Span[]; wait: Span[] }>();
+			for (const turn of data.turns) {
+				const task = resolveSessionAgent(match.sid, match.agentName, turn.startTs);
+				if (!task) continue;
+				let spans = byTask.get(task);
+				if (!spans) byTask.set(task, spans = { tool: [], wait: [] });
+				spans.tool.push(...turn.tool);
+				spans.wait.push(...turn.wait);
+			}
+			for (const [task, spans] of byTask) {
+				const a = accOf(task);
+				a.toolMs += unionMs(spans.tool);
+				a.helperMs += unionMs(spans.wait);
+			}
+			for (const quota of data.quota.values()) {
+				const task = resolveSessionAgent(match.sid, match.agentName, quota[0]);
+				if (task) accOf(task).quota.push(quota);
+			}
 		}
 	}
 	const shares = new Map<Turn, string[]>();
@@ -638,8 +725,8 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		const sid = basename(path, ".jsonl");
 		const result = [...new Set([...turn.targets].map(name => {
 			if (table.tasks.has(name) && name !== GENERAL) return name;
-			const agent = squash(name.replace(/Review\d*$/i, "").split(".")[0]);
-			return sessionAgentToTask.get(`${sid}\0${agent}`) ?? fallbackAgentToTask.get(agent);
+			const agent = name.replace(/^agent:\/\//, "").split(".")[0].replace(/Review\d*$/i, "");
+			return resolveSessionAgent(sid, agent, turn.startTs);
 		}).filter((name): name is string => !!name))];
 		for (const task of result) {
 			const acc = accOf(task);
@@ -667,8 +754,13 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 				const quota = metadata.get(r.sessionFile)?.quota.get(r.entryId);
 				if (quota) a.quota.push(quota);
 			}
-		} else if (m.kind === "task") {
-			const acc = accOf(m.task);
+		} else if (m.kind === "task" || m.kind === "collided") {
+			const task = m.kind === "task" ? m.task : resolveSessionAgent(m.sid, m.agentName, r.ts);
+			if (!task) {
+				addCall(unassigned, r);
+				continue;
+			}
+			const acc = accOf(task);
 			acc.stallMs += stall;
 			addCall(acc.total, r);
 			addModel(acc.models, r);
@@ -682,7 +774,7 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 			}
 
 			// 事项级归属：单事项任务或审查者绑定到具体事项时精确；多事项任务的负责/帮手按时间戳归属并标估
-			const taskItems = table.items.get(m.task);
+			const taskItems = table.items.get(task);
 			const itemCount = taskItems?.size ?? 0;
 			if (itemCount === 1) {
 				const onlyId = [...taskItems!.keys()][0];
@@ -691,11 +783,11 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 				let targetId: string | undefined;
 				let exact = false;
 				if (m.role === "reviewer") {
-					targetId = reviewerToItem.get(`${m.task}\0${squash(m.fileBase)}`);
+					targetId = reviewerToItem.get(`${task}\0${squash(m.fileBase)}`);
 					exact = !!targetId;
 				}
 				if (!targetId && m.role !== "reviewer") {
-					targetId = assignItemByTime(r.ts, itemTimeline.get(m.task) ?? []);
+					targetId = assignItemByTime(r.ts, itemTimeline.get(task) ?? []);
 				}
 				if (targetId) {
 					const ic = itemAccOf(acc, targetId);

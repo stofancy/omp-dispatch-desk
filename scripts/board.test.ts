@@ -316,8 +316,10 @@ test("接收与分拣汇总：健康、每项最近一条（带摘要、清洗�
 	const rows = Array.from({ length: 150 }, (_, i) => JSON.stringify({ at: `2026-12-01T00:${String(i % 60).padStart(2, "0")}:00Z`, category: i % 3 ? "irrelevant" : "task", task: i % 3 ? null : "P", who: `W${i}`, where: "#team (thread reply)", link: `https://a.slack.com/archives/C1/p17961${String(i).padStart(10, "0")}`, summary: `s${i}`, reason: "r" }));
 	rows.push(JSON.stringify({ at: "2026-12-02T03:59:00Z", category: "unsure", task: null, who: "Lina", where: "#team (thread reply)", link, summary: "指标是正的，可以放到 100%", reason: "asks the operator" }));
 	const batch = JSON.stringify({ at: "2026-12-02T03:59:00Z", kind: "triage_batch", items: 40, failed: false });
+	const run = JSON.stringify({ at: "2026-12-02T03:59:00Z", kind: "triage_run", items: 2, batches: 0, failed: false });
 	rows.splice(51, 0, batch);
-	rows.push(batch);
+	rows.splice(50, 0, run);
+	rows.push(batch, run);
 	writeFileSync(join(root, "state/triage.jsonl"), `${rows.join("\n")}\n`);
 	writeFileSync(join(root, "inbox/claimed/1-github-a.json"), JSON.stringify({ source: "github", who: "Ben", where: "o/r#7", link: "https://github.com/o/r/pull/7#pullrequestreview-1", note: "review APPROVED" }));
 	const events = [

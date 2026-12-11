@@ -64,6 +64,12 @@ test("所有任务继续占用已登记的负责 agent 名，按成本归属口�
 	expect(agentTaken(l, "DoneOwner-2", "E")).toBe(false);
 });
 
+test("同一任务表拒绝把 ParsePDF 的大小写变体登记给另一任务", () => {
+	const l = foldEvents([ev("task", "A", { agent: "ParsePDF" }), ev("task", "B", { agent: "Writer" })]);
+	expect(agentTaken(l, "ParsePdf", "B")).toBe(true);
+	expect(agentTaken(l, "ParsePdf", "A")).toBe(false);
+});
+
 test("旧数据里的「待审查」按进行中算：状态认得出、不进需要整理；新记的待审查拒收", () => {
 	const l = foldEvents([ev("task", "A", { agent: "TaskA", done_when: "x" }), ev("item", "A", { id: "T1", state: "待审查", status: "待审查" }), ev("item", "A", { id: "T2", status: "待审查（等复审）" })]);
 	for (const id of ["T1", "T2"]) expect(stateOf(l.items.get("A")!.get(id)!.status, l.items.get("A")!.get(id)!.state)).toBe("进行中");

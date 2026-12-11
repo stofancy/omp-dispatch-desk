@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buildCostOverview, clearHelperCache } from "./cost";
@@ -239,8 +239,9 @@ test("主会话回合均摊、未知归属保留，等待不计入运行投入",
 });
 
 const START = "2026-12-01T00:00:00.000Z";
+const afterStart = (seconds: number) => new Date(Date.parse(START) + seconds * 1000).toISOString();
 
-function modelCall(id: string, total?: number | null, timestamp = START, output = 2) {
+function modelCall(id: string, total?: number | null, timestamp: string | number = START, output = 2) {
 	return { type: "message", id, timestamp, message: { role: "assistant", model: "fixture-model", provider: "fixture-provider", usage: { input: 10, output, cost: { total } } } };
 }
 
@@ -314,16 +315,16 @@ test("扫描链接项目、帮手目录和会话文件，按真实路径覆盖�
 	}
 });
 
-test("未扫描的现存文件保留数据库行，跨源复制调用的时间戳不影响去重", () => {
+test("未扫描的现存文件保留数据库行，跨源复制调用按消息时间去重", () => {
 	const root = mkdtempSync(join(tmpdir(), "cost-db-fallback-"));
 	try {
 		const sid = "sample", proj = join(root, "project"), db = join(root, "stats.db");
 		const old = join(proj, sid, "local", "Old.jsonl");
-		const copy = modelCall("copied", 2);
-		writeJsonl(join(proj, `${sid}.jsonl`), [copy]);
+		const copy = modelCall("copied", 2, afterStart(60));
+		writeJsonl(join(proj, `${sid}.jsonl`), [{ ...copy, message: { ...copy.message, timestamp: START } }]);
 		writeJsonl(old, [modelCall("ignored", 99)]);
 		makeStatsDb(db, [
-			{ session_file: old, entry_id: "copied", model: copy.message.model, provider: copy.message.provider, timestamp: Date.parse(START) + 1234, input_tokens: 10, output_tokens: 2, cost_total: 2 },
+			{ session_file: old, entry_id: "copied", model: copy.message.model, provider: copy.message.provider, timestamp: Date.parse(START), input_tokens: 10, output_tokens: 2, cost_total: 2 },
 			{ session_file: old, entry_id: "db-only", model: "fixture-model", cost_total: 3 },
 		]);
 		const res = buildCostOverview([{ ts: START, sid, kind: "input" }], { statsDb: db, sessionsDir: root });
@@ -336,7 +337,7 @@ test("未扫描的现存文件保留数据库行，跨源复制调用的时间�
 	}
 });
 
-test("fork 的复制调用归最早会话，同文件记录和独立同毫秒请求各自入账", () => {
+test.each([START, afterStart(60)])("fork 的复制调用归原会话，同文件记录和独立同毫秒请求各自入账（fork 创建时间 %s）", forkStart => {
 	const root = mkdtempSync(join(tmpdir(), "cost-fork-"));
 	try {
 		const proj = join(root, "project"), original = "z-original", fork = "a-fork";
@@ -344,7 +345,7 @@ test("fork 的复制调用归最早会话，同文件记录和独立同毫秒请
 		const history = modelCall("copied", copyUsd);
 		const anonymous = modelCall("", 1);
 		writeJsonl(join(proj, fork, "ForkOwner.jsonl"), [
-			{ type: "session", timestamp: "2026-12-01T00:01:00.000Z" },
+			{ type: "session", timestamp: forkStart, parentSession: `${original}.jsonl` },
 			history, modelCall("independent", copyUsd), modelCall("copied", changedUsd), modelCall("copied", copyUsd, START, 3), anonymous,
 		]);
 		writeJsonl(join(proj, `${original}.jsonl`), [{ type: "session", timestamp: START }, history, history, anonymous]);
@@ -371,11 +372,15 @@ test.each([
 ])("fork 的 JSONL 为数据库原会话补价（%j），调用与费用归原任务", price => {
 	const root = mkdtempSync(join(tmpdir(), "cost-fork-price-"));
 	try {
-		const proj = join(root, "project"), original = "original", fork = "fork", statsDb = join(root, "stats.db");
+		const proj = join(root, "project"), original = "z-original", fork = "a-fork", statsDb = join(root, "stats.db");
 		const later = "2026-12-01T00:01:00.000Z";
 		const copy = modelCall("copied", 2, later);
 		const { model, provider, usage } = copy.message;
-		writeJsonl(join(proj, fork, "ForkOwner.jsonl"), [copy]);
+		const forkFile = join(proj, fork, "ForkOwner.jsonl");
+		writeJsonl(forkFile, [
+			{ type: "session", timestamp: START, parentSession: "OriginalOwner.jsonl" },
+			{ ...copy, message: { ...copy.message, timestamp: Date.parse(START) } },
+		]);
 		makeStatsDb(statsDb, [{
 			session_file: join(proj, original, "OriginalOwner.jsonl"), entry_id: copy.id, model, provider,
 			timestamp: Date.parse(START), input_tokens: usage.input, output_tokens: usage.output, ...price,
@@ -394,19 +399,180 @@ test.each([
 	}
 });
 
-test("同一主会话回放历史重名时，旧 agent 的费用归最早登记的任务", () => {
+test("不同文件中同 ID、模型和用量的独立调用按时间区分", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-independent-"));
+	try {
+		const sid = "s", project = join(root, "project");
+		const calls = (second: number) => {
+			const success = modelCall("same-success", 2, afterStart(second));
+			const { model, provider } = success.message;
+			return [
+				{ ...success, message: { ...success.message, timestamp: 0 } },
+				{ type: "message", id: "same-error", timestamp: Date.parse(afterStart(second + 1)),
+					message: { role: "assistant", model, provider, timestamp: -1, stopReason: "error", errorMessage: "429 Too Many Requests" } },
+			];
+		};
+		writeJsonl(join(project, sid, "One.jsonl"), calls(10));
+		writeJsonl(join(project, sid, "Two.jsonl"), calls(20));
+		const res = buildCostOverview([{ ts: START, sid, kind: "input" }], {
+			statsDb: join(root, "stats.db"), sessionsDir: root, triageLog: join(root, "triage.jsonl"),
+		});
+		expect(res.dedupedCalls).toBe(0);
+		expect(res.total).toMatchObject({ calls: 4, errors: 2, failed429: 2, usd: 4, tokens: { input: 20, output: 4 } });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test.each([false, true])("同路径原子替换后整份重读（追加一条调用 %s）", longer => {
+	const root = mkdtempSync(join(tmpdir(), "cost-replaced-"));
+	try {
+		const sid = "s", path = join(root, "project", sid, "Owner.jsonl");
+		const replacement = `${path}.tmp`;
+		const mtime = Date.parse(START) / 1000;
+		const call = (usd: number, ttft: number) => {
+			const row = modelCall("call", usd);
+			return { ...row, message: { ...row.message, duration: 600_000, ttft } };
+		};
+		const overview = () => buildCostOverview([{ ts: START, sid, kind: "task", line: "A", agent: "Owner" }], {
+			statsDb: join(root, "stats.db"), sessionsDir: root, triageLog: join(root, "triage.jsonl"), now: Date.parse(afterStart(900)),
+		});
+		writeJsonl(path, [call(1, 100_000)]);
+		utimesSync(path, mtime, mtime);
+		const original = statSync(path);
+		expect(overview().tasks[0]).toMatchObject({ total: { usd: 1 }, timing: { firstTokenSec: 0 } });
+
+		writeJsonl(replacement, longer ? [call(2, 400_000), modelCall("extra", 3)] : [call(2, 400_000)]);
+		utimesSync(replacement, mtime, mtime);
+		renameSync(replacement, path);
+		const replaced = statSync(path);
+		expect(replaced.mtimeMs).toBe(original.mtimeMs);
+		expect(replaced.ino).not.toBe(original.ino);
+		if (longer) expect(replaced.size).toBeGreaterThan(original.size);
+		else expect(replaced.size).toBe(original.size);
+		const warm = overview();
+		expect(warm.tasks[0]).toMatchObject({ total: { usd: longer ? 5 : 2, calls: longer ? 2 : 1 }, timing: { firstTokenSec: 400 } });
+		clearHelperCache();
+		expect({ ...warm, scanMs: 0 }).toEqual({ ...overview(), scanMs: 0 });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("同一会话的历史重名按改名时间分段，空档调用归 unassigned", () => {
 	const root = mkdtempSync(join(tmpdir(), "cost-agent-history-"));
 	try {
 		const sid = "main", proj = join(root, "project");
-		writeJsonl(join(proj, sid, "ProjA.jsonl"), [modelCall("original", 2)]);
-		writeJsonl(join(proj, sid, "ProjA-2.jsonl"), [modelCall("takeover", 1)]);
+		writeJsonl(join(proj, sid, "ProjA.jsonl"), [
+			modelCall("original", 2, afterStart(10)),
+			modelCall("gap", 5, afterStart(90)),
+			modelCall("reuse", 4, afterStart(130)),
+		]);
+		writeJsonl(join(proj, sid, "ProjA-2.jsonl"), [modelCall("takeover", 1, afterStart(70))]);
 		const res = buildCostOverview([
 			{ ts: START, sid, kind: "task", line: "A", agent: "ProjA" },
-			{ ts: "2026-12-01T00:01:00.000Z", sid, kind: "task", line: "A", agent: "ProjA-2" },
-			{ ts: "2026-12-01T00:02:00.000Z", sid, kind: "task", line: "B", agent: "proj-a" },
+			{ ts: afterStart(60), sid, kind: "task", line: "A", agent: "ProjA-2" },
+			{ ts: afterStart(120), sid, kind: "task", line: "B", agent: "proj-a" },
 		], { statsDb: join(root, "stats.db"), sessionsDir: root });
 		expect(res.tasks.find(t => t.task === "A")?.byRole.owner).toMatchObject({ calls: 2, usd: 3 });
+		expect(res.tasks.find(t => t.task === "B")?.byRole.owner).toMatchObject({ calls: 1, usd: 4 });
+		expect(res.unassigned).toMatchObject({ calls: 1, usd: 5 });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("同名活跃区间重叠时只归属唯一命中的调用", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-agent-overlap-"));
+	try {
+		const sid = "main", agent = "OverlapAgent";
+		writeJsonl(join(root, "project", sid, `${agent}.jsonl`), [
+			modelCall("unique", 2, afterStart(10)),
+			modelCall("overlap", 3, afterStart(130)),
+		]);
+		const res = buildCostOverview([
+			{ ts: START, sid, kind: "task", line: "A", agent },
+			{ ts: afterStart(120), sid, kind: "task", line: "B", agent },
+		], { statsDb: join(root, "stats.db"), sessionsDir: root });
+		expect(res.tasks.find(t => t.task === "A")?.byRole.owner).toMatchObject({ calls: 1, usd: 2 });
 		expect(res.tasks.find(t => t.task === "B")?.total.calls).toBe(0);
+		expect(res.unassigned).toMatchObject({ calls: 1, usd: 3 });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("任务关闭后封口，旧名复用按时间归属，缺时间和登记前的调用归 unassigned", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-agent-closed-"));
+	try {
+		const sid = "main", agent = "DoneAgent";
+		writeJsonl(join(root, "project", sid, `${agent}.jsonl`), [
+			modelCall("before", 5, afterStart(-1)),
+			modelCall("closed", 2, afterStart(60)),
+			modelCall("reused", 4, afterStart(130)),
+			modelCall("undated", 7, ""),
+		]);
+		const res = buildCostOverview([
+			{ ts: START, sid, kind: "task", line: "A", agent },
+			{ ts: afterStart(60), sid: "other-session", kind: "task", line: "A", status: "done" },
+			{ ts: afterStart(120), sid, kind: "task", line: "B", agent },
+		], { statsDb: join(root, "stats.db"), sessionsDir: root });
+		expect(res.tasks.find(t => t.task === "A")?.byRole.owner).toMatchObject({ calls: 1, usd: 2 });
+		expect(res.tasks.find(t => t.task === "B")?.byRole.owner).toMatchObject({ calls: 1, usd: 4 });
+		expect(res.unassigned).toMatchObject({ calls: 2, usd: 12 });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("重名帮手、审查者和主会话的费用与耗时按对应时间归属", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-agent-timing-"));
+	try {
+		const project = join(root, "project"), sid = "main", agent = "Shared";
+		const times = [10, 90, 130];
+		const user = (at: number) => ({ type: "message", timestamp: afterStart(at), message: { role: "user" } });
+		const toolRun = (at: number, toolName: string, duration: number) => [
+			{ type: "custom", timestamp: afterStart(at), customType: "tool_execution_start", data: { toolCallId: toolName, toolName } },
+			{ type: "message", timestamp: afterStart(at + duration), message: { role: "toolResult", toolCallId: toolName } },
+		];
+		writeJsonl(join(project, sid, agent, "Helper.jsonl"), times.flatMap((at, i) => {
+			const call = modelCall(`helper-${i}`, i + 1, afterStart(at + 2));
+			return [
+				user(at - 1),
+				{ type: "message", id: `rate-${i}`, timestamp: afterStart(at), message: { role: "assistant", stopReason: "error", errorMessage: "429" } },
+				call,
+				...toolRun(at + 3, "bash", i + 1),
+				...toolRun(at + 6, "wait", i + 2),
+			];
+		}));
+		writeJsonl(join(project, sid, `${agent}Review.jsonl`), times.map((at, i) => modelCall(`review-${i}`, i + 4, afterStart(at))));
+		writeJsonl(join(project, `${sid}.jsonl`), times.flatMap((at, i) => {
+			// 首轮的外层时间落入空档，消息时间仍对应任务 Shared。
+			const call = modelCall(`main-${i}`, i + 7, afterStart(at + 60));
+			return [user(at - 1), { ...call, message: {
+				...call.message, timestamp: Date.parse(afterStart(at)),
+				content: [{ type: "toolCall", name: "read", arguments: { path: `agent://${agent}` } }],
+			} }];
+		}));
+		const res = buildCostOverview([
+			{ ts: START, sid, kind: "task", line: "Shared", agent },
+			{ ts: START, sid, kind: "item", line: "Shared", id: "T1" },
+			{ ts: afterStart(60), sid, kind: "task", line: "Shared", agent: "Renamed" },
+			{ ts: afterStart(120), sid, kind: "task", line: "B", agent },
+			{ ts: afterStart(120), sid, kind: "item", line: "B", id: "T1" },
+		], { statsDb: join(root, "stats.db"), sessionsDir: root });
+		expect(res.tasks.find(t => t.task === "Shared")).toMatchObject({
+			byRole: { helpers: { usd: 1, calls: 2 }, reviewers: { usd: 4 }, mainShare: { usd: 7 } },
+			items: { T1: { usd: 5, reviewUsd: 4 } },
+			timing: { toolSec: 1, helperSec: 2, quotaSec: 2 },
+		});
+		expect(res.tasks.find(t => t.task === "B")).toMatchObject({
+			byRole: { helpers: { usd: 3, calls: 2 }, reviewers: { usd: 6 }, mainShare: { usd: 9 } },
+			items: { T1: { usd: 9, reviewUsd: 6 } },
+			timing: { toolSec: 3, helperSec: 4, quotaSec: 2 },
+		});
+		expect(res.main).toMatchObject({ calls: 1, usd: 8 });
+		expect(res.unassigned).toMatchObject({ calls: 3, usd: 7, errors: 1 });
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -424,8 +590,21 @@ test("分拣日志分别统计消息结果和模型批调用，兼容旧日志�
 		const legacy = overview();
 		expect(legacy.triageEvents).toBe(3);
 		expect(legacy.triageCalls).toBeUndefined();
+		for (const key of ["triageBatchAttempts", "triageBatchCoveredEvents", "triageBatchSince"]) {
+			expect(legacy).not.toHaveProperty(key);
+		}
 		writeJsonl(triageLog, [batch, ...records], '\n{"category":');
-		expect(overview()).toMatchObject({ triageEvents: 3, triageCalls: 1 });
+		expect(overview()).toMatchObject({ triageEvents: 3, triageCalls: 1, triageBatchAttempts: 1, triageBatchCoveredEvents: 3 });
+
+		const run = { kind: "triage_run", at: START, items: 3, batches: 1, failed: false };
+		writeJsonl(triageLog, [{ ...run, items: 2, batches: 0 }, records[2], records[2]]);
+		expect(overview()).toMatchObject({ triageEvents: 2, triageCalls: 0, triageBatchAttempts: 0, triageBatchCoveredEvents: 2, triageBatchSince: START });
+
+		writeJsonl(triageLog, [run, ...records]);
+		expect(overview()).toMatchObject({ triageEvents: 3, triageCalls: 1, triageBatchAttempts: 1, triageBatchCoveredEvents: 3, triageBatchSince: START });
+
+		writeJsonl(triageLog, [...records, { ...run, items: 1 }, records[0]]);
+		expect(overview()).toMatchObject({ triageEvents: 4, triageCalls: undefined, triageBatchAttempts: 1, triageBatchCoveredEvents: 1, triageBatchSince: START });
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

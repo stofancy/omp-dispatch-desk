@@ -506,7 +506,7 @@ export function tailLines(file: string, n: number, skip = 0, include?: (line: st
 function isTriageEvent(line: string): boolean {
 	try {
 		const r = JSON.parse(line);
-		return !!r && r.kind !== "triage_batch";
+		return !!r && r.kind !== "triage_run" && r.kind !== "triage_batch";
 	} catch {
 		return false;
 	}

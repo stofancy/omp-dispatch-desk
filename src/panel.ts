@@ -1,13 +1,13 @@
-// 待定面板（Alt+J 或 /待定）：左边是等你的每一件，右边是它的详情，下面是可点、可用方向键选的操作。
-// 画成 pi-tui 的 canvas 节点并以 mouse:"click" 打开：面板自己收鼠标，不依赖 tui.mouse 设置；主会话在跑也能打开。
-// 整个面板是四边闭合的圆角窗框，每一行都铺满宽度的实心底色：盖在对话流上时底下的字不会透出来。
+// 批示台（Alt+J、/批示 或 /待定）：左边是等你的每一件，右边是它的详情，下面是可点、可用方向键选的操作。
+// 画成 pi-tui 的 canvas 节点并以 mouse:"click" 打开：批示台自己收鼠标，不依赖 tui.mouse 设置；主会话在跑也能打开。
+// 整个批示台是四边闭合的圆角窗框，每一行都铺满宽度的实心底色：盖在对话流上时底下的字不会透出来。
 // 这里只管画和把按键、点击翻成动作；记账由 index.ts 做
 import { type Pending, pendingList, readReport, stripDecisionBlock } from "./pending";
 import type { Ask, Table } from "./table";
 import { type BgToken, type FgToken, clipAnsi, fillSurface, kindBadge, padAnsi, renderMdLines, resolveTheme, visibleWidth, wrapText } from "./tui";
 
 export { stripDecisionBlock };
-export type PanelAction = { t: "pick"; option: string } | { t: "done" } | { t: "text" } | { t: "open" } | { t: "close" } | { t: "full" };
+export type PanelAction = { t: "pick"; option: string } | { t: "done" } | { t: "text" } | { t: "chat" } | { t: "open" } | { t: "close" } | { t: "full" };
 export type Hit = { row: number; from: number; to: number; act: PanelAction | { t: "sel"; i: number } | { t: "full" } };
 // focus：方向键现在管哪一块。nav = 上下切待定项、左右选底部操作；body = 上下逐行滚右侧正文
 export type PanelFocus = "nav" | "body";
@@ -25,16 +25,16 @@ export const statusOf = (p: Pending): string => {
 	return [p.staleBody ? "正文未更新" : "", p.missing ? "汇报缺「要你定」块" : ""].filter(Boolean).join(" · ");
 };
 export const keyLabel = (p: Pending) => (p.n !== undefined ? `#${p.n}` : `${p.item ?? ""}`);
-// 选中这一件时下面的按钮：拍板和发件是块里的选项，动手是「做完了」；都能自己写
+// 选中这一件时下面的按钮：拍板和发件是块里的选项，动手是「做完了」；都能自定义批复或发会话追问
 export function buttonsOf(p: Pending): Array<{ label: string; act: PanelAction }> {
 	const out: Array<{ label: string; act: PanelAction }> =
-		p.kind === "do" ? [{ label: "d 做完了", act: { t: "done" } }] : p.options.map((o, i) => ({ label: `${i + 1} ${o.option}${o.option === p.recommend ? "★" : ""}`, act: { t: "pick", option: o.option } }));
-	out.push({ label: "e 自己写", act: { t: "text" } }, { label: "o 全文", act: { t: "open" } });
+		p.kind === "do" ? [{ label: "(D)做完了", act: { t: "done" } }] : p.options.map((o, i) => ({ label: `(${i + 1})${o.option}${o.option === p.recommend ? "★" : ""}`, act: { t: "pick", option: o.option } }));
+	out.push({ label: "(E)自定义批复", act: { t: "text" } }, { label: "(C)发会话追问", act: { t: "chat" } }, { label: "(O)全文", act: { t: "open" } });
 	return out;
 }
 // 底部操作栏的全部按钮：这一件的操作 + 关闭
 export function allButtonsOf(p: Pending): Array<{ label: string; act: PanelAction }> {
-	return [...buttonsOf(p), { label: "Esc 关", act: { t: "close" } }];
+	return [...buttonsOf(p), { label: "(Esc)关", act: { t: "close" } }];
 }
 // 切到一件待定项时默认聚焦的按钮：推荐的那个选项；没有推荐就是第一个
 export function defaultButton(p: Pending | undefined): number {
@@ -110,7 +110,7 @@ export function reportLines(p: Pending, room: number, rawTheme?: unknown, opts: 
 		section(stripped ? "补充正文" : "汇报原文");
 		const rows = renderMdLines(body, width, theme);
 		if (rows.length) out.push(...rows);
-		else add(stripped ? "（以上已含全部要点，按 o 可查原件）" : "（汇报是空的）", dim);
+		else add(stripped ? "（以上已含全部要点，按 (O) 可查原件）" : "（汇报是空的）", dim);
 	}
 	return out;
 }
@@ -131,12 +131,12 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	const sel = items.length ? Math.min(Math.max(0, st.sel), items.length - 1) : 0;
 	const focus: PanelFocus = st.focus === "body" && items.length ? "body" : "nav";
 
-	// ---------- 顶栏：╭─ 待定 N 件 (i/N) · 焦点 · f 全屏 · Esc 关 ─╮；放不下时先去掉次要的几段 ----------
+	// ---------- 顶栏：╭─ 批示台 · N 件 (i/N) · 焦点 · (F)全屏 · (Esc)关 ─╮；放不下时先去掉次要的几段 ----------
 	interface Seg { text: string; tone: FgToken; bold?: boolean; full?: boolean }
-	const fullKey: Seg = { text: `f ${st.full ? "退出全屏" : "全屏"}`, tone: "accent", full: true };
-	const count = (short: boolean): Seg => ({ text: items.length ? (short ? `待定 ${sel + 1}/${items.length}` : `待定 ${items.length} 件 (${sel + 1}/${items.length})`) : "待定 0 件", tone: "text", bold: true });
+	const fullKey: Seg = { text: `(F)${st.full ? "退出全屏" : "全屏"}`, tone: "accent", full: true };
+	const count = (short: boolean): Seg => ({ text: items.length ? (short ? `批示台 ${sel + 1}/${items.length}` : `批示台 · ${items.length} 件 (${sel + 1}/${items.length})`) : "批示台 · 0 件", tone: "text", bold: true });
 	const focusTag: Seg = { text: focus === "body" ? "焦点 正文" : "焦点 操作栏", tone: focus === "body" ? "borderAccent" : "muted" };
-	const esc: Seg = { text: "Esc 关", tone: "muted" };
+	const esc: Seg = { text: "(Esc)关", tone: "muted" };
 	const news: Seg[] = extra ? [{ text: extra, tone: "warning", bold: true }] : [];
 	const plans: Seg[][] = [[count(false), focusTag, fullKey, esc, ...news], [count(false), focusTag, fullKey, ...news], [count(false), fullKey, ...news], [count(true), fullKey, ...news], [count(true), fullKey]];
 	const SEP = " · ";
@@ -217,7 +217,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 		const gap = Math.max(1, room - visibleWidth(headLeft) - visibleWidth(pos));
 		const headRight = padAnsi(`${headLeft}${" ".repeat(gap)}${theme.fg(scroll > 0 ? "accent" : "muted", pos)}`, room);
 		if (narrow) lines.push(framed("toolPendingBg", ` ${headRight}`));
-		else lines.push(framed("toolPendingBg", `${padAnsi(` ${theme.bold(theme.fg(focus === "nav" ? "accent" : "muted", "待定列表"))}`, left)}${divider} ${headRight}`));
+		else lines.push(framed("toolPendingBg", `${padAnsi(` ${theme.bold(theme.fg(focus === "nav" ? "accent" : "muted", "待批列表"))}`, left)}${divider} ${headRight}`));
 		lines.push(surface("toolPendingBg", narrow ? `${frame(box.teeRight)}${rule(cols - 2)}${frame(box.teeLeft)}` : `${frame(box.teeRight)}${rule(left)}${theme.fg(divTone, box.cross)}${rule(right + 2)}${frame(box.teeLeft)}`));
 	}
 
@@ -261,7 +261,7 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 
 	// ---------- 分隔线、按钮、提示行、底边 ----------
 	if (sepRow) lines.push(surface("toolPendingBg", narrow ? `${frame(box.teeRight)}${rule(cols - 2)}${frame(box.teeLeft)}` : `${frame(box.teeRight)}${rule(left)}${theme.fg(divTone, box.teeUp)}${rule(right + 2)}${frame(box.teeLeft)}`));
-	if (fallback) lines.push(framed("toolPendingBg", ` ${theme.fg("warning", clipAnsi(p.kind === "do" ? "按钮已折叠：f 全屏 · d/e/o/Esc" : "按钮已折叠：f 全屏 · 1-9/e/o/Esc", cols - 4))}`));
+	if (fallback) lines.push(framed("toolPendingBg", ` ${theme.fg("warning", clipAnsi(p.kind === "do" ? "按钮折叠：(F)全屏 · D/E/C/O/Esc" : "按钮折叠：(F)全屏 · 1-9/E/C/O/Esc", cols - 4))}`));
 	else {
 		for (const cells of btnRows) {
 			for (const c of cells) hits.push({ row: lines.length, from: c.from, to: c.to, act: c.act });
@@ -269,12 +269,12 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 		}
 	}
 	if (hintRow) {
-		const direct = p.kind === "do" ? "d/e/o/f" : "1-9/e/o/f";
+		const direct = p.kind === "do" ? "D/E/C/O/F" : "1-9/E/C/O/F";
 		const hint = focus === "body"
 			? theme.fg("muted", clipAnsi("↑↓ 逐行滚动 · PgUp/PgDn 翻页 · Home/End 首尾 · Tab/Enter 回操作栏", cols - 4))
 			: fallback
-				? theme.fg("muted", clipAnsi(`按 f 全屏用方向键 · ${direct} 直达`, cols - 4))
-				: clipAnsi(`${theme.fg("muted", "↑↓ 切待定 · ←→ 选操作 · ")}${theme.fg("accent", `Enter 确认「${btns[curBtn].label}」`)}${theme.fg("muted", ` · Tab 滚正文 · ${direct} 直达`)}`, cols - 4);
+				? theme.fg("muted", clipAnsi(`(F)全屏选 · ${direct} 直达`, cols - 4))
+				: clipAnsi(`${theme.fg("muted", "↑↓ 切项 · ←→ 选操作 · ")}${theme.fg("accent", `Enter 确认「${btns[curBtn].label}」`)}${theme.fg("muted", ` · Tab 滚正文 · ${direct} 直达`)}`, cols - 4);
 		lines.push(framed("statusLineBg", ` ${hint}`));
 	}
 	lines.push(bottomEdge());
@@ -320,9 +320,9 @@ export function hitAt(p: Painted, row: number, col: number): Hit["act"] | undefi
 
 // 按键 → 动作或状态变化；返回 undefined 表示不处理。
 // 方向键：上下在 nav 焦点切待定项、在 body 焦点逐行滚正文；左右在底部操作栏里移动；Enter 执行聚焦的那个操作；Tab 换焦点。
-// 字母和数字直达键照旧：1-9 选选项、d 做完了、e 自己写、o 全文、f 全屏、q 或 Esc 关
+// 字母和数字直达键照旧：1-9 选选项、D 做完了、E 自定义批复、C 发会话追问、O 全文、F 全屏、Q 或 Esc 关（不区分大小写）
 export function keyAction(id: string, items: Pending[], st: PanelState, page: number, opts?: { canEnter?: boolean }): Partial<PanelState> | PanelAction | undefined {
-	const key = id.length > 1 ? id.toLowerCase() : id;
+	const key = id.toLowerCase();
 	const p = items[st.sel];
 	const focus: PanelFocus = st.focus === "body" ? "body" : "nav";
 	if (key === "escape" || key === "esc" || key === "q") return { t: "close" };
@@ -348,6 +348,7 @@ export function keyAction(id: string, items: Pending[], st: PanelState, page: nu
 	if (key === "right" || key === "l") return canEnter ? { btn: Math.min(btns.length - 1, cur + 1), focus: "nav" } : undefined;
 	if (key === "enter" || key === "return") return focus === "body" ? { focus: "nav" } : canEnter ? btns[cur].act : undefined; // 按钮不可见时禁止 Enter 盲确认
 	if (key === "e") return { t: "text" };
+	if (key === "c") return { t: "chat" };
 	if (key === "o") return { t: "open" };
 	if (key === "d" && p.kind === "do") return { t: "done" };
 	if (/^[1-9]$/.test(key) && p.kind !== "do") {
@@ -365,7 +366,7 @@ export function pendingCards(items: Pending[], cols: number, rawTheme?: unknown)
 	const w = Math.max(20, cols - 1);
 	const first = items.find(p => p.kind !== "do" && p.n !== undefined);
 	const reply = first ? ` · 或回「${first.n} ${first.recommend ?? first.options[0]?.option ?? "做"}」` : "";
-	const out = [clipAnsi(`${theme.bold(theme.fg("warning", `⏳ 等你 ${items.length} 件`))}${theme.fg("muted", " · ")}${theme.fg("accent", "Alt+J")}${theme.fg("muted", ` 打开${reply}`)}`, w)];
+	const out = [clipAnsi(`${theme.bold(theme.fg("warning", `⏳ 等你 ${items.length} 件`))}${theme.fg("muted", " · ")}${theme.fg("accent", "Alt+J")}${theme.fg("muted", ` 开批示台${reply}`)}`, w)];
 	const shown = items.slice(0, CARD_MAX);
 	const keyWidth = Math.min(8, Math.max(...shown.map(p => visibleWidth(keyLabel(p)))));
 	for (const p of shown) {
@@ -376,6 +377,6 @@ export function pendingCards(items: Pending[], cols: number, rawTheme?: unknown)
 		const room = w - visibleWidth(lead) - visibleWidth(end);
 		out.push(clipAnsi(`${lead}${room >= 8 ? clipAnsi(p.title, room) : p.title}${end}`, w));
 	}
-	if (items.length > CARD_MAX) out.push(theme.fg("muted", clipAnsi(`  … 还有 ${items.length - CARD_MAX} 件，Alt+J 看全部`, w)));
+	if (items.length > CARD_MAX) out.push(theme.fg("muted", clipAnsi(`  … 还有 ${items.length - CARD_MAX} 件，Alt+J 开批示台`, w)));
 	return out;
 }

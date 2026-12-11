@@ -1,5 +1,5 @@
 // 终端渲染底座：主题适配、实心表面填充、ANSI 安全的宽度工具、轻量 Markdown 排版、等宽类型徽章。
-// 汇报卡片（screen.ts）、常驻待定条和 Alt+J 面板（panel.ts）都从这里取颜色和排版，自己不写转义码。
+// 汇报卡片（screen.ts）、常驻待定条和 Alt+J 批示台（panel.ts）都从这里取颜色和排版，自己不写转义码。
 // omp 传了 theme 就用它的颜色（深浅主题跟着走）；没传（离线测试、旧版 omp）用下面的 ANSI 兜底色。
 
 export type FgToken =

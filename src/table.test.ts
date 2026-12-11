@@ -48,13 +48,17 @@ test("子代理的名字对到任务：登记的名字精确比较；旧任务�
 test("所有任务继续占用已登记的负责 agent 名，按成本归属口径匹配并排除当前任务", () => {
 	const l = foldEvents([
 		ev("task", "A", { agent: "ProjA", done_when: "x" }),
+		ev("task", "A", { agent: "ProjA-2" }),
 		ev("task", "B", { agent: "DoneOwner", status: "完成" }),
 		ev("task", "C", { agent: "CancelledOwner", status: "取消" }),
 		ev("task", "D", { agent: "ClosedOwner", status: "不归我们" }),
 	]);
+	expect(l.tasks.get("A")).toMatchObject({ agent: "ProjA-2", usedAgents: ["ProjA", "ProjA-2"] });
 	expect(agentTaken(l, "ProjA", "C")).toBe(true);
 	expect(agentTaken(l, "proj-a", "C")).toBe(true);
+	expect(agentTaken(l, "ProjA-2", "C")).toBe(true);
 	expect(agentTaken(l, "Proj-A", "A")).toBe(false);
+	expect(agentTaken(l, "ProjA-2", "A")).toBe(false);
 	for (const agent of ["DoneOwner", "CancelledOwner", "ClosedOwner"]) expect(agentTaken(l, agent, "E")).toBe(true);
 	expect(agentTaken(l, "DoneOwner", "B")).toBe(false);
 	expect(agentTaken(l, "DoneOwner-2", "E")).toBe(false);

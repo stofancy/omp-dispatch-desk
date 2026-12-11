@@ -277,7 +277,8 @@ test("纯 JSONL 汇总深层子代理，忽略辅助目录、隐藏条目和残�
 		expect(res.total.calls).toBe(5);
 		expect(res.total.calls).toBe(res.main.calls + task.total.calls + res.unassigned.calls);
 		expect(res.total.usd).toBeCloseTo(res.main.usd + task.total.usd + res.unassigned.usd, 14);
-		expect(res).toMatchObject({ unrecognized: 0, missingCostCalls: 0, dedupedCalls: 0, triageCalls: 0 });
+		expect(res).toMatchObject({ unrecognized: 0, missingCostCalls: 0, dedupedCalls: 0, triageEvents: 0 });
+		expect(res.triageCalls).toBeUndefined();
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -353,11 +354,78 @@ test("fork 的复制调用归最早会话，同文件记录和独立同毫秒请
 		], { statsDb: join(root, "stats.db"), sessionsDir: root });
 		expect(res.main.calls).toBe(3);
 		expect(res.main.usd).toBeCloseTo(2 * copyUsd + 1, 14);
-		expect(res.tasks[0].total.calls).toBe(4);
-		expect(res.tasks[0].total.usd).toBeCloseTo(2 * copyUsd + changedUsd + 1, 14);
-		expect(res.total.calls).toBe(7);
-		expect(res.dedupedCalls).toBe(1);
-		expect(res.dedupedUsd).toBe(copyUsd);
+		expect(res.tasks[0].total.calls).toBe(3);
+		expect(res.tasks[0].total.usd).toBeCloseTo(2 * copyUsd + 1, 14);
+		expect(res.total.calls).toBe(6);
+		expect(res.dedupedCalls).toBe(2);
+		expect(res.dedupedUsd).toBeCloseTo(copyUsd + changedUsd, 14);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test.each([
+	{ cost_total: null },
+	{ cost_total: 0, cost_unpriced: 1 },
+	{ cost_total: 0, cost_unpriced: 0 },
+])("fork 的 JSONL 为数据库原会话补价（%j），调用与费用归原任务", price => {
+	const root = mkdtempSync(join(tmpdir(), "cost-fork-price-"));
+	try {
+		const proj = join(root, "project"), original = "original", fork = "fork", statsDb = join(root, "stats.db");
+		const later = "2026-12-01T00:01:00.000Z";
+		const copy = modelCall("copied", 2, later);
+		const { model, provider, usage } = copy.message;
+		writeJsonl(join(proj, fork, "ForkOwner.jsonl"), [copy]);
+		makeStatsDb(statsDb, [{
+			session_file: join(proj, original, "OriginalOwner.jsonl"), entry_id: copy.id, model, provider,
+			timestamp: Date.parse(START), input_tokens: usage.input, output_tokens: usage.output, ...price,
+		}]);
+		const res = buildCostOverview([
+			{ ts: START, sid: original, kind: "task", line: "A", agent: "OriginalOwner" },
+			{ ts: later, sid: fork, kind: "task", line: "B", agent: "ForkOwner" },
+		], { statsDb, sessionsDir: root });
+		const expected = { calls: 1, usd: 2, tokens: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0 } };
+		expect(res.total).toMatchObject(expected);
+		expect(res.tasks.find(t => t.task === "A")?.byRole.owner).toMatchObject(expected);
+		expect(res.tasks.find(t => t.task === "B")?.total.calls).toBe(0);
+		expect(res).toMatchObject({ missingCostCalls: 0, dedupedCalls: 1, dedupedUsd: 0 });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("同一主会话回放历史重名时，旧 agent 的费用归最早登记的任务", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-agent-history-"));
+	try {
+		const sid = "main", proj = join(root, "project");
+		writeJsonl(join(proj, sid, "ProjA.jsonl"), [modelCall("original", 2)]);
+		writeJsonl(join(proj, sid, "ProjA-2.jsonl"), [modelCall("takeover", 1)]);
+		const res = buildCostOverview([
+			{ ts: START, sid, kind: "task", line: "A", agent: "ProjA" },
+			{ ts: "2026-12-01T00:01:00.000Z", sid, kind: "task", line: "A", agent: "ProjA-2" },
+			{ ts: "2026-12-01T00:02:00.000Z", sid, kind: "task", line: "B", agent: "proj-a" },
+		], { statsDb: join(root, "stats.db"), sessionsDir: root });
+		expect(res.tasks.find(t => t.task === "A")?.byRole.owner).toMatchObject({ calls: 2, usd: 3 });
+		expect(res.tasks.find(t => t.task === "B")?.total.calls).toBe(0);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("分拣日志分别统计消息结果和模型批调用，兼容旧日志、坏行和轮转归档", () => {
+	const root = mkdtempSync(join(tmpdir(), "cost-triage-"));
+	try {
+		const triageLog = join(root, "state", "triage.jsonl");
+		const records = [{ category: "wake" }, { category: "task" }, { category: "drop", reason: "pure thanks or acknowledgement" }];
+		const batch = { kind: "triage_batch", items: records.length, failed: false };
+		const overview = () => buildCostOverview([], { statsDb: join(root, "stats.db"), sessionsDir: root, triageLog });
+		writeJsonl(`${triageLog}.1`, [batch, ...records]);
+		writeJsonl(triageLog, records);
+		const legacy = overview();
+		expect(legacy.triageEvents).toBe(3);
+		expect(legacy.triageCalls).toBeUndefined();
+		writeJsonl(triageLog, [batch, ...records], '\n{"category":');
+		expect(overview()).toMatchObject({ triageEvents: 3, triageCalls: 1 });
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -376,22 +444,19 @@ test("JSONL 覆盖同路径的旧费用，缺金额的调用以零元入账并�
 			{ session_file: empty, entry_id: "stale-empty", model: "fixture-model", cost_total: 99 },
 			{ session_file: join(proj, sid, "Old.jsonl"), entry_id: "old", model: "fixture-model", input_tokens: 1, cost_total: null },
 		]);
-		const triageLog = join(root, "state", "triage.jsonl");
-		writeJsonl(triageLog, [{ category: "drop" }, { category: "wake" }, { category: "task" }], "\n");
 		const res = buildCostOverview([{ ts: START, sid, kind: "task", line: "A", agent: "Old" }], {
-			statsDb: db, sessionsDir: root, triageLog,
+			statsDb: db, sessionsDir: root, triageLog: join(root, "triage.jsonl"),
 		});
 		expect(res.main.calls).toBe(4);
 		expect(res.tasks[0].total.calls).toBe(1);
 		expect(res.total).toMatchObject({ calls: 5, usd: 0 });
 		expect(res.missingCostCalls).toBe(4);
-		expect(res.triageCalls).toBe(3);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
 });
 
-test("缺金额计数只包含有用量的未定价调用，分拣日志读取失败时计零", () => {
+test("缺金额计数只包含有用量的未定价调用，分拣日志读取失败时调用数未知", () => {
 	const root = mkdtempSync(join(tmpdir(), "cost-unpriced-"));
 	try {
 		const sid = "sample", proj = join(root, "project"), db = join(root, "stats.db");
@@ -406,7 +471,8 @@ test("缺金额计数只包含有用量的未定价调用，分拣日志读取�
 			{ session_file: old, entry_id: "db-error", model: "fixture-model", stop_reason: "error", cost_total: null, cost_unpriced: 1 },
 		]);
 		const res = buildCostOverview([{ ts: START, sid, kind: "input" }], { statsDb: db, sessionsDir: root, triageLog: root });
-		expect(res).toMatchObject({ missingCostCalls: 1, triageCalls: 0 });
+		expect(res).toMatchObject({ missingCostCalls: 1, triageEvents: 0 });
+		expect(res.triageCalls).toBeUndefined();
 		expect(res.total).toMatchObject({ calls: 5, errors: 3, failed429: 1, usd: 0 });
 	} finally {
 		rmSync(root, { recursive: true, force: true });

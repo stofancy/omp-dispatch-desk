@@ -25,6 +25,7 @@ export interface Task {
 	recorded: boolean; // 有 task 事件；false = 只有事项的旧任务
 	title: string;
 	agent: string; // 负责 agent 的名字：主会话用这个名字派出子代理，之后用 agent://<名字> 找它
+	usedAgents: string[]; // 此任务登记过的所有负责 agent 名
 	goal: string;
 	doneWhen: string;
 	status: string; // 空 = 进行中
@@ -173,7 +174,7 @@ export function readTable(): Table {
 }
 
 // 只有事项、没有任务记录的旧任务也要在 tasks 里
-export const blankTask = (name: string): Task => ({ name, recorded: false, title: "", agent: "", goal: "", doneWhen: "", status: "", watch: [], outputs: [], after: [] });
+export const blankTask = (name: string): Task => ({ name, recorded: false, title: "", agent: "", usedAgents: [], goal: "", doneWhen: "", status: "", watch: [], outputs: [], after: [] });
 function taskOf(l: Table, name: string): Task {
 	let t = l.tasks.get(name);
 	if (!t) l.tasks.set(name, (t = blankTask(name)));
@@ -263,6 +264,8 @@ function fold(l: Table, ev: Ev): void {
 				const v = ev[key];
 				if (typeof v === "string") t[field] = v;
 			}
+			const agent = typeof ev.agent === "string" ? ev.agent.trim() : "";
+			if (agent && !t.usedAgents.includes(agent)) t.usedAgents.push(agent);
 			if (typeof ev.report === "string") t.reportAt = ev.ts;
 			const done = isDone(t.status);
 			if (wasDone && !done) {
@@ -502,10 +505,11 @@ export function afterHint(l: Table, task: string, id: string, text: string): str
 	if (missing.size) return `This update mentions ${[...missing].join(", ")}. If this item goes after them, register them with after_add; otherwise ignore this hint.`;
 }
 
-// 已关闭的任务继续占用登记的名字，避免混入其他任务的会话历史和费用。
+// 任务换名或关闭后继续占用曾用名，保护会话历史和费用归属。
 export const agentTaken = (l: Table, agent: string, exceptTask: string): boolean => {
 	const key = squash(agent);
-	return [...l.tasks.values()].some(t => t.name !== exceptTask && squash(t.agent) === key);
+	if (!key) return false;
+	return [...l.tasks.values()].some(t => t.name !== exceptTask && (squash(t.agent) === key || t.usedAgents.some(name => squash(name) === key)));
 };
 
 export function logError(where: string, err: unknown): void {

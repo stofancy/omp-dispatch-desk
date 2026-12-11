@@ -315,6 +315,9 @@ test("接收与分拣汇总：健康、每项最近一条（带摘要、清洗�
 	const link = "https://a.slack.com/archives/C1/p1796176416186309?thread_ts=1796173731.011569&token=xoxp";
 	const rows = Array.from({ length: 150 }, (_, i) => JSON.stringify({ at: `2026-12-01T00:${String(i % 60).padStart(2, "0")}:00Z`, category: i % 3 ? "irrelevant" : "task", task: i % 3 ? null : "P", who: `W${i}`, where: "#team (thread reply)", link: `https://a.slack.com/archives/C1/p17961${String(i).padStart(10, "0")}`, summary: `s${i}`, reason: "r" }));
 	rows.push(JSON.stringify({ at: "2026-12-02T03:59:00Z", category: "unsure", task: null, who: "Lina", where: "#team (thread reply)", link, summary: "指标是正的，可以放到 100%", reason: "asks the operator" }));
+	const batch = JSON.stringify({ at: "2026-12-02T03:59:00Z", kind: "triage_batch", items: 40, failed: false });
+	rows.splice(51, 0, batch);
+	rows.push(batch);
 	writeFileSync(join(root, "state/triage.jsonl"), `${rows.join("\n")}\n`);
 	writeFileSync(join(root, "inbox/claimed/1-github-a.json"), JSON.stringify({ source: "github", who: "Ben", where: "o/r#7", link: "https://github.com/o/r/pull/7#pullrequestreview-1", note: "review APPROVED" }));
 	const events = [
@@ -337,6 +340,7 @@ test("接收与分拣汇总：健康、每项最近一条（带摘要、清洗�
 	expect(m.triage.rows.length).toBe(100);
 	expect(m.triage.more).toBe(true);
 	expect(m.triage.rows[0]).toMatchObject({ who: "Lina", category: "unsure", link: "#team · thread" });
+	expect(m.triage.rows.at(-1)?.who).toBe("W51");
 	expect(JSON.stringify(m)).not.toContain("xoxp");
 	const page = triagePage(100, root);
 	expect(page.rows.map(r => r.who)).toEqual(Array.from({ length: 51 }, (_, i) => `W${50 - i}`));

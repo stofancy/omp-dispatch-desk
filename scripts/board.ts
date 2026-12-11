@@ -467,8 +467,8 @@ export function watchEntry(raw: string, src: Sources, plan?: WatchPlan, names?: 
 	return e;
 }
 
-// 文件尾读 n 行（跳过最后 skip 行），从旧到新；more = 前面还有
-export function tailLines(file: string, n: number, skip = 0): { lines: string[]; more: boolean } {
+// 从文件尾读 n 条符合条件的行（跳过最新的 skip 条），从旧到新；more = 前面还有
+export function tailLines(file: string, n: number, skip = 0, include?: (line: string) => boolean): { lines: string[]; more: boolean } {
 	let fd: number;
 	try {
 		fd = openSync(file, "r");
@@ -493,13 +493,22 @@ export function tailLines(file: string, n: number, skip = 0): { lines: string[];
 				readSync(fd, prev, 0, 1, pos - 1);
 				if (prev[0] !== 10) start = buf.indexOf(10) + 1 || buf.length;
 			}
-			lines = buf.subarray(start).toString("utf8").split("\n").filter(l => l.trim());
-			if (lines.length >= want) break;
+			lines = buf.subarray(start).toString("utf8").split("\n").filter(l => l.trim() && (!include || include(l)));
+			if (lines.length > want) break;
 		}
 		const end = Math.max(0, lines.length - skip);
 		return { lines: lines.slice(Math.max(0, end - n), end), more: end > n || pos > 0 };
 	} finally {
 		closeSync(fd);
+	}
+}
+
+function isTriageEvent(line: string): boolean {
+	try {
+		const r = JSON.parse(line);
+		return !!r && r.kind !== "triage_batch";
+	} catch {
+		return false;
 	}
 }
 
@@ -569,7 +578,7 @@ export function buildMonitors(events: Ev[], tasks: Array<{ name: string; watch: 
 		planAt = statSync(f).mtime.toISOString();
 	} catch {}
 	const inbox = events.filter(e => e.kind === "inbox");
-	const scan = tailLines(join(state, "triage.jsonl"), TRIAGE_SCAN);
+	const scan = tailLines(join(state, "triage.jsonl"), TRIAGE_SCAN, 0, isTriageEvent);
 	const triageRaw = parse(scan.lines) as Array<Record<string, unknown>>;
 	const names = channelNames([...inbox, ...triageRaw]);
 	const triageAll = triageRows(triageRaw, names);
@@ -609,7 +618,7 @@ export function buildMonitors(events: Ev[], tasks: Array<{ name: string; watch: 
 
 // 分拣记录往前翻：/triage.json?skip=100
 export function triagePage(skip: number, root: string = HOME): { rows: TriageRow[]; more: boolean } {
-	const { lines, more } = tailLines(join(root, "state/triage.jsonl"), TRIAGE_PAGE, Math.max(0, Math.floor(skip) || 0));
+	const { lines, more } = tailLines(join(root, "state/triage.jsonl"), TRIAGE_PAGE, Math.max(0, Math.floor(skip) || 0), isTriageEvent);
 	const records = parse(lines) as Array<Record<string, unknown>>;
 	return { rows: triageRows(records, channelNames(records)), more };
 }

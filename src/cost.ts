@@ -71,7 +71,8 @@ export interface CostOverview {
 	missingCostCalls: number;
 	dedupedCalls: number;
 	dedupedUsd: number;
-	triageCalls: number;
+	triageEvents: number; // 仅统计当前 state/triage.jsonl 中的消息结果行，不包含轮转归档
+	triageCalls: number | undefined; // 当前日志中的模型批调用数，缺少批记录时未知
 	sessions: number;
 	total: CostBucket;
 	main: CostBucket;
@@ -388,35 +389,54 @@ function mergeSessionCalls(files: Map<string, SessionCalls>, dbRows: CallRow[], 
 	ordered.sort(([a, x], [b, y]) => x.firstTs - y.firstTs
 		|| (x.startedAt ?? x.firstTs) - (y.startedAt ?? y.firstTs)
 		|| (a < b ? -1 : a > b ? 1 : 0));
-	const seen = new Map<string, string>();
+	const seen = new Map<string, { path: string; index: number }>();
 	const rows: CallRow[] = [];
-	let unrecognized = 0, missingCostCalls = 0, dedupedCalls = 0, dedupedUsd = 0;
+	let unrecognized = 0, dedupedCalls = 0, dedupedUsd = 0;
 	for (const [path, file] of ordered) {
 		unrecognized += file.unrecognized;
 		for (const r of file.rows) {
 			if (r.entryId) {
-				const key = JSON.stringify([r.entryId, r.model, r.provider, r.input, r.output, r.cacheRead, r.cacheWrite, r.usd]);
-				const original = seen.get(key);
-				if (original !== undefined && original !== path) {
+				const dedupKey = JSON.stringify([r.entryId, r.model, r.provider, r.input, r.output, r.cacheRead, r.cacheWrite]);
+				const original = seen.get(dedupKey);
+				if (original && original.path !== path) {
+					const kept = rows[original.index];
+					const dupUsd = r.usd;
+					if (dupUsd !== undefined && !r.costUnpriced) {
+						if (dupUsd > 0 && (kept.usd === undefined || kept.costUnpriced || kept.usd === 0)) {
+							// 只更新本次汇总的行，避免把补价写进会话解析缓存。
+							rows[original.index] = { ...kept, usd: dupUsd, costUnpriced: false };
+						} else if (kept.usd !== undefined && !kept.costUnpriced) {
+							dedupedUsd += dupUsd;
+						}
+					}
 					dedupedCalls++;
-					dedupedUsd += r.usd ?? 0;
 					continue;
 				}
-				seen.set(key, path);
+				if (!original) seen.set(dedupKey, { path, index: rows.length });
 			}
-			if ((r.usd === undefined || r.costUnpriced) && r.input + r.output + r.cacheRead + r.cacheWrite > 0) missingCostCalls++;
 			rows.push(r);
 		}
 	}
+	const missingCostCalls = rows.filter(r => (r.usd === undefined || r.costUnpriced) && r.input + r.output + r.cacheRead + r.cacheWrite > 0).length;
 	return { rows, unrecognized, missingCostCalls, dedupedCalls, dedupedUsd };
 }
 
-function countTriageCalls(path: string): number {
+function countTriage(path: string): Pick<CostOverview, "triageEvents" | "triageCalls"> {
+	let raw: string;
 	try {
-		return readFileSync(path, "utf8").split("\n").filter(line => line.trim()).length;
+		raw = readFileSync(path, "utf8");
 	} catch {
-		return 0;
+		return { triageEvents: 0, triageCalls: undefined };
 	}
+	let eventCount = 0, batchCount = 0;
+	for (const line of raw.split("\n")) {
+		if (!line.trim()) continue;
+		try {
+			if (JSON.parse(line)?.kind === "triage_batch") batchCount++;
+			else eventCount++;
+		} catch {} // 并发追加时可能读到半行
+	}
+	return { triageEvents: eventCount, triageCalls: batchCount > 0 ? batchCount : undefined };
 }
 
 type RoleMatch =
@@ -498,7 +518,9 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 	const recordAgent = (sid: string, agentName: string, taskName: string) => {
 		const k = squash(agentName);
 		if (!k) return;
-		if (sid) sessionAgentToTask.set(`${sid}\0${k}`, taskName);
+		const sessionKey = `${sid}\0${k}`;
+		// 历史日志里的同会话重名沿用首次登记的归属。
+		if (sid && !sessionAgentToTask.has(sessionKey)) sessionAgentToTask.set(sessionKey, taskName);
 		let set = agentTaskSet.get(k);
 		if (!set) agentTaskSet.set(k, (set = new Set()));
 		set.add(taskName);
@@ -748,7 +770,7 @@ export function buildCostOverview(events: Ev[], options: CostOptions = {}): Cost
 		generated: new Date(now).toISOString(),
 		scanMs: Math.round((performance.now() - t0) * 10) / 10,
 		...metadataCounts,
-		triageCalls: countTriageCalls(options.triageLog ?? TRIAGE_LOG),
+		...countTriage(options.triageLog ?? TRIAGE_LOG),
 		sessions: sids.length,
 		total: roundBucket(total),
 		main: roundBucket(main),

@@ -225,7 +225,7 @@ deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → �
 	assert.equal(boundTask("main"), undefined);
 
 	await cmd.handler(" A ", ctx);
-	assert.equal(notices.at(-1), "已直连任务 A：本会话共享任务表、待定面板和任务收件箱，无主会话中转；已交接为本直连会话负责；调度台与飞书对该任务的决定不再发给旧子代理 agent://OwnerA");
+	assert.equal(notices.at(-1), "已直连任务 A：本会话共享任务表、批示台和任务收件箱，无主会话中转；已交接为本直连会话负责；调度台与飞书对该任务的决定不再发给旧子代理 agent://OwnerA");
 	assert.equal(boundTask("main"), "A");
 	assert.deepEqual(events("direct_bind").map(e => [e.sid, e.line]), [["main", "A"]], "绑定进任务表：只聊天不记账的直连会话也在账上");
 	assert.equal(readFileSync(join(TASK_BINDINGS, "main.txt"), "utf8"), "A\\n");
@@ -283,7 +283,7 @@ deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → �
 	const n = readTable().lastAsk;
 	assert.equal(readTable().asks.get(n).line, "A");
 	await tick();
-	assert.equal(statuses.at(-1), "🎯 直连任务 A · 等你 1 件（本任务 1）· Alt+J 打开");
+	assert.equal(statuses.at(-1), "🎯 直连任务 A · 等你 1 件（本任务 1）· Alt+J 开批示台");
 	assert.deepEqual(await on.get("input")({ text: n + " 做" }, ctx), { handled: true });
 	assert.equal(readTable().asks.size, 0);
 	assert.deepEqual(readTable().decisions.map(d => [d.line, d.n, d.by, d.text]), [["A", n, "operator", "今天上线吗 → 做"]]);
@@ -294,7 +294,7 @@ deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → �
 	assert.equal(await on.get("input")({ text: "继续，把测试补完" }, ctx), undefined, "普通的话照常交给模型");
 	assert.equal(events("input").length, 0);
 
-	// Alt+J 和 /待定 打开共享的待定面板；每次打开留一条 panel_open
+	// Alt+J、/批示 和 /待定 打开共享的批示台；每次打开留一条 panel_open
 	writeFileSync(join(HOME, "r2.md"), "要你定：明天发版吗\\n- 发 → 明天发\\n- 不发 → 下周\\n推荐：发（窗口明天关）\\n\\n正文\\n");
 	await open({ report: join(HOME, "r2.md") });
 	const m = readTable().lastAsk;
@@ -311,7 +311,8 @@ deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → �
 		factory({ requestRender() {} }, {}, {}, () => {}).paint(100);
 		return step++ ? { t: "close" } : { t: "pick", option: "发" };
 	};
-	await commands.get("待定").handler("", ctx);
+	assert.ok(commands.has("批示"), "支持 /批示 命令");
+	await commands.get("批示").handler("", ctx);
 	assert.equal(readTable().asks.size, 0);
 	assert.equal(readTable().decisions.at(-1).text, "明天发版吗 → 发");
 	assert.equal(userMessages.at(-1), "用户决定 #" + m + "（明天发版吗）：\\n发");
@@ -359,7 +360,7 @@ deskTest("直连和调度器模式不叠加：调度会话里 /任务 被拒；�
 	assert.ok(text.includes("<dispatch-desk-rules") && !text.includes("<dispatch-desk-direct"));
 `);
 
-deskTest("直连 A 给 B 拍板只留待核销记录，给 B 的自由文本留在面板", `
+deskTest("直连 A 给 B 拍板和自定义批复只留待核销记录，给 B 的发会话追问留在批示台", `
 	registerTask("A", "OwnerA");
 	registerTask("B", "OwnerB");
 	await start();
@@ -381,7 +382,7 @@ deskTest("直连 A 给 B 拍板只留待核销记录，给 B 的自由文本留�
 	ctx.ui.custom = async factory => {
 		const rows = factory({ requestRender() {} }, {}, {}, () => {}).paint(100);
 		assert.ok(rows.some(row => row.includes("今天上线吗")));
-		if (panelVisits++ === 0) return { t: "text" };
+		if (panelVisits++ === 0) return { t: "chat" };
 		assert.deepEqual(userMessages, []);
 		assert.equal(readTable().asks.get(panelNumber).line, "B");
 		assert.equal(notices.at(-1), "该提问属于任务 B，请切换到对应任务会话或调度会话讨论");

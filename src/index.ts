@@ -1,5 +1,5 @@
 // omp-dispatch-desk（调度台）：调度器模式。默认关；在会话里敲 /调度 打开，打开状态跟着会话走。
-// 另一种用法是直连任务：普通会话敲 /任务 <任务名>，本会话就是这个任务的负责人，共享任务表、待定面板和任务收件箱，没有主会话中转（见 binding.ts）。
+// 另一种用法是直连任务：普通会话敲 /任务 <任务名>，本会话就是这个任务的负责人，共享任务表、批示台和任务收件箱，没有主会话中转（见 binding.ts）。
 // 两样都没开的会话里，插件什么都不做。
 //
 // 派子代理、给子代理发消息、子代理再派人、续会话后叫醒子代理、看谁在跑，都是 omp 自带的，这里不重做。
@@ -45,7 +45,7 @@ const TICK_MS = 5_000;
 const STATUS_KEY = "dispatch-desk";
 const DIRECT_TOOLS = ["tasktable_task", "tasktable_update", "tasktable_ask", "tasktable_correction"]; // 直连任务的会话只用任务表
 const TOOLS = [...DIRECT_TOOLS, "dispatch_harness"];
-const FULL_RESERVE = 3; // 待定面板全屏时留给 omp 顶部的行数：占满整屏会把面板底部的操作栏挤出屏幕
+const FULL_RESERVE = 3; // 批示台全屏时留给 omp 顶部的行数：占满整屏会把底部的操作栏挤出屏幕
 const TITLE = "调度"; // 打开调度器模式的会话叫这个名字，不让 omp 按第一句话自动起名
 // 一条编号回答：编号 + 可选标点 + 最多 4 个字的回答（「做」「不做」「先不」可以，「点以后再说」不行）
 const ANSWER = /(?<!\d)(\d{1,3})\s*[.、:：)）]?\s*([^\s\d;；,，。.、:：]{1,4})(?=[\s;；,，。.、]|$)/g;
@@ -293,7 +293,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	const directStatus = (task: string): string => {
 		const items = pendingList(readTable());
 		const mine = items.filter(p => p.task === task).length;
-		return `🎯 直连任务 ${task} · 等你 ${items.length} 件${items.length ? `（本任务 ${mine}）· Alt+J 打开` : ""}`;
+		return `🎯 直连任务 ${task} · 等你 ${items.length} 件${items.length ? `（本任务 ${mine}）· Alt+J 开批示台` : ""}`;
 	};
 	const showStatus = (ctx: Ctx) => {
 		const direct = directOf(session);
@@ -628,7 +628,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			await syncTools().catch(err => logError("tools", err));
 			showStatus(ctx);
 			const handover = task.agent ? `；已交接为本直连会话负责；调度台与飞书对该任务的决定不再发给旧子代理 agent://${task.agent}` : "";
-			ctx.ui.notify(`已直连任务 ${name}：本会话共享任务表、待定面板和任务收件箱，无主会话中转${handover}${isDone(task.status) ? `（这个任务已记成「${task.status}」）` : ""}`, "info");
+			ctx.ui.notify(`已直连任务 ${name}：本会话共享任务表、批示台和任务收件箱，无主会话中转${handover}${isDone(task.status) ? `（这个任务已记成「${task.status}」）` : ""}`, "info");
 		},
 	};
 	pi.registerCommand("任务", taskCommand);
@@ -771,7 +771,14 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	// 编号短答、面板点击及数字键共用入口。
 	// 几个进程共用同一份面板和编号：「提问还开着」的核对和记账放在同一把任务表锁里，同时答同一件只有一侧提交。
 	// 面板来的带 guard：锁内再核对那一件没被改挂、用户看到的那版汇报没被换掉。没提交的一侧不记账、不投递，由调用方提示
-	const decideAsk = async (asked: Ask, answer: string, ctx: Ctx, verified?: VerifiedVersion, guard?: PanelGuard): Promise<Decided> => {
+	const decideAsk = async (
+		asked: Ask,
+		answer: string,
+		ctx: Ctx,
+		verified?: VerifiedVersion,
+		guard?: PanelGuard,
+		opts?: { allowRelease?: boolean; allowWatchApprove?: boolean },
+	): Promise<Decided> => {
 		const sid = session ?? "";
 		const commit = withTableLock((): Ask | Refusal => {
 			const l = readTable();
@@ -779,16 +786,16 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!ask) return "closed";
 			const stale = guard ? staleReason(l, guard) : undefined;
 			if (stale) return stale;
-			record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer, verified) });
+			record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer, verified, { allowRelease: opts?.allowRelease }) });
 			record({ sid, kind: "ask_close", line: ask.line, n: ask.n, outcome: answer, by: "operator" });
-			applyWatchApproval(ask, answer, sid);
+			if (opts?.allowWatchApprove !== false) applyWatchApproval(ask, answer, sid);
 			return ask;
 		});
 		if (typeof commit === "string") return { committed: false, reason: commit };
 		return { committed: true, note: await deliverDecision(commit.line, `#${commit.n}`, `#${commit.n}（${commit.text}）`, answer, ctx) };
 	};
 	const verifiedOf = (p: Pending): VerifiedVersion | undefined => (p.path && p.blockHash && p.bodyHash ? { report: p.path, blockHash: p.blockHash, bodyHash: p.bodyHash } : undefined);
-	// ---------- 待定面板：Alt+J 或 /待定；主会话在跑也能开。调度会话和直连任务的会话开的是同一份 ----------
+	// ---------- 批示台：Alt+J、/批示 或 /待定；主会话在跑也能开。调度会话和直连任务的会话开的是同一份 ----------
 	const openPanel = async (ctx: Ctx) => {
 		const direct = directTask(ctx);
 		if (!isMain(ctx) || !(on(ctx) || direct)) return ctx.ui.notify("调度器模式没开：先 /调度，或用 /任务 <任务名> 直连一个任务", "warning");
@@ -801,6 +808,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		append({ sid: session ?? "", kind: "panel_open", count: items.length, ...(direct ? { line: direct } : {}) });
 		// 每次落到一件待定项（打开、切项、点左列、拍板后刷新）：方向键回到操作栏，聚焦推荐的那个按钮
 		let st: PanelState = { sel: 0, scroll: 0, full: false, btn: defaultButton(items[0]), focus: "nav" };
+		const chatDrafts = new Map<string, string>(); // 追问被 OMP 队列拒收时保留草稿，重开同一项可编辑重发
 		const seenAt = Date.now();
 		// 只在用户自己选到某件（打开时的第一件、按键或点击换到它）时记已读；拍完板自动落到下一件不算看过
 		const markRead = () => {
@@ -884,26 +892,14 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				continue;
 			}
 			const ask = target.ask;
-			if ((act.t === "pick" || act.t === "done") && reportChanged(painted, p)) {
+			if ((act.t === "pick" || act.t === "done" || act.t === "text") && reportChanged(painted, p)) {
 				ctx.ui.notify(refusalText(keyLabel(p), "changed"), "warning");
 				refreshTo(l, p.key);
 				continue;
 			}
-			if (act.t === "open") {
-				const text = p.reportText ?? (p.reportHash !== undefined ? undefined : (p.path ? readReport(p.path)?.text : undefined));
-				if (text !== undefined) await ctx.ui.editor?.(`${p.task} 的汇报（只读，改了不保存）`, text);
-				continue; // 回到原列表和阅读位置
-			} else if (act.t === "pick" && ask) {
-				const result = await decideAsk(ask, act.option, ctx, verifiedOf(p), { p, painted });
-				if (!result.committed) {
-					refuse(result.reason);
-					if (!items.length) return;
-					continue;
-				}
-			} else if ((act.t === "pick" || act.t === "done") && p.n === undefined) {
-				// 事项上的「要你定」或「要你做」：没有提问编号，为每次拍板生成独立决定 ID，避免同事项再次拍板覆盖前一次未确认的投递。
-				// 和编号提问一样在任务表锁内提交：锁内核对这件还在等用户、没被另一个入口刚答掉，通过了才记账
-				const answer = act.t === "done" ? "做完了" : act.option;
+			// 事项上的「要你定」或「要你做」：没有提问编号，为每次拍板/自定义批复生成独立决定 ID，避免覆盖前一次未确认的投递。
+			// 和编号提问一样在任务表锁内提交：锁内核对这件还在等用户、没被另一个入口刚答掉，通过了才记账
+			const commitItemDecision = async (answer: string): Promise<boolean> => {
 				const decisionId = `${p.task}/${p.item}#${crypto.randomUUID().slice(0, 8)}`;
 				const refused = withTableLock((): Refusal | undefined => {
 					const latest = readTable();
@@ -923,28 +919,85 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				});
 				if (refused) {
 					refuse(refused);
+					return false;
+				}
+				const note = await deliverDecision(p.task, decisionId, `${p.task}/${p.item}`, answer, ctx, decisionId);
+				if (!note) ctx.ui.notify(`已批复 ${keyLabel(p)}`, "info");
+				return true;
+			};
+			if (act.t === "open") {
+				const text = p.reportText ?? (p.reportHash !== undefined ? undefined : (p.path ? readReport(p.path)?.text : undefined));
+				if (text !== undefined) await ctx.ui.editor?.(`${p.task} 的汇报（只读，改了不保存）`, text);
+				continue; // 回到原列表和阅读位置
+			} else if (act.t === "pick" && ask) {
+				const result = await decideAsk(ask, act.option, ctx, verifiedOf(p), { p, painted });
+				if (!result.committed) {
+					refuse(result.reason);
 					if (!items.length) return;
 					continue;
 				}
-				await deliverDecision(p.task, decisionId, `${p.task}/${p.item}`, answer, ctx, decisionId);
+			} else if ((act.t === "pick" || act.t === "done") && p.n === undefined) {
+				const answer = act.t === "done" ? "已完成" : act.option;
+				if (!(await commitItemDecision(answer))) {
+					if (!items.length) return;
+					continue;
+				}
 			} else if (act.t === "text") {
-				const text = (await ctx.ui.input?.(`回 ${keyLabel(p)} ${p.title}`, "你的话原样发到当前会话"))?.trim();
-				if (text && ask && p.options.some(o => o.option === text)) {
-					// 输入框开着的这段时间里这件可能已被答掉、改挂或换了汇报：decideAsk 在锁内按现在的任务表核对
-					const result = await decideAsk(ask, text, ctx, verifiedOf(p), { p, painted });
+				const isSend = p.kind === "send";
+				const title = isSend ? `退回修改 ${keyLabel(p)} ${p.title}` : `批复 ${keyLabel(p)} ${p.title}`;
+				const placeholder = isSend ? "写修改意见退回重拟（本入口绝不放行；需放行请选放行选项）" : "直接记入任务表并转交负责人，立即移出批示台";
+				const text = (await ctx.ui.input?.(title, placeholder))?.trim();
+				if (!text) continue;
+				if (ask) {
+					// 自由批复与发件箱退回修改统一走 allowRelease:false / allowWatchApprove:false，不通过自由文本框默默扩大授权；放行与监听批准走面板明确列出的预设选项
+					const result = await decideAsk(ask, text, ctx, verifiedOf(p), { p, painted }, { allowRelease: false, allowWatchApprove: false });
 					if (!result.committed) {
 						refuse(result.reason);
 						if (!items.length) return;
 						continue;
 					}
-				} else if (text) {
-					const bound = directTask(ctx);
-					if (bound && p.task !== bound) {
-						ctx.ui.notify("该提问属于任务 " + p.task + "，请切换到对应任务会话或调度会话讨论", "warning");
+					if (!result.note) {
+						ctx.ui.notify(isSend ? `已退回修改 ${keyLabel(p)}（修改意见已转交，未放行）` : `已批复 ${keyLabel(p)}`, "info");
+					}
+				} else if (p.n === undefined) {
+					if (!(await commitItemDecision(text))) {
+						if (!items.length) return;
 						continue;
 					}
-					pi.sendUserMessage(`${p.n !== undefined ? `${p.n} ` : `${p.task}/${p.item} `}${text}`, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
 				}
+			} else if (act.t === "chat") {
+				const bound = directTask(ctx);
+				if (bound && p.task !== bound) {
+					ctx.ui.notify("该提问属于任务 " + p.task + "，请切换到对应任务会话或调度会话讨论", "warning");
+					continue;
+				}
+				const savedDraft = chatDrafts.get(p.key);
+				let raw: string | undefined;
+				if (savedDraft !== undefined && ctx.ui.editor) {
+					raw = await ctx.ui.editor(`追问 ${keyLabel(p)} ${p.title}（已保留未发草稿）`, savedDraft);
+				} else {
+					const hint = savedDraft !== undefined
+						? `上次未发出，直接回车重发草稿（${savedDraft.slice(0, 30)}${savedDraft.length > 30 ? "…" : ""}）或重新输入`
+						: "发到当前会话继续讨论；批示台将自动收起，本项保留待定";
+					raw = await ctx.ui.input?.(`追问 ${keyLabel(p)} ${p.title}`, hint);
+					if (raw !== undefined && !raw.trim() && savedDraft !== undefined) raw = savedDraft;
+				}
+				const text = raw?.trim();
+				if (!text) continue;
+				const payload = `${p.n !== undefined ? `${p.n} ` : `${p.task}/${p.item} `}${text}`;
+				try {
+					// 按 followUp 入队并等待 OMP 接收确认：拒收（如 PromptDroppedError）即落入 catch 保留草稿；空闲时由 OMP 队列排空异步起回合，不阻塞批示台等待整轮回复
+					await pi.sendUserMessage(payload, { deliverAs: "followUp" });
+				} catch (err) {
+					chatDrafts.set(p.key, text);
+					logError(`追问 ${keyLabel(p)} 未被会话接收`, err);
+					refreshTo(readTable(), p.key);
+					ctx.ui.notify(`追问未发出（${String((err as Error)?.message ?? err).slice(0, 120)}），草稿已保留，可重试`, "warning");
+					continue;
+				}
+				chatDrafts.delete(p.key);
+				ctx.ui.notify(`已将追问发到当前会话，${keyLabel(p)} 仍保留在批示台`, "info");
+				return; // OMP 确认接收后才收起批示台，回到会话直接看回复
 			}
 			items = pendingList(readTable());
 			const sel = Math.min(st.sel, Math.max(0, items.length - 1));
@@ -952,8 +1005,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!items.length) return ctx.ui.notify("等你的事都处理完了", "info");
 		}
 	};
-	(pi as unknown as { registerShortcut?(key: string, o: { description: string; handler(ctx: Ctx): unknown }): void }).registerShortcut?.("alt+j", { description: "打开待定面板（等你定、等你做、待放行的外发）", handler: ctx => openPanel(ctx) });
-	pi.registerCommand("待定", { description: "打开待定面板（同 Alt+J）", handler: async (_a: string, ctx: Ctx) => openPanel(ctx) });
+	(pi as unknown as { registerShortcut?(key: string, o: { description: string; handler(ctx: Ctx): unknown }): void }).registerShortcut?.("alt+j", { description: "打开批示台（等你定、等你做、待放行的外发）", handler: ctx => openPanel(ctx) });
+	pi.registerCommand("批示", { description: "打开批示台（同 Alt+J）", handler: async (_a: string, ctx: Ctx) => openPanel(ctx) });
+	pi.registerCommand("待定", { description: "打开批示台（同 Alt+J、/批示）", handler: async (_a: string, ctx: Ctx) => openPanel(ctx) });
 
 	pi.on("input", async (e: { text?: string }, ctx: Ctx) => {
 		if (!isMain(ctx)) return;

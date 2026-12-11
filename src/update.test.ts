@@ -768,3 +768,168 @@ test("汇报投递中途异常退出后重启：已送出的第 1 条不重送�
 		rmSync(root, { recursive: true });
 	}
 });
+
+toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台（含无编号事项与发件箱退回修改不放行）；(C)发会话追问收起批示台并保留原项", `
+	const { writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { pendingList } = await import("./pending");
+	Bun.plugin({
+		name: "mock-pi-tui-pishitai",
+		setup(build) {
+			build.module("@oh-my-pi/pi-tui", () => ({
+				exports: {
+					jsx: (_type, props) => props,
+					signal: v => {
+						let cur = v;
+						const s = () => cur;
+						s.update = fn => { cur = fn(cur); };
+						return s;
+					},
+				},
+				loader: "object",
+			}));
+		},
+	});
+	const sends = [];
+	const userMessages = [];
+	const notices = [];
+	let nextSendUserError = null;
+	const live = {
+		getSessionFile: () => "main.jsonl",
+		getEnabledToolNames: () => ["write"],
+		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
+	};
+	const hostCommands = new Map();
+	install({
+		zod,
+		on: (e, f) => on.set(e, f),
+		registerCommand: (n, c) => hostCommands.set(n, c),
+		registerTool: t => tools.set(t.name, t),
+		getSessionName: () => "调度",
+		sendUserMessage: async (msg, opts) => {
+			if (nextSendUserError) {
+				const err = nextSendUserError;
+				nextSendUserError = null;
+				throw err;
+			}
+			userMessages.push({ msg, opts });
+		},
+		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/" + id + ".jsonl" } }) } },
+	});
+	await on.get("session_start")({}, ctx);
+	await create("A");
+
+	// 1) 带编号提问：(C)会话追问遇到 OMP 队列拒收（reject）时不报成功、不收起批示台、保留原项与追问草稿，重发成功才收起
+	await open({ task: "A", text: "是否切灰度" });
+	const askN = readTable().lastAsk;
+	let customOpens = 0;
+	const editorPrefills = [];
+	nextSendUserError = new Error("PromptDroppedError: queue busy");
+	const chatActions = [{ t: "chat" }, { t: "chat" }];
+	ctx.ui = {
+		notify(m, level) { notices.push({ m, level }); },
+		async custom(factory) {
+			customOpens++;
+			factory({ requestRender() {} }, {}, {}, () => {}).paint(100);
+			return chatActions.shift() ?? { t: "close" };
+		},
+		async input() {
+			return "这版会影响移动端吗？";
+		},
+		async editor(_title, prefill) {
+			editorPrefills.push(prefill);
+			return prefill + "（重试）";
+		},
+	};
+	await hostCommands.get("批示").handler("", ctx);
+	assert.equal(customOpens, 2, "首次拒收后恢复到原卡不关批示台，第二次发送成功后立即收起");
+	assert.deepEqual(editorPrefills, ["这版会影响移动端吗？"], "拒收后草稿完整保留，再次按 (C) 预填到编辑器");
+	assert.equal(notices.filter(n => n.level === "warning" && n.m.includes("追问未发出")).length, 1, "首次拒收发出警告并提示草稿已保留");
+	assert.equal(notices.filter(n => n.m.includes("已将追问发到当前会话")).length, 1, "仅在第二次 OMP 接收确认后报成功");
+	assert.equal(userMessages.length, 1);
+	assert.equal(userMessages[0].msg, askN + " 这版会影响移动端吗？（重试）");
+	assert.deepEqual(userMessages[0].opts, { deliverAs: "followUp" }, "追问统一走 followUp 入队，空闲时也不阻塞等整轮回复");
+	assert.equal(readTable().asks.has(askN), true, "发会话追问后提问仍保留在批示台");
+
+	// 2) 同一提问：选 (E)自定义批复 输入留空不动，再输入自由文本 -> 立即落账、定向投递并移出批示台
+	const inputs = ["   ", "先切 10% 灰度，明早再全量"];
+	const actions = [{ t: "text" }, { t: "text" }];
+	ctx.ui = {
+		notify(m, level) { notices.push({ m, level }); },
+		async custom(factory) {
+			factory({ requestRender() {} }, {}, {}, () => {}).paint(100);
+			return actions.shift() ?? { t: "close" };
+		},
+		async input() {
+			return inputs.shift();
+		},
+	};
+	await hostCommands.get("批示").handler("", ctx);
+	assert.equal(readTable().asks.has(askN), false, "自由文本自定义批复立刻关闭提问");
+	assert.equal(pendingList(readTable()).length, 0, "批示台已清空");
+	assert.equal(userMessages.length, 1, "自定义批复不往主会话发多余消息");
+	assert.deepEqual(sends.at(-1), { path: "agent://A", content: "用户决定 #" + askN + "（是否切灰度）：\\n先切 10% 灰度，明早再全量" });
+	assert.equal(readTable().decisions.at(-1).text, "是否切灰度 → 先切 10% 灰度，明早再全量");
+
+	// 3) 无编号事项：选 (E)自定义批复 输入自由文本 -> 立刻落账并移出批示台
+	const rep = join(process.env.DISPATCH_DESK_HOME, "item-custom.md");
+	writeFileSync(rep, "要你做：手动核对日志\\n在哪：终端\\n不做会怎样：阻塞发布\\n");
+	await update({ task: "A", id: "T5", title: "手动核对日志", state: "等你", report: rep });
+	assert.equal(pendingList(readTable()).length, 1);
+	ctx.ui = {
+		notify(m, level) { notices.push({ m, level }); },
+		async custom(factory) {
+			factory({ requestRender() {} }, {}, {}, () => {}).paint(100);
+			return { t: "text" };
+		},
+		async input() {
+			return "已核对完毕并附到工单";
+		},
+	};
+	await hostCommands.get("批示").handler("", ctx);
+	assert.equal(pendingList(readTable()).length, 0, "无编号事项自定义批复后立刻移出批示台");
+	assert.equal(readTable().decisions.at(-1).text, "手动核对日志 → 已核对完毕并附到工单");
+	assert.equal(sends.at(-1).content, "用户决定 A/T5：\\n已核对完毕并附到工单");
+
+	// 4) 发件箱待放行项（含 class）：(E)退回修改固定为退回重拟，输入普通意见、「放行」「发」「整类放行」均绝不写 release_hash 或 release_class；面板明确选「放行」才放行
+	for (const [idx, reply] of ["把时间改成明早 10 点再重提", "放行", "发", "整类放行"].entries()) {
+		const draft = join(process.env.DISPATCH_DESK_HOME, "draft-send-" + idx + ".md");
+		writeFileSync(draft, "大家好，今晚发布 v" + idx + "。");
+		await ask({ action: "send", task: "A", report: draft, to: "C0123ABC", as: "Operator", class: "daily-release" });
+		const sendN = readTable().lastAsk;
+		ctx.ui = {
+			notify(m, level) { notices.push({ m, level }); },
+			async custom(factory) {
+				factory({ requestRender() {} }, {}, {}, () => {}).paint(100);
+				return { t: "text" };
+			},
+			async input() {
+				return reply;
+			},
+		};
+		const beforeNotice = notices.length;
+		await hostCommands.get("批示").handler("", ctx);
+		const afterSend = readTable();
+		assert.equal(afterSend.asks.has(sendN), false, "退回修改关闭旧待放行卡：" + reply);
+		assert.equal(afterSend.releases.has(sendN), false, "(E)退回修改输入「" + reply + "」绝不记 release_hash");
+		assert.equal(afterSend.classReleases.size, 0, "(E)退回修改输入「" + reply + "」绝不记 release_class");
+		assert.ok(notices.slice(beforeNotice).some(n => n.m.includes("未放行")), "退回修改明确提示未放行：" + reply);
+		assert.ok(sends.at(-1).content.includes(reply));
+	}
+
+	// 明确走面板 (1)放行 选项：照常记录 release_hash
+	const okDraft = join(process.env.DISPATCH_DESK_HOME, "draft-send-ok.md");
+	writeFileSync(okDraft, "最终确认发布稿。");
+	await ask({ action: "send", task: "A", report: okDraft, to: "C0123ABC", as: "Operator", class: "daily-release" });
+	const okN = readTable().lastAsk;
+	ctx.ui = {
+		notify(m, level) { notices.push({ m, level }); },
+		async custom(factory) {
+			factory({ requestRender() {} }, {}, {}, () => {}).paint(100);
+			return { t: "pick", option: "放行" };
+		},
+	};
+	await hostCommands.get("批示").handler("", ctx);
+	assert.equal(readTable().releases.has(okN), true, "面板明确选放行照常写 release_hash");
+	assert.equal(readTable().classReleases.size, 0, "单次放行不扩大为整类放行");
+`);

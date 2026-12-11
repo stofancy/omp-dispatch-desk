@@ -1,13 +1,13 @@
-// 待定面板（Alt+J 或 /待定）：左边是等你的每一件，右边是它的详情，下面是可点、可用方向键选的操作。
-// 画成 pi-tui 的 canvas 节点并以 mouse:"click" 打开：面板自己收鼠标，不依赖 tui.mouse 设置；主会话在跑也能打开。
-// 整个面板是四边闭合的圆角窗框，每一行都铺满宽度的实心底色：盖在对话流上时底下的字不会透出来。
+// 批示台（Alt+J、/批示 或 /待定）：左边是等你的每一件，右边是它的详情，下面是可点、可用方向键选的操作。
+// 画成 pi-tui 的 canvas 节点并以 mouse:"click" 打开：批示台自己收鼠标，不依赖 tui.mouse 设置；主会话在跑也能打开。
+// 整个批示台是四边闭合的圆角窗框，每一行都铺满宽度的实心底色：盖在对话流上时底下的字不会透出来。
 // 这里只管画和把按键、点击翻成动作；记账由 index.ts 做
 import { type Pending, pendingList, readReport, stripDecisionBlock } from "./pending";
 import type { Ask, Table } from "./table";
 import { type BgToken, type FgToken, clipAnsi, fillSurface, kindBadge, padAnsi, renderMdLines, resolveTheme, visibleWidth, wrapText } from "./tui";
 
 export { stripDecisionBlock };
-export type PanelAction = { t: "pick"; option: string } | { t: "done" } | { t: "text" } | { t: "open" } | { t: "close" } | { t: "full" };
+export type PanelAction = { t: "pick"; option: string } | { t: "done" } | { t: "text" } | { t: "chat" } | { t: "open" } | { t: "close" } | { t: "full" };
 export type Hit = { row: number; from: number; to: number; act: PanelAction | { t: "sel"; i: number } | { t: "full" } };
 // focus：方向键现在管哪一块。nav = 上下切待定项、左右选底部操作；body = 上下逐行滚右侧正文
 export type PanelFocus = "nav" | "body";
@@ -25,16 +25,29 @@ export const statusOf = (p: Pending): string => {
 	return [p.staleBody ? "正文未更新" : "", p.missing ? "汇报缺「要你定」块" : ""].filter(Boolean).join(" · ");
 };
 export const keyLabel = (p: Pending) => (p.n !== undefined ? `#${p.n}` : `${p.item ?? ""}`);
-// 选中这一件时下面的按钮：拍板和发件是块里的选项，动手是「做完了」；都能自己写
-export function buttonsOf(p: Pending): Array<{ label: string; act: PanelAction }> {
-	const out: Array<{ label: string; act: PanelAction }> =
-		p.kind === "do" ? [{ label: "d 做完了", act: { t: "done" } }] : p.options.map((o, i) => ({ label: `${i + 1} ${o.option}${o.option === p.recommend ? "★" : ""}`, act: { t: "pick", option: o.option } }));
-	out.push({ label: "e 自己写", act: { t: "text" } }, { label: "o 全文", act: { t: "open" } });
+export interface PanelButton { key: string; text: string; label: string; act: PanelAction; recommended?: boolean }
+// 选中这一件时操作栏里的核心决策动作（方向键 ←→ 与 Enter 只管这一排；查看原文、全屏和关闭放在底栏和顶栏）
+export function buttonsOf(p: Pending): PanelButton[] {
+	const mk = (key: string, text: string, act: PanelAction, recommended = false): PanelButton => ({
+		key,
+		text,
+		label: `(${key})${text}${recommended ? "★" : ""}`,
+		act,
+		...(recommended ? { recommended } : {}),
+	});
+	const out: PanelButton[] =
+		p.kind === "do"
+			? [mk("D", "已完成", { t: "done" })]
+			: p.options.map((o, i) => mk(String(i + 1), o.option, { t: "pick", option: o.option }, o.option === p.recommend));
+	out.push(
+		mk("E", p.kind === "send" ? "退回修改" : "自定义批复", { t: "text" }),
+		mk("C", "会话追问", { t: "chat" }),
+	);
 	return out;
 }
-// 底部操作栏的全部按钮：这一件的操作 + 关闭
-export function allButtonsOf(p: Pending): Array<{ label: string; act: PanelAction }> {
-	return [...buttonsOf(p), { label: "Esc 关", act: { t: "close" } }];
+// 底部操作栏供方向键 ←→ 遍历的全部按钮（只含决策动作，不混入原文/关闭）
+export function allButtonsOf(p: Pending): PanelButton[] {
+	return buttonsOf(p);
 }
 // 切到一件待定项时默认聚焦的按钮：推荐的那个选项；没有推荐就是第一个
 export function defaultButton(p: Pending | undefined): number {
@@ -43,9 +56,9 @@ export function defaultButton(p: Pending | undefined): number {
 	return i >= 0 ? i : 0;
 }
 
-// 右栏分区：要你定 → 选项和后果 → 推荐和理由 → 背景 → 补充正文。前四区不看正文就能拍板；
-// 正文里开头的「要你定」块上面已经分区画过，这里剥掉不再重复。
-// context：第一行写任务、事项和编号（面板有列标题行时由列标题行写，这里省掉）
+// 右栏详情：直接呈现主问题标题，再用轻盈小节标题与留白分段（选项 → 推荐理由 → 背景 → 补充正文），
+// 不画满屏拖尾横线，也不重复贴汇报开头的「要你定」块。
+// context：第一行写任务、事项和编号（批示台有列标题行时由列标题行写，这里省掉）
 export function reportLines(p: Pending, room: number, rawTheme?: unknown, opts: { context?: boolean } = {}): string[] {
 	const theme = resolveTheme(rawTheme);
 	const width = Math.max(4, Math.floor(room));
@@ -56,49 +69,65 @@ export function reportLines(p: Pending, room: number, rawTheme?: unknown, opts: 
 		const indent = visibleWidth(prefix);
 		wrapText(s.replace(/\t/g, "  "), Math.max(4, width - indent)).forEach((l, i) => out.push(`${i === 0 ? prefix : " ".repeat(indent)}${paint ? paint(l) : l}`));
 	};
-	const section = (name: string) => {
+	const rail = theme.symbols.glyph("advisor.rail", "▎");
+	const heading = (name: string) => {
 		if (out.length && out[out.length - 1] !== "") out.push("");
-		out.push(`${theme.fg("borderMuted", "── ")}${theme.bold(theme.fg("muted", name))} ${theme.fg("borderMuted", "─".repeat(Math.max(0, Math.min(width, 48) - visibleWidth(name) - 4)))}`);
+		out.push(`${theme.fg("borderAccent", rail)} ${theme.fg("muted", name)}`);
 	};
 	const dim = (t: string) => theme.fg("dim", t);
+	const muted = (t: string) => theme.fg("muted", t);
 	const warn = (t: string) => theme.fg("warning", t);
-	const strong = (t: string) => theme.bold(t);
-	const star = (t: string) => theme.bold(theme.fg("accent", t));
+	const strong = (t: string) => theme.bold(theme.fg("text", t));
 
 	const status = statusOf(p);
 	if (opts.context !== false) add(`${p.task}${p.item ? ` / ${p.item}` : ""}${p.n !== undefined ? ` · #${p.n}` : ""}${status ? ` · ${status}` : ""}`, dim);
-	else if (status) add(status, warn);
-	section(p.kind === "do" ? "要你做" : p.kind === "send" ? "要你放行" : "要你定");
+	else if (status) {
+		add(status, warn);
+		out.push("");
+	}
 	add(p.title, strong);
-	if (p.send) add(`发到 ${p.send.to} · 以 ${p.send.as} 的名义`);
-	if (p.missing) add(`（${p.missing}）`, warn);
+	if (p.send) add(`发给 ${p.send.to} · 以 ${p.send.as} 的名义`, muted);
+	if (p.missing) add(`(${p.missing})`, warn);
 	const read = p.path ? (p.reportText ?? (p.reportHash !== undefined ? undefined : readReport(p.path)?.text)) : undefined;
-	const text = read ?? (p.path ? `（读不到 ${p.path}）` : "（没有汇报文件）");
-	// 发件箱要审的是终稿本身：紧跟在发到谁后面，照原样显示（不做 Markdown 排版，发出去的每个字符都看得到）；选项放到后面和底部按钮
+	const text = read ?? (p.path ? `(读不到 ${p.path})` : "(没有汇报文件)");
+	// 发件箱要审的是终稿本身：用 OMP 原生细竖条 ▎ 框出原文（不做 Markdown 排版，发出去的每个字符都看得到）
 	if (p.kind === "send") {
-		section("终稿原文");
-		for (const l of text.split("\n")) add(l);
+		heading("终稿原文");
+		const bar = `${theme.fg("borderAccent", rail)} `;
+		for (const l of text.split("\n")) hang(bar, l);
 	}
 	if (p.options.length) {
-		section("选项和后果");
+		heading("选项");
 		p.options.forEach((o, i) => {
-			const recommended = o.option === p.recommend;
-			hang(`${recommended ? theme.fg("accent", "★") : " "} `, `${i + 1} ${o.option}`, recommended ? star : strong);
-			hang("    → ", o.consequence);
+			if (i > 0) out.push(""); // 选项之间留一空行，与项内折行及后果行拉开分组间距
+			const rec = o.option === p.recommend;
+			const keyRaw = `(${i + 1})`;
+			const keyW = visibleWidth(keyRaw);
+			const keyTag = theme.fg("warning", keyRaw);
+			const indent = " ".repeat(keyW);
+			const optWidth = Math.max(4, width - keyW - (rec ? 1 : 0));
+			const optLines = wrapText(o.option.replace(/\t/g, "  "), optWidth);
+			optLines.forEach((l, idx) => {
+				const star = rec && idx === optLines.length - 1 ? theme.fg("warning", "★") : "";
+				out.push(`${idx === 0 ? keyTag : indent}${strong(l)}${star}`);
+			});
+			hang(indent, o.consequence, muted);
 		});
 	}
-	if (p.recommend || p.why) {
-		section(p.kind === "do" ? "在哪、不做会怎样" : "推荐和理由");
-		if (p.recommend) add(`推荐：${p.recommend}`, star);
-		for (const l of (p.why ?? "").split("\n").filter(Boolean)) add(p.kind === "do" ? l : `理由：${l}`);
+	if (p.kind === "do" && p.why) {
+		heading("说明");
+		for (const l of p.why.split("\n").filter(Boolean)) add(l, muted);
+	} else if (p.why) {
+		heading("推荐理由");
+		for (const l of p.why.split("\n").filter(Boolean)) add(l);
 	}
 	if (p.background) {
-		section("背景");
+		heading("背景");
 		out.push(...renderMdLines(p.background, width, theme));
 	}
 	if (p.kind !== "send") {
 		if (read === undefined) {
-			section("汇报原文");
+			heading("汇报原文");
 			add(text, dim);
 			return out;
 		}
@@ -106,11 +135,11 @@ export function reportLines(p: Pending, room: number, rawTheme?: unknown, opts: 
 		let body = p.missing ? read : stripDecisionBlock(read);
 		const stripped = body !== read;
 		const lead = /^\s*背景[:：][ \t]*(.*)(?:\n|$)/.exec(body);
-		if (stripped && p.background && lead && lead[1].trim() === p.background.trim()) body = body.slice(lead[0].length); // 程序代写的提问文件里还有一行背景，上面也画过了
-		section(stripped ? "补充正文" : "汇报原文");
+		if (stripped && p.background && lead && lead[1].trim() === p.background.trim()) body = body.slice(lead[0].length);
+		heading(stripped ? "补充正文" : "汇报原文");
 		const rows = renderMdLines(body, width, theme);
 		if (rows.length) out.push(...rows);
-		else add(stripped ? "（以上已含全部要点，按 o 可查原件）" : "（汇报是空的）", dim);
+		else add(stripped ? "(以上已含全部要点，按(O)可查原文)" : "(汇报是空的)", dim);
 	}
 	return out;
 }
@@ -131,33 +160,44 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	const sel = items.length ? Math.min(Math.max(0, st.sel), items.length - 1) : 0;
 	const focus: PanelFocus = st.focus === "body" && items.length ? "body" : "nav";
 
-	// ---------- 顶栏：╭─ 待定 N 件 (i/N) · 焦点 · f 全屏 · Esc 关 ─╮；放不下时先去掉次要的几段 ----------
-	interface Seg { text: string; tone: FgToken; bold?: boolean; full?: boolean }
-	const fullKey: Seg = { text: `f ${st.full ? "退出全屏" : "全屏"}`, tone: "accent", full: true };
-	const count = (short: boolean): Seg => ({ text: items.length ? (short ? `待定 ${sel + 1}/${items.length}` : `待定 ${items.length} 件 (${sel + 1}/${items.length})`) : "待定 0 件", tone: "text", bold: true });
-	const focusTag: Seg = { text: focus === "body" ? "焦点 正文" : "焦点 操作栏", tone: focus === "body" ? "borderAccent" : "muted" };
-	const esc: Seg = { text: "Esc 关", tone: "muted" };
-	const news: Seg[] = extra ? [{ text: extra, tone: "warning", bold: true }] : [];
-	const plans: Seg[][] = [[count(false), focusTag, fullKey, esc, ...news], [count(false), focusTag, fullKey, ...news], [count(false), fullKey, ...news], [count(true), fullKey, ...news], [count(true), fullKey]];
+	// ---------- 顶栏：╭─ 批示台 · N 件 (i/N) [· 正文滚动] [· ● 会话有新回复] ─── (F)全屏 ─╮ ----------
+	const cursorGlyph = theme.symbols.glyph("nav.cursor", "❯");
+	const dotGlyph = theme.symbols.glyph("status.enabled", "●");
+	const downGlyph = theme.symbols.glyph("nav.collapse", "▾");
+	interface Seg { text: string; tone: FgToken; bold?: boolean }
+	const fullKeyPart = "(F)";
+	const fullTextPart = st.full ? "退出全屏" : "全屏";
+	const fullLabel = `${fullKeyPart}${fullTextPart}`;
+	const fullStyled = `${theme.fg("accent", fullKeyPart)}${theme.fg("text", fullTextPart)}`;
+	const fullWidth = visibleWidth(fullLabel);
+	const count = (short: boolean): Seg => ({ text: items.length ? (short ? `批示台 ${sel + 1}/${items.length}` : `批示台 · ${items.length} 件 (${sel + 1}/${items.length})`) : "批示台 · 0 件", tone: "text", bold: true });
+	const bodyTag: Seg[] = focus === "body" ? [{ text: "正文滚动", tone: "borderAccent", bold: true }] : [];
+	const news: Seg[] = extra ? [{ text: `${dotGlyph} ${extra}`, tone: "warning", bold: true }] : [];
 	const SEP = " · ";
-	const planWidth = (segs: Seg[]) => segs.reduce((n, s) => n + visibleWidth(s.text), 0) + visibleWidth(SEP) * (segs.length - 1);
-	const budget = cols - 6;
-	const plan = plans.find(segs => planWidth(segs) <= budget) ?? plans[plans.length - 1];
-	let title = "";
-	let at = 3; // 「╭─ 」之后的第一列
-	plan.forEach((s, i) => {
-		if (i) {
-			title += theme.fg("muted", SEP);
-			at += visibleWidth(SEP);
-		}
-		const painted = theme.fg(s.tone, s.text);
-		title += s.bold ? theme.bold(painted) : painted;
-		if (s.full && at < cols - 1) hits.push({ row: 0, from: at, to: Math.min(cols - 1, at + visibleWidth(s.text)), act: { t: "full" } }); // 点顶栏的「全屏」切换
-		at += visibleWidth(s.text);
-	});
-	title = clipAnsi(title, budget);
-	const topFill = Math.max(1, cols - 5 - visibleWidth(title));
-	lines.push(surface("statusLineBg", `${frame(`${box.topLeft}${box.horizontal}`)} ${title} ${frame(`${box.horizontal.repeat(topFill)}${box.topRight}`)}`));
+	const segsWidth = (segs: Seg[]) => segs.reduce((n, s) => n + visibleWidth(s.text), 0) + visibleWidth(SEP) * Math.max(0, segs.length - 1);
+	const paintSegs = (segs: Seg[]) => segs.map((s, i) => `${i ? theme.fg("muted", SEP) : ""}${s.bold ? theme.bold(theme.fg(s.tone, s.text)) : theme.fg(s.tone, s.text)}`).join("");
+	// 右侧保留 (F)全屏 贴边可点；左侧放不下时依次缩略
+	const leftBudget = Math.max(4, cols - 6 - fullWidth - 3);
+	const leftPlans: Seg[][] = [
+		[count(false), ...bodyTag, ...news],
+		[count(false), ...news],
+		[count(true), ...news],
+		[count(true)],
+	];
+	const leftSegs = leftPlans.find(segs => segsWidth(segs) <= leftBudget) ?? leftPlans[leftPlans.length - 1];
+	const leftTitle = clipAnsi(paintSegs(leftSegs), leftBudget);
+	const leftW = visibleWidth(leftTitle);
+	const showFull = cols >= leftW + fullWidth + 9;
+	if (showFull) {
+		const fill = Math.max(1, cols - 8 - leftW - fullWidth);
+		const fullFrom = 3 + leftW + 1 + fill + 1;
+		hits.push({ row: 0, from: fullFrom, to: Math.min(cols - 1, fullFrom + fullWidth), act: { t: "full" } });
+		lines.push(surface("statusLineBg", `${frame(`${box.topLeft}${box.horizontal}`)} ${leftTitle} ${frame(box.horizontal.repeat(fill))} ${fullStyled} ${frame(`${box.horizontal}${box.topRight}`)}`));
+	} else {
+		const clipped = clipAnsi(leftTitle, cols - 6);
+		const fill = Math.max(1, cols - 5 - visibleWidth(clipped));
+		lines.push(surface("statusLineBg", `${frame(`${box.topLeft}${box.horizontal}`)} ${clipped} ${frame(`${box.horizontal.repeat(fill)}${box.topRight}`)}`));
+	}
 	const bottomEdge = () => surface("toolPendingBg", frame(`${box.bottomLeft}${box.horizontal.repeat(cols - 2)}${box.bottomRight}`));
 
 	if (!items.length) {
@@ -167,27 +207,35 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 	}
 	const p = items[sel];
 
-	// ---------- 底部操作栏：每个按钮前留两列，聚焦的那个在这两列里画 ▸ ----------
+	// ---------- 底部决策操作栏：双色英文键帽 + 加粗选项文字 + 紧凑星标★；聚焦项铺选中底色胶囊并用 OMP ❯ 指示 ----------
 	const btns = allButtonsOf(p);
 	const curBtn = Math.min(Math.max(0, st.btn ?? defaultButton(p)), btns.length - 1);
-	interface Cell { from: number; to: number; text: string; act: PanelAction; i: number; label: string }
+	interface Cell { from: number; to: number; key: string; text: string; rec: boolean; label: string; act: PanelAction; i: number }
 	const btnRows: Cell[][] = [[]];
-	let x = 2; // 外框 1 列 + 留白 1 列
+	let x = 2; // 外框 1 列 + 左侧 1 列留白
+	const maxLabelW = Math.max(4, cols - 10);
 	btns.forEach((b, i) => {
-		const text = `[ ${clipAnsi(b.label, Math.max(1, cols - 10))} ]`;
-		const width = 2 + visibleWidth(text);
+		const keyPrefix = `(${b.key})`;
+		const recSuffix = b.recommended ? "★" : "";
+		const clippedText = clipAnsi(b.text, Math.max(1, maxLabelW - visibleWidth(keyPrefix) - visibleWidth(recSuffix)));
+		const label = `${keyPrefix}${clippedText}${recSuffix}`;
+		const width = 4 + visibleWidth(label); // 左侧「 ❯ 」或「   」(3 列) + 标签 + 右侧留白(1 列)
 		if (x > 2 && x + width > cols - 1) {
 			btnRows.push([]);
 			x = 2;
 		}
-		btnRows[btnRows.length - 1].push({ from: x, to: x + width, text, act: b.act, i, label: b.label });
-		x += width + 1; // 按钮之间再空一列：聚焦标记不贴着前一个按钮
+		btnRows[btnRows.length - 1].push({ from: x, to: x + width, key: b.key, text: clippedText, rec: !!b.recommended, label, act: b.act, i });
+		x += width;
 	});
 	const paintCell = (c: Cell): string => {
-		if (focus === "nav" && c.i === curBtn) return theme.focus(`▸ ${c.text}`);
-		if (c.label.endsWith("★")) return `  ${theme.bold(theme.fg("accent", c.text))}`; // 推荐的选项
-		if (c.act.t === "pick" || c.act.t === "done") return `  ${theme.bold(theme.fg("text", c.text))}`;
-		return `  ${theme.fg("muted", c.text)}`; // 自己写、全文、关闭
+		const keyTone: FgToken = c.act.t === "done" ? "success" : c.act.t === "pick" ? "warning" : "accent";
+		const star = c.rec ? theme.fg("warning", "★") : "";
+		if (focus === "nav" && c.i === curBtn) {
+			if (!theme.native) return theme.focus(` ${cursorGlyph} ${c.label} `);
+			const inner = ` ${theme.bold(theme.fg("accent", cursorGlyph))} ${theme.bold(theme.fg(keyTone, `(${c.key})`))}${theme.bold(theme.fg("text", c.text))}${star} `;
+			return theme.bgFill("selectedBg", inner);
+		}
+		return `   ${theme.fg(keyTone, `(${c.key})`)}${theme.bold(theme.fg("text", c.text))}${star} `;
 	};
 
 	// ---------- 竖向分配：顶栏 + 列标题两行 + 正文 + 分隔线 + 按钮 + 提示行 + 底边；高度不够时从次要的行省起 ----------
@@ -210,35 +258,36 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 
 	// ---------- 列标题行和它下面的横线 ----------
 	if (headRows) {
-		const pos = maxScroll > 0 ? `${scroll > 0 ? "▴ " : ""}${scroll + 1}-${Math.min(report.length, scroll + body)}/${report.length} 行${scroll < maxScroll ? " ▾" : ""}` : "";
+		const pos = maxScroll > 0 ? `${scroll + 1}-${Math.min(report.length, scroll + body)}/${report.length}${scroll < maxScroll ? ` ${downGlyph}` : ""}` : "";
 		const room = right + 1;
 		const context = `${p.task}${p.item ? ` / ${p.item}` : ""}${p.n !== undefined ? ` · #${p.n}` : ""}`;
 		const headLeft = `${kindBadge(p.kind, theme)} ${theme.bold(clipAnsi(context, Math.max(1, room - 7 - (pos ? visibleWidth(pos) + 2 : 0))))}`;
 		const gap = Math.max(1, room - visibleWidth(headLeft) - visibleWidth(pos));
 		const headRight = padAnsi(`${headLeft}${" ".repeat(gap)}${theme.fg(scroll > 0 ? "accent" : "muted", pos)}`, room);
 		if (narrow) lines.push(framed("toolPendingBg", ` ${headRight}`));
-		else lines.push(framed("toolPendingBg", `${padAnsi(` ${theme.bold(theme.fg(focus === "nav" ? "accent" : "muted", "待定列表"))}`, left)}${divider} ${headRight}`));
+		else lines.push(framed("toolPendingBg", `${padAnsi(` ${theme.bold(theme.fg(focus === "nav" ? "accent" : "muted", "待批列表"))}`, left)}${divider} ${headRight}`));
 		lines.push(surface("toolPendingBg", narrow ? `${frame(box.teeRight)}${rule(cols - 2)}${frame(box.teeLeft)}` : `${frame(box.teeRight)}${rule(left)}${theme.fg(divTone, box.cross)}${rule(right + 2)}${frame(box.teeLeft)}`));
 	}
 
-	// ---------- 左列：地方够每件两行（编号 + 徽章 + 任务名 / 标题），不够退成每件一行 ----------
-	const twoRow = body >= items.length * 2 && body >= 4;
-	const per = twoRow ? 2 : 1;
-	const first = twoRow ? 0 : Math.max(0, Math.min(sel - Math.floor(body / 2), items.length - body));
+	// ---------- 左列：空间充裕每件 2 行 + 项间 1 空行（明确区分项内折行与不同事项）；放不下全部则退成每件 1 行 ----------
+	const spaced = body >= items.length * 3 - 1 && body >= 4;
+	const per = spaced ? 3 : 1;
+	const first = spaced ? 0 : Math.max(0, Math.min(sel - Math.floor(body / 2), items.length - body));
 	const keyWidth = Math.min(8, Math.max(...items.map(it => visibleWidth(keyLabel(it)))));
 	const listCell = (r: number): { text: string; chosen: boolean } => {
+		if (spaced && r % 3 === 2) return { text: " ".repeat(left), chosen: false };
 		const i = first + Math.floor(r / per);
 		const it = items[i];
 		if (!it) return { text: " ".repeat(left), chosen: false };
 		const chosen = i === sel;
-		const second = twoRow && r % 2 === 1;
+		const second = spaced && r % 3 === 1;
 		const room = Math.max(1, left - 4); // 左侧 3 列标记/缩进，右侧留 1 列呼吸空隙
 		let cell: string;
 		if (second) cell = `   ${theme.fg(chosen ? "text" : "muted", clipAnsi(it.title, room))}`;
 		else {
 			const key = padAnsi(clipAnsi(keyLabel(it), keyWidth), keyWidth);
-			const name = clipAnsi(twoRow ? it.task : it.title, Math.max(1, room - keyWidth - 8));
-			cell = `${chosen ? ` ${theme.fg("accent", "▸")} ` : "   "}${chosen ? theme.bold(key) : theme.fg("muted", key)} ${kindBadge(it.kind, theme)} ${chosen ? theme.bold(name) : name}`;
+			const name = clipAnsi(spaced ? it.task : it.title, Math.max(1, room - keyWidth - 8));
+			cell = `${chosen ? ` ${theme.bold(theme.fg("accent", cursorGlyph))} ` : "   "}${chosen ? theme.bold(key) : theme.fg("muted", key)} ${kindBadge(it.kind, theme)} ${chosen ? theme.bold(name) : name}`;
 		}
 		hits.push({ row: lines.length, from: 1, to: 1 + left, act: { t: "sel", i } });
 		return { text: chosen ? theme.bgFill("selectedBg", padAnsi(cell, left)) : padAnsi(cell, left), chosen };
@@ -259,23 +308,60 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 		}
 	}
 
-	// ---------- 分隔线、按钮、提示行、底边 ----------
+	// ---------- 分隔线、决策操作栏、底栏工具条、底边 ----------
 	if (sepRow) lines.push(surface("toolPendingBg", narrow ? `${frame(box.teeRight)}${rule(cols - 2)}${frame(box.teeLeft)}` : `${frame(box.teeRight)}${rule(left)}${theme.fg(divTone, box.teeUp)}${rule(right + 2)}${frame(box.teeLeft)}`));
-	if (fallback) lines.push(framed("toolPendingBg", ` ${theme.fg("warning", clipAnsi(p.kind === "do" ? "按钮已折叠：f 全屏 · d/e/o/Esc" : "按钮已折叠：f 全屏 · 1-9/e/o/Esc", cols - 4))}`));
+	if (fallback) lines.push(framed("toolPendingBg", ` ${theme.fg("warning", clipAnsi(p.kind === "do" ? "按钮折叠：(F)全屏 · D/E/C 直达" : "按钮折叠：(F)全屏 · 1-9/E/C 直达", cols - 4))}`));
 	else {
 		for (const cells of btnRows) {
 			for (const c of cells) hits.push({ row: lines.length, from: c.from, to: c.to, act: c.act });
-			lines.push(framed("toolPendingBg", ` ${cells.map(paintCell).join(" ")}`));
+			lines.push(framed("toolPendingBg", ` ${cells.map(paintCell).join("")}`));
 		}
 	}
 	if (hintRow) {
-		const direct = p.kind === "do" ? "d/e/o/f" : "1-9/e/o/f";
-		const hint = focus === "body"
-			? theme.fg("muted", clipAnsi("↑↓ 逐行滚动 · PgUp/PgDn 翻页 · Home/End 首尾 · Tab/Enter 回操作栏", cols - 4))
+		const innerW = cols - 4;
+		const footRow = lines.length;
+		const pair = (k: string, label: string, tone: FgToken = "accent") => {
+			const sep = k.endsWith(")") ? "" : " ";
+			return {
+				plain: `${k}${sep}${label}`,
+				styled: `${theme.fg(tone, k)}${sep}${theme.fg("muted", label)}`,
+			};
+		};
+		const openSeg = { ...pair("(O)", "原文"), act: { t: "open" } as PanelAction };
+		const closeSeg = { ...pair("(Esc)", "关闭"), act: { t: "close" } as PanelAction };
+		const toolsPlain = `${openSeg.plain}  ${closeSeg.plain}`;
+		const toolsStyled = `${openSeg.styled}  ${closeSeg.styled}`;
+		const toolsW = visibleWidth(toolsPlain);
+		const joinPairs = (ps: Array<{ plain: string; styled: string }>) => ({
+			plain: ps.map(x => x.plain).join("  "),
+			styled: ps.map(x => x.styled).join("  "),
+		});
+		const navOptions = focus === "body"
+			? [
+				joinPairs([pair("↑↓", "滚动", "text"), pair("PgUp/PgDn", "翻页", "text"), pair("Tab/Enter", "回操作栏", "text")]),
+				joinPairs([pair("↑↓", "滚动", "text"), pair("Tab", "回操作栏", "text")]),
+				joinPairs([pair("Tab", "回操作栏", "text")]),
+			]
 			: fallback
-				? theme.fg("muted", clipAnsi(`按 f 全屏用方向键 · ${direct} 直达`, cols - 4))
-				: clipAnsi(`${theme.fg("muted", "↑↓ 切待定 · ←→ 选操作 · ")}${theme.fg("accent", `Enter 确认「${btns[curBtn].label}」`)}${theme.fg("muted", ` · Tab 滚正文 · ${direct} 直达`)}`, cols - 4);
-		lines.push(framed("statusLineBg", ` ${hint}`));
+				? [
+					joinPairs([pair("↑↓", "切项", "text"), pair("(F)", "全屏展开操作栏", "accent")]),
+					joinPairs([pair("↑↓", "切项", "text"), pair("(F)", "全屏", "accent")]),
+				]
+				: [
+					joinPairs([pair("↑↓", "切项", "text"), pair("←→", "选操作", "text"), pair("Enter", "确认", "text"), pair("Tab", "滚正文", "text")]),
+					joinPairs([pair("↑↓", "切项", "text"), pair("←→", "选操作", "text"), pair("Enter", "确认", "text")]),
+					joinPairs([pair("←→", "选", "text"), pair("Enter", "确认", "text")]),
+				];
+		const chosenNav = navOptions.find(o => visibleWidth(o.plain) + 2 + toolsW <= innerW);
+		const gap = chosenNav ? Math.max(2, innerW - visibleWidth(chosenNav.plain) - toolsW) : 0;
+		const footText = chosenNav
+			? `${chosenNav.styled}${" ".repeat(gap)}${toolsStyled}`
+			: clipAnsi(toolsStyled, innerW);
+		const toolsFrom = 2 + (chosenNav ? visibleWidth(chosenNav.plain) + gap : 0);
+		if (toolsFrom + visibleWidth(openSeg.plain) <= cols - 1) hits.push({ row: footRow, from: toolsFrom, to: toolsFrom + visibleWidth(openSeg.plain), act: openSeg.act });
+		const closeFrom = toolsFrom + visibleWidth(openSeg.plain) + 2;
+		if (closeFrom + visibleWidth(closeSeg.plain) <= cols - 1) hits.push({ row: footRow, from: closeFrom, to: closeFrom + visibleWidth(closeSeg.plain), act: closeSeg.act });
+		lines.push(framed("statusLineBg", ` ${footText}`));
 	}
 	lines.push(bottomEdge());
 	return { lines, hits, maxScroll, shown, page: body, canEnter: !fallback };
@@ -320,9 +406,9 @@ export function hitAt(p: Painted, row: number, col: number): Hit["act"] | undefi
 
 // 按键 → 动作或状态变化；返回 undefined 表示不处理。
 // 方向键：上下在 nav 焦点切待定项、在 body 焦点逐行滚正文；左右在底部操作栏里移动；Enter 执行聚焦的那个操作；Tab 换焦点。
-// 字母和数字直达键照旧：1-9 选选项、d 做完了、e 自己写、o 全文、f 全屏、q 或 Esc 关
+// 字母和数字直达键照旧：1-9 选选项、D 做完了、E 自定义批复、C 发会话追问、O 全文、F 全屏、Q 或 Esc 关（不区分大小写）
 export function keyAction(id: string, items: Pending[], st: PanelState, page: number, opts?: { canEnter?: boolean }): Partial<PanelState> | PanelAction | undefined {
-	const key = id.length > 1 ? id.toLowerCase() : id;
+	const key = id.toLowerCase();
 	const p = items[st.sel];
 	const focus: PanelFocus = st.focus === "body" ? "body" : "nav";
 	if (key === "escape" || key === "esc" || key === "q") return { t: "close" };
@@ -348,6 +434,7 @@ export function keyAction(id: string, items: Pending[], st: PanelState, page: nu
 	if (key === "right" || key === "l") return canEnter ? { btn: Math.min(btns.length - 1, cur + 1), focus: "nav" } : undefined;
 	if (key === "enter" || key === "return") return focus === "body" ? { focus: "nav" } : canEnter ? btns[cur].act : undefined; // 按钮不可见时禁止 Enter 盲确认
 	if (key === "e") return { t: "text" };
+	if (key === "c") return { t: "chat" };
 	if (key === "o") return { t: "open" };
 	if (key === "d" && p.kind === "do") return { t: "done" };
 	if (/^[1-9]$/.test(key) && p.kind !== "do") {
@@ -365,7 +452,7 @@ export function pendingCards(items: Pending[], cols: number, rawTheme?: unknown)
 	const w = Math.max(20, cols - 1);
 	const first = items.find(p => p.kind !== "do" && p.n !== undefined);
 	const reply = first ? ` · 或回「${first.n} ${first.recommend ?? first.options[0]?.option ?? "做"}」` : "";
-	const out = [clipAnsi(`${theme.bold(theme.fg("warning", `⏳ 等你 ${items.length} 件`))}${theme.fg("muted", " · ")}${theme.fg("accent", "Alt+J")}${theme.fg("muted", ` 打开${reply}`)}`, w)];
+	const out = [clipAnsi(`${theme.bold(theme.fg("warning", `⏳ 等你 ${items.length} 件`))}${theme.fg("muted", " · ")}${theme.fg("accent", "Alt+J")}${theme.fg("muted", ` 开批示台${reply}`)}`, w)];
 	const shown = items.slice(0, CARD_MAX);
 	const keyWidth = Math.min(8, Math.max(...shown.map(p => visibleWidth(keyLabel(p)))));
 	for (const p of shown) {
@@ -376,6 +463,6 @@ export function pendingCards(items: Pending[], cols: number, rawTheme?: unknown)
 		const room = w - visibleWidth(lead) - visibleWidth(end);
 		out.push(clipAnsi(`${lead}${room >= 8 ? clipAnsi(p.title, room) : p.title}${end}`, w));
 	}
-	if (items.length > CARD_MAX) out.push(theme.fg("muted", clipAnsi(`  … 还有 ${items.length - CARD_MAX} 件，Alt+J 看全部`, w)));
+	if (items.length > CARD_MAX) out.push(theme.fg("muted", clipAnsi(`  … 还有 ${items.length - CARD_MAX} 件，Alt+J 开批示台`, w)));
 	return out;
 }

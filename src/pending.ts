@@ -141,8 +141,9 @@ export function decidedError(l: Table, block: Block): string | undefined {
 
 export interface VerifiedVersion { report?: string; blockHash?: string; bodyHash?: string }
 
-// 拍板记下拍的是哪一版：「要你定」块的哈希和正文哈希；发件箱的「放行」记终稿哈希，「整类放行」记类别
-export function decisionVersion(ask: Ask, answer: string, verified?: VerifiedVersion): Record<string, string> {
+// 拍板记下拍的是哪一版：「要你定」块的哈希和正文哈希；发件箱的「放行」记终稿哈希，「整类放行」记类别。
+// allowRelease=false 用于批示台自由批复/退回修改输入框，明确隔绝任何隐蔽放行副作用
+export function decisionVersion(ask: Ask, answer: string, verified?: VerifiedVersion, opts?: { allowRelease?: boolean }): Record<string, string> {
 	const out: Record<string, string> = {};
 	if (ask.report) {
 		if (verified?.blockHash && verified.bodyHash && (!verified.report || verified.report === ask.report)) {
@@ -154,7 +155,7 @@ export function decisionVersion(ask: Ask, answer: string, verified?: VerifiedVer
 	}
 	const word = answer.trim();
 	// 只认整词：「不放行」「不同意」都不算放行
-	if (ask.send && (word === "放行" || word === "发" || (word === "整类放行" && ask.send.class))) {
+	if (opts?.allowRelease !== false && ask.send && (word === "放行" || word === "发" || (word === "整类放行" && ask.send.class))) {
 		// 放行绑登记时的终稿哈希，不重读磁盘：登记后文件被改成别的稿，releaseState 会读出「放行后终稿改过」，不会给没看过的那版盖章
 		out.release_hash = ask.send.hash;
 		if (word === "整类放行" && ask.send.class) Object.assign(out, { release_class: ask.send.class, release_to: ask.send.to });

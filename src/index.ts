@@ -929,7 +929,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					continue;
 				}
 			} else if ((act.t === "pick" || act.t === "done") && p.n === undefined) {
-				const answer = act.t === "done" ? "做完了" : act.option;
+				const answer = act.t === "done" ? "已完成" : act.option;
 				if (!(await commitItemDecision(answer))) {
 					if (!items.length) return;
 					continue;

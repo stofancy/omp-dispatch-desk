@@ -45,11 +45,19 @@ test("子代理的名字对到任务：登记的名字精确比较；旧任务�
 	expect(taskOfAgent(l, "Stranger")).toBeUndefined();
 });
 
-test("负责 agent 的名字：别的未完成任务在用就算被占；自己的、已完成任务的不算", () => {
-	const l = foldEvents([ev("task", "A", { agent: "Shared", done_when: "x" }), ev("task", "B", { agent: "Old", done_when: "x", status: "取消" })]);
-	expect(agentTaken(l, "Shared", "C")).toBe(true);
-	expect(agentTaken(l, "Shared", "A")).toBe(false);
-	expect(agentTaken(l, "Old", "C")).toBe(false);
+test("所有任务继续占用已登记的负责 agent 名，按成本归属口径匹配并排除当前任务", () => {
+	const l = foldEvents([
+		ev("task", "A", { agent: "ProjA", done_when: "x" }),
+		ev("task", "B", { agent: "DoneOwner", status: "完成" }),
+		ev("task", "C", { agent: "CancelledOwner", status: "取消" }),
+		ev("task", "D", { agent: "ClosedOwner", status: "不归我们" }),
+	]);
+	expect(agentTaken(l, "ProjA", "C")).toBe(true);
+	expect(agentTaken(l, "proj-a", "C")).toBe(true);
+	expect(agentTaken(l, "Proj-A", "A")).toBe(false);
+	for (const agent of ["DoneOwner", "CancelledOwner", "ClosedOwner"]) expect(agentTaken(l, agent, "E")).toBe(true);
+	expect(agentTaken(l, "DoneOwner", "B")).toBe(false);
+	expect(agentTaken(l, "DoneOwner-2", "E")).toBe(false);
 });
 
 test("旧数据里的「待审查」按进行中算：状态认得出、不进需要整理；新记的待审查拒收", () => {
@@ -201,13 +209,15 @@ test("待定按任务合并：任务按最早一件提问排，任务内按编�
 	expect(g[1].asks[0]).toMatchObject({ background: "背景", options: opts, recommend: "做", why: "快" });
 });
 
-test("接手：带 -N 后缀的新负责 agent 记账成功后才改登记名；它已是别的未完成任务的负责 agent 就不改", () => {
+test("接手：带 -N 后缀的新负责 agent 记账成功后才改登记名，已关闭任务的名字仍保留", () => {
 	const ev = (kind: string, line: string, extra: Record<string, unknown>) => JSON.stringify({ ts: "2026-12-01T00:00:00.000Z", sid: "s", kind, line, ...extra });
 	const l = foldEvents([ev("task", "P-1", { agent: "Owner", done_when: "x" }), ev("task", "P-2", { agent: "Other-2", done_when: "x" }), ev("task", "P-3", { agent: "Other", done_when: "x" })]);
 	expect(takeover(l, "Owner-2")?.name).toBe("P-1");
 	expect(takeover(l, "Owner")).toBeUndefined();
 	expect(takeover(l, "Other-2")).toBeUndefined();
 	expect(takeover(l, "Nobody-2")).toBeUndefined();
+	const closed = foldEvents([ev("task", "P-1", { agent: "Owner" }), ev("task", "P-2", { agent: "Owner-2", status: "取消" })]);
+	expect(takeover(closed, "Owner-2")).toBeUndefined();
 });
 
 test("事项产物：artifacts_add 累加去重，artifacts_remove 撤下，其他更新不影响", () => {

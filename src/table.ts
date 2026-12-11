@@ -42,7 +42,7 @@ export interface Table {
 	asks: Map<number, Ask>; // 待用户决定
 	answered: Map<string, string>; // 任务/事项 → 用户答掉指向它的提问的最近时间
 	lastAsk: number; // 编号只增不复用：迟到的「1 做」不会落到别的问题上
-	corrections: Map<number, Correction>; // 用户的纠正，还没决定要不要写成规则
+	corrections: Map<number, Correction>; // 已记录且尚未关闭的用户纠正
 	lastCorrection: number;
 	decisions: Ev[];
 	actions: Ev[];
@@ -392,16 +392,16 @@ export function openTasks(l: Table): Task[] {
 	return [...l.tasks.values()].filter(t => t.name !== GENERAL && !isDone(t.status) && (t.recorded || [...(l.items.get(t.name)?.values() ?? [])].some(i => !isDone(i.status))));
 }
 
-const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+export const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 
 // 子代理的名字对应哪个未完成任务：比较任务登记的负责 agent；旧任务没登记的，按名字比较任务名（PROJ-123 ↔ Proj123）。
 // 都对不上时去掉 omp 同名重派加的 -N 后缀再比一次（Proj123-2 → Proj123）：万一还是派出了带后缀的，规矩和任务卡照样给它。
 // 对不上或有歧义返回 undefined
 export const baseName = (name: string) => name.replace(/-\d+$/, "");
-// 带 -N 后缀新派的负责 agent 记账成功后要改登记名的任务：登记的是原名、它自己不是别的未完成任务的负责 agent
+// 带 -N 后缀新派的负责 agent 记账成功后可改登记名，前提是新名字未被其他任务占用。
 export function takeover(l: Table, recorder: string): Task | undefined {
 	const task = taskOfAgent(l, recorder);
-	return task?.agent && task.agent !== recorder && !openTasks(l).some(t => t.agent === recorder) ? task : undefined;
+	return task?.agent && task.agent !== recorder && !agentTaken(l, recorder, task.name) ? task : undefined;
 }
 export function taskOfAgent(l: Table, name: string): Task | undefined {
 	if (!name) return undefined;
@@ -502,8 +502,11 @@ export function afterHint(l: Table, task: string, id: string, text: string): str
 	if (missing.size) return `This update mentions ${[...missing].join(", ")}. If this item goes after them, register them with after_add; otherwise ignore this hint.`;
 }
 
-// 负责 agent 的名字在未完成的任务里不能重复：程序靠名字把子代理对到任务
-export const agentTaken = (l: Table, agent: string, exceptTask: string): boolean => openTasks(l).some(t => t.name !== exceptTask && t.agent === agent);
+// 已关闭的任务继续占用登记的名字，避免混入其他任务的会话历史和费用。
+export const agentTaken = (l: Table, agent: string, exceptTask: string): boolean => {
+	const key = squash(agent);
+	return [...l.tasks.values()].some(t => t.name !== exceptTask && squash(t.agent) === key);
+};
 
 export function logError(where: string, err: unknown): void {
 	try {

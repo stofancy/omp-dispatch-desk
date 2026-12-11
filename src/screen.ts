@@ -27,6 +27,76 @@ const HELD_GRACE_MS = 15_000; // 子代理写完交回后这么久 omp 还没送
 const HEADS_KEPT = 400;
 const STAMP_EVERY_MS = 60_000;
 
+// 调度主会话固定区的「直连中」一行：在线总数放前缀，优先保住尽量多任务的「任务名（状态）」，剩余宽度再放最近一步。
+// 窄屏（如 52 列）下绝不让单个长任务名或长步骤挤掉在线总数
+export function formatDirectLine(sessions: DirectHeartbeat[], cols: number): string {
+	if (!sessions.length) return "";
+	const budget = Math.max(20, Math.floor(cols) - 1);
+	const prefix = sessions.length > 1 ? `🔗 直连中（${sessions.length}）：` : "🔗 直连中：";
+	const rem = Math.max(4, budget - visibleWidth(prefix));
+	const stateOf = (d: DirectHeartbeat) => (d.busy ? "运行中" : "空闲");
+	const baseOf = (d: DirectHeartbeat) => `${d.task}（${stateOf(d)}）`;
+	const fullOf = (d: DirectHeartbeat) => `${d.task}（${d.busy && d.step ? `运行中 · ${d.step}` : stateOf(d)}）`;
+	const top = sessions.slice(0, 3);
+	const more = sessions.length > 3 ? "…" : "";
+
+	// 1) 空间充裕：完整显示前 3 个任务（含最近一步）
+	const fullJoined = `${top.map(fullOf).join("；")}${more}`;
+	if (visibleWidth(fullJoined) <= rem) return `${prefix}${fullJoined}`;
+
+	// 2) 单个直连任务：先保任务名与状态，剩余空间给最近一步
+	if (sessions.length === 1) {
+		const d = sessions[0];
+		const suffix = `（${stateOf(d)}）`;
+		if (d.busy && d.step) {
+			const head = `${d.task}（运行中 · `;
+			const stepRoom = rem - visibleWidth(head) - visibleWidth("）");
+			if (stepRoom >= 4) return `${prefix}${head}${clipAnsi(d.step, stepRoom)}）`;
+		}
+		if (visibleWidth(baseOf(d)) <= rem) return `${prefix}${baseOf(d)}`;
+		const nameRoom = Math.max(2, rem - visibleWidth(suffix));
+		return clipAnsi(`${prefix}${clipAnsi(d.task, nameRoom)}${suffix}`, budget);
+	}
+
+	// 3) 多个直连任务：优先保住前 3 个任务的「任务名（状态）」，有余量再补第一个运行中任务的步骤
+	const baseJoined = `${top.map(baseOf).join("；")}${more}`;
+	if (visibleWidth(baseJoined) <= rem) {
+		const extra = rem - visibleWidth(baseJoined);
+		const stepIdx = extra >= 8 ? top.findIndex(d => d.busy && d.step) : -1;
+		if (stepIdx >= 0) {
+			const d = top[stepIdx];
+			const stepRoom = extra - visibleWidth(" · ");
+			const parts = top.map((it, i) => (i === stepIdx ? `${it.task}（运行中 · ${clipAnsi(d.step!, stepRoom)}）` : baseOf(it)));
+			return `${prefix}${parts.join("；")}${more}`;
+		}
+		return `${prefix}${baseJoined}`;
+	}
+
+	// 4) 更窄屏：逐个装入「任务名（状态）」，至少保住第一项的任务名+状态，其余用 … 提示还有并行直连（总数在前缀）
+	const shown: string[] = [];
+	let used = 0;
+	for (let i = 0; i < top.length; i++) {
+		const d = top[i];
+		const sep = i > 0 ? "；" : "";
+		const needMore = i < sessions.length - 1 ? "…" : "";
+		const cand = baseOf(d);
+		const nextW = used + visibleWidth(sep) + visibleWidth(cand);
+		if (nextW + visibleWidth(needMore) <= rem) {
+			shown.push(cand);
+			used = nextW;
+			continue;
+		}
+		if (i === 0) {
+			const suffix = `（${stateOf(d)}）`;
+			const nameRoom = Math.max(2, rem - visibleWidth(suffix) - visibleWidth(needMore));
+			shown.push(`${clipAnsi(d.task, nameRoom)}${suffix}`);
+		}
+		break;
+	}
+	const tailEllipsis = shown.length < sessions.length ? "…" : "";
+	return clipAnsi(`${prefix}${shown.join("；")}${tailEllipsis}`, budget);
+}
+
 // 插件自己的代码和自带的规则算一个指纹（测试文件不算）。进程启动时记下；之后对不上，就是磁盘上的插件已经更新、这个进程还在跑旧的
 export function codeStamp(root = PLUGIN_ROOT): string {
 	const hash = createHash("sha1");
@@ -229,7 +299,7 @@ export function createScreen(deps: ScreenDeps) {
 	let shown = "";
 	const widget = (ui: Ui, jobs: Job[]) => {
 		const l = readTable();
-		const tail: Array<{ tone: FgToken; text: string }> = [];
+		const tail: Array<{ tone: FgToken; text?: string; direct?: DirectHeartbeat[] }> = [];
 		const busy: string[] = [];
 		const slow: string[] = [];
 		for (const j of jobs) {
@@ -238,10 +308,8 @@ export function createScreen(deps: ScreenDeps) {
 			if (row) (late ? slow : busy).push(row);
 		}
 		if (busy.length) tail.push({ tone: "muted", text: `🏃 在跑：${busy.join("；")}` });
-		const directs = (deps.directSessions?.() ?? activeDirectSessions()).map(d =>
-			`${d.task}（${d.busy ? (d.step ? `运行中 · ${d.step}` : "运行中") : "空闲"}）`,
-		);
-		if (directs.length) tail.push({ tone: "accent", text: `🔗 直连中：${directs.slice(0, 3).join("；")}${directs.length > 3 ? ` 等 ${directs.length} 个` : ""}` });
+		const directList = deps.directSessions?.() ?? activeDirectSessions();
+		if (directList.length) tail.push({ tone: "accent", direct: directList });
 		for (const row of slow.slice(0, 3)) tail.push({ tone: "warning", text: `⏱ 久未交回：${row}` });
 		if (slow.length > 3) tail.push({ tone: "warning", text: `… 另有 ${slow.length - 3} 个` });
 		if (current.length) tail.push({ tone: "warning", text: `⚠️ 告警：${current.map(f => f.text).join("；")}` });
@@ -257,7 +325,10 @@ export function createScreen(deps: ScreenDeps) {
 			(_ui?: unknown, rawTheme?: unknown) => ({
 				render: (w: number) => {
 					const theme = resolveTheme(rawTheme);
-					return [...pendingCards(groups, w, theme), ...tail.map(t => theme.fg(t.tone, clipAnsi(t.text, Math.max(20, w - 1))))];
+					return [
+						...pendingCards(groups, w, theme),
+						...tail.map(t => theme.fg(t.tone, t.direct ? formatDirectLine(t.direct, w) : clipAnsi(t.text ?? "", Math.max(20, w - 1)))),
+					];
 				},
 			}),
 			{ placement: "aboveEditor" },

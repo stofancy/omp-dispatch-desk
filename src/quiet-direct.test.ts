@@ -893,18 +893,21 @@ test("直连会话只读心跳：过滤过期、已死 PID 与已解绑的陈旧
 	}
 });
 
-deskTest("直连会话上线、运行、空闲与退出时，调度主会话固定区只读显示 🔗 直连中，且 0 次 sendMessage", `
+deskTest("直连会话上线、上轮中断、新轮无工具、本轮第一步、空闲与退出时，调度主会话固定区按回合划界只读显示且 0 次 sendMessage", `
+	const { appendFileSync } = await import("node:fs");
 	const { createScreen } = await import("./screen");
 	const { stripAnsi } = await import("./tui");
 	registerTask("A", "OwnerA");
 	const directFile = join(HOME, "direct-a.jsonl");
+	// 1) 模拟上轮执行工具时被打断（JSONL 末尾留在旧工具调用，没有写最终回复）
 	writeFileSync(directFile, JSON.stringify({
 		type: "message",
 		timestamp: new Date().toISOString(),
-		message: { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { i: "跑全量测试" } }] },
+		message: { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { i: "上轮被打断的旧步骤" } }] },
 	}) + "\\n");
 
-	// 直连会话绑定任务 A
+	let idle = true;
+	ctx.isIdle = () => idle;
 	ctx.sessionManager.getSessionFile = () => directFile;
 	await start();
 	await commands.get("任务").handler("A", ctx);
@@ -917,17 +920,39 @@ deskTest("直连会话上线、运行、空闲与退出时，调度主会话固�
 	screen.tick(deskUi, []);
 	assert.ok(widget.some(l => l === "🔗 直连中：A（空闲）"), "刚绑定时显示空闲：" + JSON.stringify(widget));
 
-	// 直连会话开始运行一轮：固定区切到运行中 + 最近一步
+	// 2) 新一轮开始、尚未产出任何工具调用：仅显示「运行中」，绝不把上轮中断的旧步骤续报出来
+	idle = false;
 	await on.get("agent_start")({}, ctx);
 	screen.tick(deskUi, []);
-	assert.ok(widget.some(l => l === "🔗 直连中：A（运行中 · 跑全量测试）"), "运行中附带最近一步：" + JSON.stringify(widget));
+	assert.ok(widget.some(l => l === "🔗 直连中：A（运行中）"), "新轮未出工具时只显示运行中：" + JSON.stringify(widget));
 
-	// 回合结束回到空闲
+	// 首次模型响应慢、只写了新 user 消息，5 秒心跳再次续写时仍不泄露旧步骤
+	appendFileSync(directFile, JSON.stringify({
+		type: "message",
+		timestamp: new Date().toISOString(),
+		message: { role: "user", content: [{ type: "text", text: "接着跑新测试" }] },
+	}) + "\\n");
+	await tick();
+	screen.tick(deskUi, []);
+	assert.ok(widget.some(l => l === "🔗 直连中：A（运行中）"), "新轮持续等待响应时仍只显示运行中：" + JSON.stringify(widget));
+
+	// 3) 本轮发出第一步工具调用：心跳与固定区显示本轮新步骤
+	appendFileSync(directFile, JSON.stringify({
+		type: "message",
+		timestamp: new Date().toISOString(),
+		message: { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { i: "跑全量测试" } }] },
+	}) + "\\n");
+	await tick();
+	screen.tick(deskUi, []);
+	assert.ok(widget.some(l => l === "🔗 直连中：A（运行中 · 跑全量测试）"), "本轮新步骤出现后附带详情：" + JSON.stringify(widget));
+
+	// 4) 回合结束回到空闲
+	idle = true;
 	await on.get("agent_end")({ messages: [] }, ctx);
 	screen.tick(deskUi, []);
 	assert.ok(widget.some(l => l === "🔗 直连中：A（空闲）"), "回合结束切回空闲：" + JSON.stringify(widget));
 
-	// 会话关闭：清掉心跳，固定区随之撤掉
+	// 5) 会话关闭：清掉心跳，固定区随之撤掉
 	await on.get("session_shutdown")({}, ctx);
 	screen.tick(deskUi, []);
 	assert.equal(widget.length, 0, "退出后直连状态撤掉：" + JSON.stringify(widget));

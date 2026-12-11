@@ -430,15 +430,27 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		}
 	};
 
-	// 直连会话写入极轻的只读心跳，让调度主会话固定区看得到「哪些任务正在另开窗口直连推进」；不交出控制权
+	// 直连会话写入极轻的只读心跳，让调度主会话固定区看得到「哪些任务正在另开窗口直连推进」；不交出控制权。
+	// directTurnFloor 记录本轮 agent_start 时会话文件的字节偏移：只上报本轮新产生的工具步骤，避免上轮中断遗留的工具调用泄露到新回合
+	let directTurnFloor: { file: string; size: number } | undefined;
+	const fileSizeOf = (file: string | undefined): number => {
+		if (!file) return 0;
+		try {
+			return statSync(file).size;
+		} catch {
+			return 0;
+		}
+	};
 	const refreshDirectHeartbeat = (ctx: Ctx, busy?: boolean) => {
 		const sid = session;
 		if (!sid || isOn(sid)) return;
 		const task = directOf(sid);
 		if (!task) return;
-		const file = ctx.sessionManager?.getSessionFile?.();
-		const step = file ? lastStep(file) : undefined;
 		const isBusy = busy ?? !ctx.isIdle();
+		const file = ctx.sessionManager?.getSessionFile?.();
+		if (!isBusy) directTurnFloor = undefined;
+		else if (file && directTurnFloor?.file !== file) directTurnFloor = { file, size: fileSizeOf(file) };
+		const step = isBusy && file && directTurnFloor?.file === file ? lastStep(file, { sinceOffset: directTurnFloor.size }) : undefined;
 		try {
 			touchDirectHeartbeat(sid, task, { busy: isBusy, ...(isBusy && step?.what && !step.ended ? { step: step.what } : {}) });
 		} catch (err) {
@@ -501,6 +513,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		const prev = session;
 		session = sessionOf(ctx);
 		if (prev && prev !== session) clearDirectHeartbeat(prev);
+		directTurnFloor = undefined;
 		ui = ctx;
 		refreshDirectHeartbeat(ctx);
 		showStatus(ctx);
@@ -538,6 +551,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	});
 
 	pi.on("session_shutdown", () => {
+		directTurnFloor = undefined;
 		clearDirectHeartbeat(session);
 	});
 
@@ -1170,12 +1184,19 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	pi.on("agent_start", async (_e: unknown, ctx: Ctx) => {
 		if (!isMain(ctx)) return;
 		if (on(ctx)) screen.turnStart();
-		else refreshDirectHeartbeat(ctx, true);
+		else {
+			const file = ctx.sessionManager?.getSessionFile?.();
+			directTurnFloor = file ? { file, size: fileSizeOf(file) } : undefined;
+			refreshDirectHeartbeat(ctx, true);
+		}
 	});
 	pi.on("agent_end", async (e: { messages?: Array<{ role?: string; content?: unknown }>; awaitingAsyncWork?: boolean }, ctx: Ctx) => {
 		if (isMain(ctx)) {
 			if (on(ctx)) screen.turnEnd(ctx.ui);
-			else refreshDirectHeartbeat(ctx, false);
+			else {
+				directTurnFloor = undefined;
+				refreshDirectHeartbeat(ctx, false);
+			}
 			userTurn = false;
 			feishuTurn = undefined;
 			return;

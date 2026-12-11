@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reportHead } from "./pending";
-import { REPORT_FOLD, codeStamp, messageRow } from "./screen";
+import { REPORT_FOLD, codeStamp, formatDirectLine, messageRow } from "./screen";
 import { stripAnsi, visibleWidth } from "./tui";
 
 let dir: string;
@@ -185,4 +185,34 @@ test("外部消息、代送的交回、久未交回：折叠时一行事件条�
 	// 窄到放不下提示就只留摘要
 	expect(stripAnsi(messageRow(inbox).render(24)[0])).not.toContain("Ctrl+O");
 	expect(visibleWidth(messageRow(inbox).render(24)[0])).toBeLessThanOrEqual(24);
+});
+
+test("固定区直连中：52 列窄屏面对四个含长中文任务名和步骤的直连会话时，在线总数与任务状态优先可见且绝不超宽", () => {
+	const now = 1_700_000_000_000;
+	const four = [
+		{ sid: "s1", task: "支付对账链路边界修复", pid: 1, busy: true, step: "正在运行全量集成测试并核对三方账单结果", updatedAt: now },
+		{ sid: "s2", task: "路由解析延迟定位排查", pid: 2, busy: true, step: "收集域名解析与代理链路抓包日志", updatedAt: now },
+		{ sid: "s3", task: "周报数据口径对齐整理", pid: 3, busy: false, updatedAt: now },
+		{ sid: "s4", task: "数据库慢查询索引优化", pid: 4, busy: true, step: "分析执行计划与回表开销", updatedAt: now },
+	];
+	const narrow = formatDirectLine(four, 52);
+	expect(visibleWidth(narrow)).toBeLessThanOrEqual(51);
+	expect(narrow.startsWith("🔗 直连中（4）：")).toBe(true); // 总数固定在前缀，窄屏不被吃掉
+	expect(narrow).toContain("运行中"); // 任务状态保留
+	expect(narrow).not.toContain("正在运行全量集成测试"); // 窄屏下不让冗长步骤吃掉整行
+	expect(narrow.endsWith("…")).toBe(true);
+
+	// 宽屏下多个短任务：总数在前缀，同时保留任务名、状态与步骤
+	const twoShort = [
+		{ sid: "s1", task: "Billing", pid: 1, busy: true, step: "跑单测", updatedAt: now },
+		{ sid: "s2", task: "RouteFix", pid: 2, busy: false, updatedAt: now },
+	];
+	expect(formatDirectLine(twoShort, 120)).toBe("🔗 直连中（2）：Billing（运行中 · 跑单测）；RouteFix（空闲）");
+
+	// 单个任务带长步骤：保住任务名和状态，剩余宽度留给步骤
+	const oneLong = [{ sid: "s1", task: "Billing", pid: 1, busy: true, step: "正在执行非常非常长的端到端自动化回归测试", updatedAt: now }];
+	const one52 = formatDirectLine(oneLong, 52);
+	expect(visibleWidth(one52)).toBeLessThanOrEqual(51);
+	expect(one52.startsWith("🔗 直连中：Billing（运行中 · ")).toBe(true);
+	expect(one52.endsWith("）")).toBe(true);
 });

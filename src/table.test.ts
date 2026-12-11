@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { pendingByTask } from "./derive";
-import { afterError, afterHint, agentTaken, askBlocker, checkItemState, closeBlocker, doneBlocker, foldEvents, isDone, isFinished, liveWatch, openTasks, stateOf, takeover, taskOfAgent, tidyItems } from "./table";
+import { afterError, afterHint, agentTaken, askBlocker, checkItemState, closeBlocker, doneBlocker, foldEvents, isDone, isFinished, liveWatch, openTasks, stateOf, takeover, taskOfAgent, tidyItems, withTableLock } from "./table";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -48,16 +48,26 @@ test("子代理的名字对到任务：登记的名字精确比较；旧任务�
 test("所有任务继续占用已登记的负责 agent 名，按成本归属口径匹配并排除当前任务", () => {
 	const l = foldEvents([
 		ev("task", "A", { agent: "ProjA", done_when: "x" }),
+		ev("task", "A", { agent: "ProjA-2" }),
 		ev("task", "B", { agent: "DoneOwner", status: "完成" }),
 		ev("task", "C", { agent: "CancelledOwner", status: "取消" }),
 		ev("task", "D", { agent: "ClosedOwner", status: "不归我们" }),
 	]);
+	expect(l.tasks.get("A")).toMatchObject({ agent: "ProjA-2", usedAgents: ["ProjA", "ProjA-2"] });
 	expect(agentTaken(l, "ProjA", "C")).toBe(true);
 	expect(agentTaken(l, "proj-a", "C")).toBe(true);
+	expect(agentTaken(l, "ProjA-2", "C")).toBe(true);
 	expect(agentTaken(l, "Proj-A", "A")).toBe(false);
+	expect(agentTaken(l, "ProjA-2", "A")).toBe(false);
 	for (const agent of ["DoneOwner", "CancelledOwner", "ClosedOwner"]) expect(agentTaken(l, agent, "E")).toBe(true);
 	expect(agentTaken(l, "DoneOwner", "B")).toBe(false);
 	expect(agentTaken(l, "DoneOwner-2", "E")).toBe(false);
+});
+
+test("同一任务表拒绝把 ParsePDF 的大小写变体登记给另一任务", () => {
+	const l = foldEvents([ev("task", "A", { agent: "ParsePDF" }), ev("task", "B", { agent: "Writer" })]);
+	expect(agentTaken(l, "ParsePdf", "B")).toBe(true);
+	expect(agentTaken(l, "ParsePdf", "A")).toBe(false);
 });
 
 test("旧数据里的「待审查」按进行中算：状态认得出、不进需要整理；新记的待审查拒收", () => {
@@ -401,4 +411,37 @@ test("投递崩溃窗口：ask_close 后仅落 delivery(pending) 无 sent/failed
 		ev("undelivered", "A", { agent: "OwnerA", label: "#1（旧提问）", answer: "做" }),
 	]);
 	expect(legacy.undelivered.get("A")?.[0]).toMatchObject({ key: "#1（旧提问）", status: "failed" });
+});
+
+test("任务表的锁：拿到才执行，执行完释放；别的进程拿着时等不到就跳过；崩掉留下的旧锁会被清掉；抛错也释放", () => {
+	const fs = require("node:fs");
+	const dir = fs.mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "table-lock-"));
+	try {
+		const path = `${dir}/events.jsonl.lock`;
+		let held = false;
+		expect(withTableLock(() => {
+			held = fs.existsSync(path);
+			// 同一进程里嵌套调用直接执行，外层的锁还在
+			expect(withTableLock(() => "inner", { path })).toBe("inner");
+			expect(fs.existsSync(path)).toBe(true);
+			return 1;
+		}, { path })).toBe(1);
+		expect(held).toBe(true);
+		expect(fs.existsSync(path)).toBe(false);
+		// 别的进程刚拿到锁：等一小会儿还拿不到，这一轮不执行
+		fs.writeFileSync(path, "99999 0\n");
+		let ran = false;
+		expect(withTableLock(() => (ran = true), { path, waitMs: 40 })).toBeUndefined();
+		expect(ran).toBe(false);
+		expect(fs.existsSync(path)).toBe(true); // 别人的锁不动
+		// 持锁的进程崩了：锁文件很旧，清掉重拿
+		const old = new Date(Date.now() - 60_000);
+		fs.utimesSync(path, old, old);
+		expect(withTableLock(() => "took over", { path, waitMs: 40 })).toBe("took over");
+		expect(fs.existsSync(path)).toBe(false);
+		expect(() => withTableLock(() => { throw new Error("boom"); }, { path })).toThrow("boom");
+		expect(fs.existsSync(path)).toBe(false);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });

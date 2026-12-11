@@ -88,6 +88,16 @@ toolTest("拒绝登记归属名冲突的新任务，旧任务可以重提交当�
 	assert.equal(readTable().tasks.get("B").title, "补充另一任务标题");
 `);
 
+toolTest("tasktable_task 保留换名后的曾用名，原任务可以切回", `
+	await task({ task: "A", agent: "ProjA", done_when: "验收结果" });
+	await task({ task: "A", agent: "ProjA-2" });
+	await assert.rejects(task({ task: "B", agent: "ProjA", done_when: "验收结果" }), /owner agent name ProjA is already used/);
+	assert.equal(readTable().tasks.has("B"), false);
+	await task({ task: "A", agent: "ProjA" });
+	assert.equal(readTable().tasks.get("A").agent, "ProjA");
+	assert.deepEqual(readTable().tasks.get("A").usedAgents, ["ProjA", "ProjA-2"]);
+`);
+
 toolTest("负责 agent 交回时停止写入 unrecorded，等待后台任务的交回仍可补送", `
 	const { readFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
@@ -661,3 +671,100 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 	await task({ task: "A", ack_decisions: [firstId] });
 	assert.equal(readTable().undelivered.get("A"), undefined);
 `);
+
+test("汇报投递中途异常退出后重启：已送出的第 1 条不重送，未送出的第 2 条重启后正常补送", () => {
+	const root = mkdtempSync(join(tmpdir(), "dispatch-report-crash-"));
+	try {
+		const result = Bun.spawnSync([process.execPath, "-e", `
+			import assert from "node:assert/strict";
+			import { writeFileSync } from "node:fs";
+			import { join } from "node:path";
+			import install from "./index";
+			import { setOn } from "./switch";
+			import { append, readTable } from "./table";
+
+			const schema = { describe: () => schema, optional: () => schema };
+			const zod = Object.fromEntries(["array", "enum", "number", "object", "string"].map(k => [k, () => schema]));
+			setOn("main", true);
+
+			// 模拟第一轮进程：送出第 1 条后在第 2 条抛错（模拟中途退出/失败）
+			const delivered1 = [];
+			let tick1;
+			const on1 = new Map();
+			const ctx1 = {
+				cwd: process.cwd(),
+				isIdle: () => true,
+				sessionManager: { getSessionFile: () => "main.jsonl" },
+				setInterval(fn) { tick1 = fn; },
+				ui: { notify() {}, setStatus() {}, setWidget() {} },
+			};
+			install({
+				zod,
+				on: (e, f) => on1.set(e, f),
+				registerCommand() {},
+				registerTool() {},
+				getSessionName: () => "调度",
+				sendMessage(msg) {
+					if (delivered1.length === 1) throw new Error("simulated crash before second notice");
+					delivered1.push(msg.content);
+				},
+			}, async () => ({ ok: true }));
+			await on1.get("session_start")({}, ctx1);
+			// 第一拍先建立 notice start 基线
+			await tick1();
+			assert.equal(readTable().noticeFrom !== undefined, true);
+
+			const fileA = join(process.env.DISPATCH_DESK_HOME, "a.md");
+			const fileB = join(process.env.DISPATCH_DESK_HOME, "b.md");
+			writeFileSync(fileA, "A 汇报内容");
+			writeFileSync(fileB, "B 汇报内容");
+			await new Promise(r => setTimeout(r, 5));
+			append({ sid: "main", kind: "task", line: "A", agent: "OwnerA", done_when: "ok", report: fileA });
+			append({ sid: "main", kind: "task", line: "B", agent: "OwnerB", done_when: "ok", report: fileB });
+
+			await tick1();
+			assert.equal(delivered1.length, 1);
+			assert.ok(delivered1[0].includes("A 汇报内容"));
+			const mid = readTable();
+			assert.equal(mid.notified.has("report:A/"), true, "第 1 条送出后立即落盘");
+			assert.equal(mid.notified.has("report:B/"), false, "第 2 条失败时未提前标记已送达");
+
+			// 模拟重启后的新进程：再次 tick，第 1 条不重复，第 2 条补送并落盘
+			const delivered2 = [];
+			let tick2;
+			const on2 = new Map();
+			const ctx2 = {
+				cwd: process.cwd(),
+				isIdle: () => true,
+				sessionManager: { getSessionFile: () => "main.jsonl" },
+				setInterval(fn) { tick2 = fn; },
+				ui: { notify() {}, setStatus() {}, setWidget() {} },
+			};
+			install({
+				zod,
+				on: (e, f) => on2.set(e, f),
+				registerCommand() {},
+				registerTool() {},
+				getSessionName: () => "调度",
+				sendMessage(msg) {
+					delivered2.push(msg.content);
+				},
+			}, async () => ({ ok: true }));
+			await on2.get("session_start")({}, ctx2);
+			await tick2();
+			assert.equal(delivered2.length, 1);
+			assert.ok(delivered2[0].includes("B 汇报内容"));
+			assert.ok(!delivered2[0].includes("A 汇报内容"));
+			const after = readTable();
+			assert.equal(after.notified.has("report:A/"), true);
+			assert.equal(after.notified.has("report:B/"), true);
+			// 再跑一拍完全安静
+			await tick2();
+			assert.equal(delivered2.length, 1);
+		`], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root } });
+		expect(result.stderr.toString()).toBe("");
+		expect(result.exitCode).toBe(0);
+	} finally {
+		rmSync(root, { recursive: true });
+	}
+});

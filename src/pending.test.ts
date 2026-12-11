@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decidedError, decisionVersion, dueNotices, parseBlock, pendingList, writeAskFile } from "./pending";
+import { decidedError, decisionVersion, dueNotices, matchesNotified, parseBlock, parseReportHead, pendingList, reportHead, shortReportPath, stripDecisionBlock, writeAskFile } from "./pending";
 import { foldEvents } from "./table";
 
 const at = (m: number) => new Date(Date.UTC(2026, 11, 10, 1, m)).toISOString();
@@ -94,21 +94,139 @@ test("程序写的提问文件每次覆盖；选项名带括号时推荐行不�
 	}
 });
 
-test("汇报改了内容或重新登记，再报一次", () => {
+test("同一份内容重新登记不再送达；内容真的改了才再送一次，卡片标已更新", () => {
 	const dir = mkdtempSync(join(tmpdir(), "notice-"));
 	try {
 		const file = join(dir, "r.md");
 		writeFileSync(file, "第一版");
-		const reg = [ev(0, "notice", "A", { key: "start" }), ev(1, "item", "A", { id: "T1", title: "结论", report: file })];
+		const reg = [ev(0, "notice", "A", { key: "start" }), ev(1, "task", "A", { agent: "OwnerA", done_when: "x" }), ev(2, "item", "A", { id: "T1", title: "结论", report: file, by: "OwnerA.Helper" })];
 		const n1 = dueNotices(foldEvents(reg))[0];
-		const shown = [...reg, ev(2, "notice", "A", { key: n1.key, hash: n1.hash })];
-		expect(dueNotices(foldEvents([...shown, ev(3, "item", "A", { id: "T1", report: file })])).map(n => n.row)).toEqual([expect.stringContaining("第一版")]);
+		expect(n1.updated).toBeUndefined();
+		expect(n1.source).toBe("OwnerA.Helper");
+		expect(n1.hash).not.toContain(at(2)); // 指纹里没有登记时间
+		const shown = [...reg, ev(3, "notice", "A", { key: n1.key, hash: n1.hash })];
+		expect(dueNotices(foldEvents(shown))).toEqual([]);
+		// 同一路径同一内容再登记一次（登记时间变了）：不再送
+		expect(dueNotices(foldEvents([...shown, ev(4, "item", "A", { id: "T1", report: file })]))).toEqual([]);
+		// 内容改了：再送一次，标已更新
 		writeFileSync(file, "第二版");
-		expect(dueNotices(foldEvents(shown)).map(n => n.row)).toEqual([expect.stringContaining("第二版")]);
+		const again = dueNotices(foldEvents(shown));
+		expect(again.map(n => [n.key, n.updated])).toEqual([[n1.key, true]]);
+		expect(again[0].row).toContain("第二版");
+		expect(again[0].row.split("\n")[0]).toContain("[已更新]");
+		expect(again[0].model).toContain("revised version");
+		// 新版记过以后又安静了
+		expect(dueNotices(foldEvents([...shown, ev(5, "notice", "A", { key: again[0].key, hash: again[0].hash })]))).toEqual([]);
 	} finally {
 		rmSync(dir, { recursive: true });
 	}
 });
+
+test("同一个文件同时挂在任务和事项上只送达一次；换个事项重新登记同一份内容也不再送", () => {
+	const dir = mkdtempSync(join(tmpdir(), "notice-dup-"));
+	try {
+		const file = join(dir, "r.md");
+		writeFileSync(file, "同一份汇报");
+		const reg = [ev(0, "notice", "A", { key: "start" }), ev(1, "task", "A", { agent: "OwnerA", done_when: "x", report: file }), ev(2, "item", "A", { id: "T1", title: "结论", report: file })];
+		const due = dueNotices(foldEvents(reg));
+		expect(due.map(n => n.key)).toEqual(["report:A/"]);
+		expect(due[0].source).toBe("OwnerA"); // 任务级的汇报来自负责 agent
+		const shown = [...reg, ev(3, "notice", "A", { key: due[0].key, hash: due[0].hash })];
+		expect(dueNotices(foldEvents(shown))).toEqual([]); // 事项那一份和任务那一份是同一文件同一内容：不补送
+		expect(dueNotices(foldEvents([...shown, ev(4, "item", "A", { id: "T2", title: "另一项", report: file })]))).toEqual([]);
+		// 内容改了：还是只送一次
+		writeFileSync(file, "改过的汇报");
+		const again = dueNotices(foldEvents(shown));
+		expect(again.map(n => [n.key, n.updated])).toEqual([["report:A/", true]]);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test("两个独立任务引用同一份共享汇报文件时各自交付，同任务内仍只送一次", () => {
+	const dir = mkdtempSync(join(tmpdir(), "notice-shared-file-"));
+	try {
+		const file = join(dir, "shared.md");
+		writeFileSync(file, "共享发布检查单");
+		const reg = [
+			ev(0, "notice", "A", { key: "start" }),
+			ev(1, "task", "A", { agent: "OwnerA", done_when: "x", report: file }),
+			ev(2, "item", "A", { id: "T1", title: "A 的检查", report: file }),
+			ev(3, "task", "B", { agent: "OwnerB", done_when: "x" }),
+			ev(4, "item", "B", { id: "T1", title: "B 的检查", report: file }),
+		];
+		const due = dueNotices(foldEvents(reg));
+		expect(due.map(n => n.key)).toEqual(["report:A/", "report:B/T1"]);
+		expect(due[0].model).toContain("[REPORT · task A]");
+		expect(due[1].model).toContain("[REPORT · task B / T1]");
+		const shownA = [...reg, ev(5, "notice", "A", { key: due[0].key, hash: due[0].hash })];
+		// 任务 A 已送达不影响任务 B 仍待送达；任务 A 内重复挂同一文件也不再送
+		const onlyB = dueNotices(foldEvents([...shownA, ev(6, "item", "A", { id: "T2", title: "A 另一项", report: file })]));
+		expect(onlyB.map(n => n.key)).toEqual(["report:B/T1"]);
+		const bothShown = [...shownA, ev(7, "notice", "B", { key: due[1].key, hash: due[1].hash })];
+		expect(dueNotices(foldEvents(bothShown))).toEqual([]);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test("升级前记下的送达指纹（登记时间 + 路径 + 内容哈希）照样认：老汇报不重播，改了内容才再送", () => {
+	const dir = mkdtempSync(join(tmpdir(), "notice-old-"));
+	try {
+		const file = join(dir, "r.md");
+		writeFileSync(file, "老汇报");
+		const { createHash } = require("node:crypto");
+		const sha = createHash("sha256").update("老汇报").digest("hex");
+		const reg = [ev(0, "notice", "A", { key: "start" }), ev(1, "item", "A", { id: "T1", title: "结论", report: file })];
+		const old = [...reg, ev(2, "notice", "A", { key: "report:A/T1", hash: `${at(1)}\0${file}\0${sha}\0` })];
+		expect(dueNotices(foldEvents(old))).toEqual([]);
+		expect(matchesNotified(`${at(1)}\0${file}\0${sha}\0`, file, file, sha)).toBe(true);
+		// 旧指纹里记的是相对路径、现在按规范路径比：也认
+		expect(matchesNotified(`${at(1)}\0lines/A/r.md\0${sha}\0`, "lines/A/r.md", "/data/lines/A/r.md", sha)).toBe(true);
+		expect(matchesNotified(`${at(1)}\0${file}\0other\0`, file, file, sha)).toBe(false);
+		expect(matchesNotified(undefined, file, file, sha)).toBe(false);
+		// 重新登记同一份：不重播
+		expect(dueNotices(foldEvents([...old, ev(3, "item", "A", { id: "T1", report: file })]))).toEqual([]);
+		writeFileSync(file, "老汇报改了");
+		expect(dueNotices(foldEvents(old)).map(n => n.updated)).toEqual([true]);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test("卡片首行：任务/事项、标题、来源、已更新、短路径拆得回来；旧写法也能拆；给模型的那一行前缀不变", () => {
+	const head = { what: "PROJ-1 / T1", title: "迁移失败｜根因", source: "Proj1", updated: true, path: "lines/PROJ-1/reports/T1.md" };
+	const line = reportHead(head);
+	expect(line).toBe("📄 汇报 [已更新] · PROJ-1 / T1｜迁移失败|根因｜来自 Proj1｜lines/PROJ-1/reports/T1.md");
+	expect(parseReportHead(line)).toEqual({ ...head, title: "迁移失败|根因" });
+	expect(parseReportHead(reportHead({ what: "A", title: "t", path: "r.md" }))).toEqual({ what: "A", title: "t", updated: false, path: "r.md" });
+	expect(parseReportHead("📄 A / T1 的汇报：结论 · /tmp/x/y/z/r.md")).toEqual({ what: "A / T1", title: "结论", updated: false, path: "…/y/z/r.md" });
+	expect(parseReportHead("随便一行")).toBeUndefined();
+	// 数据目录下的路径去掉前缀
+	expect(shortReportPath("lines/PROJ-1/reports/T1.md")).toBe("lines/PROJ-1/reports/T1.md");
+	expect(shortReportPath("/a/b.md")).toBe("/a/b.md");
+	const dir = mkdtempSync(join(tmpdir(), "notice-head-"));
+	try {
+		const file = join(dir, "r.md");
+		writeFileSync(file, "结论一句");
+		const l = foldEvents([ev(0, "notice", "A", { key: "start" }), ev(1, "task", "A", { agent: "OwnerA", done_when: "x", title: "任务标题", report: file }), ev(2, "item", "A", { id: "T1", title: "结论", report: join(dir, "missing.md"), by: "main" })]);
+		const [task, item] = dueNotices(l);
+		expect(parseReportHead(task.row.split("\n")[0])).toMatchObject({ what: "A", title: "任务标题", source: "OwnerA", updated: false });
+		expect(task.model.startsWith("[REPORT · task A] ")).toBe(true);
+		expect(item.model.startsWith("[REPORT · task A / T1] ")).toBe(true);
+		expect(item.source).toBe("主会话");
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test("stripDecisionBlock：剥掉开头的要你定或要你做块和紧跟的空行，块前的标题和块后的正文留着；没有块原样返回", () => {
+	expect(stripDecisionBlock(DECIDE)).toBe("# 标题\n\n正文");
+	expect(stripDecisionBlock("要你做：点批准\n在哪：https://x\n不做会怎样：卡住\n\n\n后面的说明")).toBe("后面的说明");
+	expect(stripDecisionBlock("要你定：上线吗\n- 做 → a\n- 不做 → b\n推荐：做（快）")).toBe("");
+	expect(stripDecisionBlock("没有块的汇报\n第二行")).toBe("没有块的汇报\n第二行");
+});
+
 test("发件箱面板有放行／不发按钮；放行绑登记时哈希；自然语言放行也记哈希", () => {
 	const dir = mkdtempSync(join(tmpdir(), "fix-"));
 	try {

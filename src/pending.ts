@@ -3,6 +3,7 @@
 // 拍板和发件都登记成提问（有编号，「N 选项」就能答）；动手是记成「等你」的事项。
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { HOME } from "./paths";
 import { type Ask, type AskOption, type Item, type Send, type Table, isDone, stateOf, writeAtomic } from "./table";
@@ -195,28 +196,117 @@ export function conclusionOf(path: string): string[] {
 	return out;
 }
 
-// ---------- 程序在会话里报的一行：新登记的汇报，带结论段原文 ----------
-// row 给用户看（汇报那一行加结论段原文）；model 是跟在后面的一行标记，只说明这段是程序贴的、不用回复：贴汇报不起主会话的回合
-export interface Notice { key: string; hash: string; row: string; model: string }
+// 剥掉汇报开头的「要你定 / 要你做」块和紧跟的空行：面板上方已经把问题、选项、推荐、理由分区画过，正文里不再贴第二遍。
+// 找不到块就原样返回
+export function stripDecisionBlock(text: string): string {
+	const lines = text.split("\n");
+	let start = -1;
+	for (let i = 0, seen = 0; i < lines.length && seen < BLOCK_SCAN; i++) {
+		if (!lines[i].trim()) continue;
+		seen++;
+		if (HEAD.test(lines[i])) {
+			start = i;
+			break;
+		}
+	}
+	if (start < 0) return text;
+	let end = start + 1;
+	while (end < lines.length && lines[end].trim()) end++;
+	while (end < lines.length && !lines[end].trim()) end++;
+	const before = lines.slice(0, start);
+	while (before.length && !before[before.length - 1].trim()) before.pop();
+	const after = lines.slice(end);
+	return [...before, ...(before.length && after.length ? [""] : []), ...after].join("\n");
+}
+
+// ---------- 程序在会话里报的汇报卡片：新登记或内容改过的汇报，带结论段原文 ----------
+// 汇报路径给人看的短写法：数据目录下的去掉前缀（lines/PROJ-1/reports/T1.md），家目录下的写 ~/，其余只留最后三段
+export function shortReportPath(path: string): string {
+	const full = reportPath(path);
+	if (full.startsWith(`${HOME}/`)) return full.slice(HOME.length + 1);
+	const home = homedir();
+	if (home && full.startsWith(`${home}/`)) return `~/${full.slice(home.length + 1)}`;
+	const parts = full.split("/").filter(Boolean);
+	return parts.length > 3 ? `…/${parts.slice(-3).join("/")}` : full;
+}
+
+// 卡片首行：一行纯文本里按固定顺序放 任务/事项｜标题｜来自谁｜短路径，screen.ts 画卡片时再拆开；没有渲染器的地方照样读得懂
+export interface ReportHead { what: string; title: string; source?: string; updated?: boolean; path: string }
+const BAR = "｜";
+const field = (s: string) => s.replace(/｜/g, "|").replace(/\s*\n\s*/g, " ").trim();
+export function reportHead(h: ReportHead): string {
+	return `📄 汇报${h.updated ? " [已更新]" : ""} · ${[field(h.what), field(h.title), ...(h.source ? [`来自 ${field(h.source)}`] : []), field(h.path)].join(BAR)}`;
+}
+export function parseReportHead(line: string): ReportHead | undefined {
+	const m = /^📄 汇报( \[已更新\])? · (.*)$/.exec(line);
+	if (m) {
+		const parts = m[2].split(BAR);
+		if (parts.length < 3) return undefined;
+		const from = parts.length >= 4 && parts[parts.length - 2].startsWith("来自 ") ? parts[parts.length - 2].slice(3) : undefined;
+		return { what: parts[0], title: parts.slice(1, from !== undefined ? -2 : -1).join(BAR), ...(from ? { source: from } : {}), updated: !!m[1], path: parts[parts.length - 1] };
+	}
+	// 升级前送进会话的旧写法：📄 任务 的汇报：标题 · 绝对路径
+	const old = /^📄 (.+?) 的汇报：(.*) · ([^·]+)$/.exec(line);
+	return old ? { what: old[1], title: old[2], updated: false, path: shortReportPath(old[3].trim()) } : undefined;
+}
+
+// 送达指纹 = 文件的规范路径 + 内容哈希。登记时间不算在内：同一份内容重新登记不会再送一次
+const versionOf = (fullPath: string, fileHash: string) => `${fullPath}\0${fileHash}`;
+// notified 里记的一条指的是哪个文件的哪一版；升级前的写法是「登记时间\0路径\0内容哈希\0」
+function deliveredVersion(prev: string): { full: string; fileHash: string } | undefined {
+	const parts = prev.split("\0");
+	if (parts.length === 2) return { full: parts[0], fileHash: parts[1] };
+	if (parts.length === 4 && parts[3] === "") return { full: reportPath(parts[1]), fileHash: parts[2] };
+	return undefined;
+}
+// 这一版是否已经送达过：现在的指纹相同，或升级前的指纹指向同一路径同一内容（升级后不重播老汇报）
+export function matchesNotified(prev: string | undefined, rawPath: string, fullPath: string, fileHash: string): boolean {
+	if (prev === undefined) return false;
+	return prev === versionOf(fullPath, fileHash) || prev.endsWith(`\0${rawPath}\0${fileHash}\0`) || prev.endsWith(`\0${fullPath}\0${fileHash}\0`);
+}
+
+// row 给用户看（汇报卡片首行加结论段原文）；model 是跟在后面的一行标记，说明这段由程序直贴屏幕、无需专门回复
+export interface Notice { key: string; hash: string; row: string; model: string; urgent?: boolean; updated?: boolean; source?: string; path?: string }
 export function dueNotices(l: Table): Notice[] {
 	const out: Notice[] = [];
 	const from = l.noticeFrom;
 	if (!from) return out;
-	const report = (task: string, item: string | undefined, title: string, path: string | undefined, at: string | undefined) => {
+	// 按任务去重：同一任务内同时挂在任务和事项上、或换事项重新登记同一份内容只送一次；不同独立任务引用同一共享文件各自交付
+	const taskVersion = (task: string, full: string, fileHash: string) => `${task}\0${versionOf(full, fileHash)}`;
+	const delivered = new Set<string>();
+	for (const [key, prev] of l.notified) {
+		if (!key.startsWith("report:")) continue;
+		const slash = key.lastIndexOf("/");
+		if (slash < 7) continue;
+		const task = key.slice(7, slash);
+		const v = deliveredVersion(prev);
+		if (v) delivered.add(taskVersion(task, v.full, v.fileHash));
+	}
+	const report = (task: string, item: string | undefined, title: string, path: string | undefined, at: string | undefined, by: string) => {
 		if (!path || !at || at < from) return;
 		const key = `report:${task}/${item ?? ""}`;
-		// 这一版 = 登记时间 + 路径 + 内容：重新登记或改了内容都算新的一版，再报一次
-		const hash = `${at}\0${path}\0${readReport(path)?.hash ?? ""}\0`;
-		if (l.notified.get(key) === hash) return;
+		const full = reportPath(path);
+		const fileHash = readReport(path)?.hash ?? "";
+		const hash = versionOf(full, fileHash);
+		const scopeHash = taskVersion(task, full, fileHash);
+		const prev = l.notified.get(key);
+		if (matchesNotified(prev, path, full, fileHash) || delivered.has(scopeHash)) return;
+		delivered.add(scopeHash);
+		// 这个任务或事项名下送达过别的版本、这次内容确实变了：卡片上标「已更新」
+		const before = prev ? deliveredVersion(prev) : undefined;
+		const updated = !!before && before.fileHash !== "" && before.fileHash !== fileHash;
 		const what = `${task}${item ? ` / ${item}` : ""}`;
-		const row = `📄 ${what} 的汇报：${title} · ${reportPath(path)}`;
-		const model = `[REPORT · task ${what}] Posted by the program straight to the operator's screen: the conclusion paragraph of ${reportPath(path)}, verbatim. Context only, no reply needed.`;
+		const source = by.trim();
+		const short = shortReportPath(path);
+		const row = reportHead({ what, title, ...(source ? { source } : {}), updated, path: short });
+		const model = `[REPORT · task ${what}] Posted by the program straight to the operator's screen: the conclusion paragraph of ${full}, verbatim${updated ? " (revised version of a report the operator has already seen)" : ""}. Context only, no reply needed.`;
 		const gist = conclusionOf(path);
-		out.push({ key, hash, row: gist.length ? `${row}\n${gist.map(g => `  ${g}`).join("\n")}` : row, model });
+		out.push({ key, hash, row: gist.length ? `${row}\n${gist.map(g => `  ${g}`).join("\n")}` : row, model, ...(updated ? { updated } : {}), ...(source ? { source } : {}), path: short });
 	};
+	const who = (by: string | undefined) => (by === "main" ? "主会话" : (by ?? ""));
 	for (const t of l.tasks.values()) {
-		report(t.name, undefined, t.title || t.name, t.report, t.reportAt);
-		for (const i of l.items.get(t.name)?.values() ?? []) report(t.name, i.id, i.title, i.report, i.reportAt);
+		report(t.name, undefined, t.title || t.name, t.report, t.reportAt, t.agent || "");
+		for (const i of l.items.get(t.name)?.values() ?? []) report(t.name, i.id, i.title, i.report, i.reportAt, who(i.by) || t.agent || "");
 	}
 	return out;
 }

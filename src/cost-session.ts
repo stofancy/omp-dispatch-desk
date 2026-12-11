@@ -1,56 +1,80 @@
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, type Stats } from "node:fs";
 import { type Ev, isDone } from "./table";
 
 export type Span = [number, number];
-export type Turn = { ids: string[]; targets: Set<string>; tool: Span[]; wait: Span[] };
+export type Turn = { ids: string[]; targets: Set<string>; tool: Span[]; wait: Span[]; startTs?: number };
 export type SessionTiming = { turns: Turn[]; stalls: Map<string, number>; quota: Map<string, Span> };
-const cache = new Map<string, { size: number; mtime: number; main: boolean; value: SessionTiming }>();
+const cache = new Map<string, { ino: number; birthtimeMs: number; mtimeMs: number; size: number; main: boolean; value: SessionTiming }>();
+
+export function clearSessionTimingCache(): void {
+	cache.clear();
+}
+
+export function timestampMs(value: unknown): number | undefined {
+	if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : undefined;
+	if (typeof value !== "string") return;
+	const ts = Date.parse(value);
+	return Number.isFinite(ts) ? ts : undefined;
+}
 
 export function readSessionTiming(path: string, main: boolean): SessionTiming | undefined {
-	const st = statSync(path, { throwIfNoEntry: false });
-	if (!st?.isFile()) return;
-	const hit = cache.get(path);
-	if (hit?.size === st.size && hit.mtime === st.mtimeMs && hit.main === main) return hit.value;
+	let fd: number | undefined;
+	let st: Stats;
+	let raw: string;
+	try {
+		fd = openSync(path, "r");
+		st = fstatSync(fd);
+		if (!st.isFile()) return;
+		const hit = cache.get(path);
+		if (hit?.ino === st.ino && hit.birthtimeMs === st.birthtimeMs && hit.mtimeMs === st.mtimeMs && hit.size === st.size && hit.main === main) return hit.value;
+		raw = readFileSync(fd, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
 	const value: SessionTiming = { turns: [], stalls: new Map(), quota: new Map() };
 	const toolStarts = new Map<string, { at: number; turn: Turn; waits: boolean }>();
 	let turn: Turn | undefined;
 	let finished = false;
 	let limited: { id: string; at: number } | undefined;
-	let raw: string;
-	try { raw = readFileSync(path, "utf8"); } catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-		throw error;
-	}
 	for (const line of raw.split("\n")) {
 		let e;
 		try { e = JSON.parse(line); } catch { continue; }
-		const at = typeof e?.timestamp === "number" ? e.timestamp : Date.parse(e?.timestamp);
-		if (!Number.isFinite(at)) continue;
+		if (!e) continue;
+		const at = timestampMs(e.timestamp);
 		const m = e.message;
 		if (m?.role === "user" && !m.steering || e.type === "custom_message" && e.customType?.startsWith("irc:incoming")) {
 			turn = undefined;
 			finished = false;
 		}
-		const call = m?.role === "assistant" ? m : e.type === "model_usage" ? e : undefined;
+		const assistant = e.type === "message" && m?.role === "assistant";
+		const call = assistant ? m : e.type === "model_usage" ? e : undefined;
 		if (call) {
-			if (finished && m?.role === "assistant") { turn = undefined; finished = false; }
+			if (finished && assistant) { turn = undefined; finished = false; }
 			if (!turn) value.turns.push(turn = { ids: [], targets: new Set(), tool: [], wait: [] });
+			const messageTs = assistant ? timestampMs(m.timestamp) : undefined;
+			const callTs = messageTs ?? at;
+			if (callTs !== undefined) turn.startTs = Math.min(turn.startTs ?? callTs, callTs);
 			if (main) {
 				turn.ids.push(e.id);
 				for (const block of call.content ?? []) if (block.type === "toolCall") addTargets(turn.targets, block.name, block.arguments);
 			}
 			if (call.ttft >= 300_000) value.stalls.set(e.id, Math.min(call.ttft, call.duration ?? 0));
-			if (m?.role === "assistant") {
-				if (call.stopReason === "error" && /\b429\b|rate_limit/i.test(call.errorMessage ?? "")) limited ??= { id: e.id, at };
+			const completedAt = at ?? callTs;
+			if (assistant && completedAt !== undefined) {
+				if (call.stopReason === "error" && /\b429\b|rate_limit/i.test(call.errorMessage ?? "")) limited ??= { id: e.id, at: completedAt };
 				else if (limited && !["error", "aborted"].includes(call.stopReason)) {
-					const started = Number(call.timestamp) || at - (call.duration ?? 0);
+					const started = messageTs ?? completedAt - (call.duration ?? 0);
 					if (started > limited.at) value.quota.set(limited.id, [limited.at, started]);
 					limited = undefined;
 				}
 			}
 			// Auxiliary calls after the reply stay with its turn until the next input.
-			if (m?.role === "assistant" && ["stop", "length", "aborted"].includes(call.stopReason)) finished = true;
+			if (assistant && ["stop", "length", "aborted"].includes(call.stopReason)) finished = true;
 		}
+		if (at === undefined) continue;
 		if (e.customType === "tool_execution_start" && turn && e.data?.toolCallId) {
 			const name = e.data.toolName;
 			toolStarts.set(e.data.toolCallId, { at, turn, waits: name === "wait" });
@@ -58,17 +82,21 @@ export function readSessionTiming(path: string, main: boolean): SessionTiming | 
 			const start = toolStarts.get(m.toolCallId);
 			if (!start) continue;
 			toolStarts.delete(m.toolCallId);
-			if (at >= start.at) (start.waits ? start.turn.wait : start.turn.tool).push([start.at, at]);
+			if (at >= start.at) {
+				(start.waits ? start.turn.wait : start.turn.tool).push([start.at, at]);
+				start.turn.startTs = Math.min(start.turn.startTs ?? start.at, start.at);
+			}
 		}
 	}
-	cache.set(path, { size: st.size, mtime: st.mtimeMs, main, value });
+	const { ino, birthtimeMs, mtimeMs, size } = st;
+	cache.set(path, { ino, birthtimeMs, mtimeMs, size, main, value });
 	return value;
 }
 
 function addTargets(out: Set<string>, tool: string, args?: Record<string, unknown>) {
 	if (!args) return;
 	const scan = (s: string) => {
-		for (const m of s.matchAll(/agent:\/\/([\w.-]+)|--task(?:\s+|=)["']?([^\s"'`;]+)|\btasktable_task\s+["']?([^\s"'`;-]+)|"(?:task|line)"\s*:\s*"([^"\n]+)"/g)) out.add(m[1] ?? m[2] ?? m[3] ?? m[4]);
+		for (const m of s.matchAll(/(agent:\/\/[\w.-]+)|--task(?:\s+|=)["']?([^\s"'`;]+)|\btasktable_task\s+["']?([^\s"'`;-]+)|"(?:task|line)"\s*:\s*"([^"\n]+)"/g)) out.add(m[1] ?? m[2] ?? m[3] ?? m[4]);
 	};
 	if (typeof args.task === "string" && tool.startsWith("tasktable_")) out.add(args.task);
 	if (typeof args.path === "string") scan(args.path);

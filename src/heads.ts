@@ -9,7 +9,8 @@ export type Trigger =
 	| { kind: "job"; agent?: string; first: string; durationMs?: number } // 后台任务结束：子代理交回（agent 有值），或后台命令结束
 	| { kind: "mail"; agent: string; first: string } // 子代理发来的消息
 	| { kind: "stall"; agent: string; minutes: number } // 子代理很久没交回。旧版本为它送过一条消息叫醒主会话；现在只提示用户（screen.ts），这里留着画旧会话里的记录
-	| { kind: "inbox"; reminders: number; others: number; who: string[] }; // 外部消息
+	| { kind: "inbox"; reminders: number; others: number; who: string[] } // 外部消息
+	| { kind: "report"; what: string }; // 程序贴进会话的汇报卡片：what 是「任务」或「任务 / 事项」
 
 interface Custom { role?: string; customType?: string; content?: unknown; timestamp?: number; details?: { jobs?: Array<{ agentId?: string; type?: string; durationMs?: number }> } }
 
@@ -56,7 +57,17 @@ export function triggersOf(message: unknown): Trigger[] {
 		const hit = /agent:\/\/([^\s·)\]]+)[^\n]*?(\d+) min/.exec(body);
 		return hit ? [{ kind: "stall", agent: hit[1], minutes: Number(hit[2]) }] : [];
 	}
+	// 程序贴的汇报卡片：这一轮是主会话看完汇报后加的备注，标头写明是哪份汇报
+	if (m.customType === "dispatch-desk-report") {
+		const what = reportWhat(body);
+		return what ? [{ kind: "report", what }] : [];
+	}
 	return [];
+}
+
+// 汇报卡片里给模型看的那一行：[REPORT · task <任务或任务 / 事项>]，旧写法后面还带「 · 审查结论」
+export function reportWhat(body: string): string | undefined {
+	return /^\[REPORT · task ([^\]\n]+?)(?: · [^\]\n]*)?\]/m.exec(body)?.[1]?.trim() || undefined;
 }
 
 // 从请求的消息末尾往回找到上一条助手消息为止：中间的就是叫醒这一轮（或这一轮中途到）的消息
@@ -105,6 +116,7 @@ function part(l: Table, t: Trigger): string {
 		if (t.reminders) bits.push(`⏰ 提醒 ${t.reminders} 条`);
 		return bits.join(SEP);
 	}
+	if (t.kind === "report") return `📄 汇报备注 · ${t.what}`;
 	if (!t.agent) return "📥 后台命令结束";
 	const task = taskOfRole(l, t.agent);
 	if (t.kind === "stall") return `⏱ 久未交回 · ${task ?? t.agent} · ${t.minutes} 分钟`;
@@ -139,7 +151,8 @@ export function headLine(label: string, cols: number, width: (s: string) => numb
 	return `━━━ **${text}** ${"━".repeat(Math.max(3, room - width(text) - 5))}`;
 }
 
-// 插件自己送进会话的三种消息在屏幕上各画成一行：正文是给模型看的英文说明，用户要看再展开
+// 插件自己送进会话的消息在屏幕上的摘要：外部消息、代送的交回、久未交回各一行，汇报是卡片首行加结论段。
+// 正文里给模型看的英文说明不在这里出现
 export function rowFor(l: Table, customType: string, content: string): string | undefined {
 	if (customType === "dispatch-desk-inbox") {
 		const field = (line: string, key: string) => new RegExp(`(?:^|\\| )${key}=([^|]+)`).exec(line)?.[1]?.trim();
@@ -161,7 +174,7 @@ export function rowFor(l: Table, customType: string, content: string): string | 
 		return lines.slice(0, end < 0 ? 1 : end).join("\n");
 	}
 	const t = triggersOf({ role: "custom", customType, content })[0];
-	if (!t || t.kind === "inbox" || !t.agent) return undefined;
+	if (!t || t.kind === "inbox" || t.kind === "report" || !t.agent) return undefined;
 	const who = taskOfRole(l, t.agent) ?? t.agent;
 	if (customType === "dispatch-desk-handback") return `📥 ${who} 写好了交回，omp 还压着没送，程序代送`;
 	if (t.kind === "stall") return `⏱ ${who} 已经 ${t.minutes} 分钟没交回，叫主会话去看一眼`;
@@ -179,11 +192,11 @@ export function turnTasks(l: Table, messages: unknown[]): string[] {
 		if (m.customType === "dispatch-desk-inbox" || m.customType === "dispatch-desk-report") {
 			// 按程序自己写的完整标记逐个任务名精确比对：任务名可以含空格，也不会被同前缀的任务名截走
 			const body = textOf(m.content);
-			for (const name of l.tasks.keys()) if (body.includes(`task=${name} | owner=`) || body.includes(`[REPORT · task ${name} · `) || body.includes(`[REPORT · task ${name} / `)) out.add(name);
+			for (const name of l.tasks.keys()) if (body.includes(`task=${name} | owner=`) || body.includes(`[REPORT · task ${name}]`) || body.includes(`[REPORT · task ${name} · `) || body.includes(`[REPORT · task ${name} / `)) out.add(name);
 			continue;
 		}
 		for (const t of triggersOf(m)) {
-			if (t.kind === "inbox" || !t.agent) continue;
+			if (t.kind === "inbox" || t.kind === "report" || !t.agent) continue;
 			const task = taskOfRole(l, t.agent);
 			if (task) out.add(task);
 		}

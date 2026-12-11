@@ -97,21 +97,24 @@ test("parse_triage: 答缺、人对不上、不认识的类别、记进任务却
 });
 
 // drain：写 raw → 三种去向。事件的 ctx（只给模型看）里放 want 指挥假模型
-function drainRun(events: Array<Record<string, unknown>>, setup = "", ctx = "None"): { counts: Record<string, number>; woke: string[]; task: Array<Record<string, string>>; raw: number; log: string[] } {
+interface TriageRecord { at: string; kind?: string; items?: number; batches?: number; failed?: boolean; category?: string; who?: string; reason?: string }
+function drainRun(events: Array<Record<string, unknown>>, batchSize?: number): { counts: Record<string, number>; woke: string[]; task: Array<Record<string, string>>; raw: number; log: TriageRecord[] } {
 	return py(`import os, glob, time
-${setup}
+${batchSize === undefined ? "" : `import inbox\ninbox.TRIAGE_BATCH = ${batchSize}`}
 INBOX_RAW.mkdir(parents=True, exist_ok=True)
-for n, e in enumerate(${JSON.stringify(JSON.stringify(events))} and json.loads(${JSON.stringify(JSON.stringify(events))})):
+for n, e in enumerate(json.loads(${JSON.stringify(JSON.stringify(events))})):
     p = INBOX_RAW / f"{n:019d}-slack-k{n}.json"
     p.write_text(json.dumps(e))
     os.utime(p, (time.time() - 600, time.time() - 600))
 young = INBOX_RAW / "9999999999999999999-slack-young.json"
 young.write_text(json.dumps({"who": "Y", "where": "#t", "text": "still waiting"}))
-counts = drain(${ctx})
+before = len(TRIAGE_LOG.read_text().splitlines())
+counts = drain()
 woke = [json.loads(open(f).read()) for f in sorted(glob.glob(str(INBOX_NEW / "*.json")))]
 tf = HOME / "lines" / "T_1" / "inbox.jsonl"
 task = [json.loads(l) for l in tf.read_text().splitlines()] if tf.exists() else []
-print(json.dumps({"counts": counts, "woke": [w["who"] + "|" + w.get("triage", "") for w in woke], "task": task, "raw": len(list(INBOX_RAW.glob("*.json"))), "log": [json.loads(l)["category"] for l in TRIAGE_LOG.read_text().splitlines()[-len(woke) - len(task) - 5:]]}))`) as never;
+log = [json.loads(l) for l in TRIAGE_LOG.read_text().splitlines()[before:]]
+print(json.dumps({"counts": counts, "woke": [w["who"] + "|" + w.get("triage", "") for w in woke], "task": task, "raw": len(list(INBOX_RAW.glob("*.json"))), "log": log}))`) as never;
 }
 
 test("drain: 每条一个去向——丢掉只记日志、记进任务写 lines/<任务>/inbox.jsonl 不叫醒、叫醒写进 inbox/new 带理由；没放够时间的留着下一轮", () => {
@@ -133,12 +136,75 @@ test("drain: 每条一个去向——丢掉只记日志、记进任务写 lines/
 	rmSync(join(home, "lines"), { recursive: true, force: true });
 });
 
-test("drain: 分拣调用失败时这一批全部叫醒并报错，不丢消息", () => {
-	writeFileSync(join(home, "config.json"), JSON.stringify({ triage: { about: "Parker", command: "/bin/false" } }));
-	const r = Bun.spawnSync(["python3", "-c", `import sys, json, os, time\nsys.path.insert(0, ${JSON.stringify(import.meta.dir)})\nfrom inbox import *\nINBOX_RAW.mkdir(parents=True, exist_ok=True)\np = INBOX_RAW / "0000000000000000001-slack-a.json"\np.write_text(json.dumps({"who": "A", "where": "#t", "text": "hi there, need you"}))\nos.utime(p, (time.time() - 600, time.time() - 600))\ntry:\n    drain()\nexcept RuntimeError as e:\n    print(json.dumps([str(e)[:42], len(list(INBOX_NEW.glob("*.json")))]))`], { env: { ...process.env, DISPATCH_DESK_HOME: home } });
-	writeFileSync(join(home, "config.json"), JSON.stringify({ triage: { about: "Parker", command: fakeOmp } }));
-	expect(JSON.parse(r.stdout.toString())).toEqual(["triage failed, woke the operator for all 1", 1]);
-	rmSync(join(home, "inbox"), { recursive: true, force: true });
+test("drain: 混合消息记录一批，纯致谢记录零批，两轮都写逐条结果", () => {
+	try {
+		const mixed = drainRun([
+			{ who: "A", where: "#team", text: "请确认发布时间", ctx: { want: "wake" } },
+			{ who: "B", where: "#team", text: "发布已完成" },
+			{ who: "C", where: "#chat", text: "Thanks!" },
+		]);
+		expect(mixed.log[0]).toEqual({ at: expect.any(String), kind: "triage_run", items: 3, batches: 1, failed: false });
+		expect(mixed.log.filter(r => r.category).map(r => [r.who, r.category])).toEqual([["A", "wake"], ["B", "drop"], ["C", "drop"]]);
+		expect(JSON.parse(readFileSync(join(home, "seen.json"), "utf8")).msgs.map((m: { who: string }) => m.who)).toEqual(["A", "B"]);
+		const ack = drainRun([{ who: "D", where: "#chat", text: "谢谢！" }]);
+		expect(ack.log).toHaveLength(2);
+		expect(ack.log[0]).toEqual({ at: expect.any(String), kind: "triage_run", items: 1, batches: 0, failed: false });
+		expect(ack.log[1]).toMatchObject({ who: "D", category: "drop", reason: "pure thanks or acknowledgement" });
+	} finally {
+		rmSync(join(home, "inbox"), { recursive: true, force: true });
+	}
+});
+
+test.each([[21, 20], [41, undefined]])("drain: %i 条消息分成两批，合记一条轮次标记", (count, batchSize) => {
+	try {
+		const out = drainRun(Array.from({ length: count }, (_, i) => ({ who: `W${i}`, text: `发布进度 ${i}` })), batchSize);
+		expect(out.log[0]).toEqual({ at: expect.any(String), kind: "triage_run", items: count, batches: 2, failed: false });
+		expect(out.log).toHaveLength(count + 1);
+		expect(out.log.slice(1).every(r => r.category === "drop")).toBe(true);
+	} finally {
+		rmSync(join(home, "inbox"), { recursive: true, force: true });
+	}
+});
+
+test.each([
+	{ command: "/bin/false", batches: 1, error: "omp exit 1" },
+	{ command: join(home, "missing-omp"), batches: 0, error: "No such file or directory" },
+])("drain: 分拣失败时叫醒并报错，记录已启动 $batches 批", ({ command, batches, error }) => {
+	const config = join(home, "config.json");
+	writeFileSync(config, JSON.stringify({ triage: { about: "Parker", command } }));
+	try {
+		const [message, woke] = py(`import os, time
+INBOX_RAW.mkdir(parents=True, exist_ok=True)
+p = INBOX_RAW / "0000000000000000001-slack-a.json"
+p.write_text(json.dumps({"who": "A", "where": "#t", "text": "hi there, need you"}))
+os.utime(p, (time.time() - 600, time.time() - 600))
+try:
+    drain()
+except RuntimeError as e:
+    print(json.dumps([str(e), len(list(INBOX_NEW.glob("*.json")))]))`) as [string, number];
+		expect(message).toStartWith("triage failed, woke the operator for all 1: ");
+		expect(message).toContain(error);
+		expect(woke).toBe(1);
+		const [run, event] = readFileSync(join(home, "state", "triage.jsonl"), "utf8").trimEnd().split("\n").slice(-2).map(line => JSON.parse(line));
+		expect(run).toEqual({ at: expect.any(String), kind: "triage_run", items: 1, batches, failed: true });
+		expect(event).toMatchObject({ category: "wake", who: "A" });
+	} finally {
+		writeFileSync(config, JSON.stringify({ triage: { about: "Parker", command: fakeOmp } }));
+		rmSync(join(home, "inbox"), { recursive: true, force: true });
+	}
+});
+
+test("triage: 后续批次超时仍计入本轮启动次数", () => {
+	expect(py(`import inbox
+from subprocess import CompletedProcess, TimeoutExpired
+from unittest.mock import patch
+inbox.TRIAGE_BATCH = 1
+log = []
+with patch("inbox.subprocess.run", side_effect=[CompletedProcess([], 0, '{"results": []}', ""), TimeoutExpired("omp", 180)]):
+    try:
+        triage([{"who": "A", "text": "发布开始"}, {"who": "B", "text": "发布结束"}], [], batch_log=log)
+    except TimeoutExpired:
+        print(json.dumps(log))`)).toEqual([{ kind: "triage_run", items: 2, batches: 2, failed: true }]);
 });
 
 test("write_event: 配了分拣时默认进 inbox/raw；wake=True（提醒、PR 可合并）直接进 inbox/new", () => {

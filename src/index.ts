@@ -34,7 +34,7 @@ import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutput
 import { type Tier, due, isDmPlace, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, fileInbox, handoff, renderViews, since, snapshot, taskCard } from "./views";
-import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, mouseAction, reportChanged, keyAction, keyLabel, paintPanel } from "./panel";
+import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, defaultButton, mouseAction, reportChanged, keyAction, keyLabel, paintPanel } from "./panel";
 import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, decidedError, dueNotices, readReport, waitsOnOperator, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
 import { BRIEF_HINT, briefMissing, briefsOf } from "./brief";
 import { isChannelWatch, matchTask } from "./watch";
@@ -45,6 +45,7 @@ const TICK_MS = 5_000;
 const STATUS_KEY = "dispatch-desk";
 const DIRECT_TOOLS = ["tasktable_task", "tasktable_update", "tasktable_ask", "tasktable_correction"]; // 直连任务的会话只用任务表
 const TOOLS = [...DIRECT_TOOLS, "dispatch_harness"];
+const FULL_RESERVE = 3; // 待定面板全屏时留给 omp 顶部的行数：占满整屏会把面板底部的操作栏挤出屏幕
 const TITLE = "调度"; // 打开调度器模式的会话叫这个名字，不让 omp 按第一句话自动起名
 // 一条编号回答：编号 + 可选标点 + 最多 4 个字的回答（「做」「不做」「先不」可以，「点以后再说」不行）
 const ANSWER = /(?<!\d)(\d{1,3})\s*[.、:：)）]?\s*([^\s\d;；,，。.、:：]{1,4})(?=[\s;；,，。.、]|$)/g;
@@ -65,7 +66,7 @@ interface Ctx extends HarnessHost {
 	ui: {
 		notify(message: string, level: "info" | "warning" | "error"): void;
 		setStatus?(key: string, text: string | undefined): void;
-		setWidget?(key: string, lines: string[] | undefined, options?: { placement: "aboveEditor" | "belowEditor" }): void;
+		setWidget?(key: string, content: string[] | ((tui?: unknown, theme?: unknown) => { render(width: number): string[] }) | undefined, options?: { placement: "aboveEditor" | "belowEditor" }): void;
 		rerenderMessage?(timestamp: number): void;
 		custom?(factory: (tui: unknown, theme: unknown, keys: unknown, done: (v: unknown) => void) => unknown, options?: Record<string, unknown>): Promise<unknown>;
 		input?(title: string, placeholder?: string): Promise<string | undefined>;
@@ -180,7 +181,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	// 回复上方的标头：omp 画每块回复文字时来问。旧版本的 omp 没有这个接口就不画
 	const draw = pi as unknown as { registerAssistantTextRenderer?(fn: typeof screen.render): void; registerMessageRenderer?(type: string, fn: typeof messageRow): void; pi?: { settings?: unknown } };
 	draw.registerAssistantTextRenderer?.(screen.render);
-	// 插件自己送进会话的消息各画成一行，不把给模型看的英文说明整段摊在屏幕上（久未交回的那种现在不送了，旧会话里的照旧画）
+	// 插件自己送进会话的消息：汇报画成实底卡片，另外三种各画成一行事件条，不把给模型看的英文说明整段摊在屏幕上（久未交回现在只动屏幕，旧会话里的照旧画）。omp 调用时把 theme 作为第三个参数传给 messageRow
 	for (const type of ["dispatch-desk-inbox", "dispatch-desk-handback", "dispatch-desk-stall", "dispatch-desk-report"]) draw.registerMessageRenderer?.(type, messageRow);
 	// 这个接口默认是关的（omp 的设置「扩展回复渲染」）：调度器模式开着时在本进程里打开，不改用户的配置文件；用户自己配过的不动
 	let rendererForced = false;
@@ -299,23 +300,29 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		ctx.ui.setStatus?.(STATUS_KEY, isOn(session) ? status(ctx) : direct ? directStatus(direct) : undefined);
 	};
 
-	// ---------- 汇报：登记了汇报就把那一行和结论段原文贴到用户屏幕上。只贴，不起主会话的模型回合；这段话留在会话里，主会话下一轮自然看得到 ----------
+	// ---------- 汇报：登记了汇报就把卡片和结论段原文直接贴到用户屏幕上，不起主会话的模型回合；这段话留在会话里，主会话下一轮自然看得到 ----------
 	const deliverReports = () => {
 		const s = session;
 		if (!s || !isOn(s)) return;
-		const l = readTable();
-		if (l.lastInputSid && l.lastInputSid !== s && isOn(l.lastInputSid)) return; // 和外部消息一样：只交给最近发话的会话
-		if (!l.noticeFrom) {
-			record({ sid: s, kind: "notice", key: "start", hash: "" }); // 从现在起报；之前登记的汇报不补报
-			return;
-		}
-		// 主会话在跑时先不贴：omp 会把它压到下一轮才显示。等空下来贴，立刻上屏（没记过的下一拍再来）
-		if (!ui?.isIdle()) return;
-		for (const n of dueNotices(l)) {
-			// 先送再记：送出去了才算报过
-			pi.sendMessage({ customType: "dispatch-desk-report", content: `${n.row}\n${n.model}`, display: true, attribution: "agent" }, { deliverAs: "nextTurn", triggerTurn: false });
-			record({ sid: s, kind: "notice", key: n.key, hash: n.hash });
-		}
+		// 锁内逐条「先送后记」：多进程并发互斥不重送；中途异常退出时已送条已落盘不重复，剩余条未记账重启后照常补送
+		withTableLock(() => {
+			const l = readTable();
+			if (l.lastInputSid && l.lastInputSid !== s && isOn(l.lastInputSid)) return; // 和外部消息一样：只交给最近发话的会话
+			if (!l.noticeFrom) {
+				record({ sid: s, kind: "notice", key: "start", hash: "" }); // 从现在起报；之前登记的汇报不补报
+				return;
+			}
+			// 主会话在跑时先不贴：omp 会把它压到下一轮才显示。等空下来贴，立刻上屏（没记过的下一拍再来）
+			if (!ui?.isIdle()) return;
+			for (const n of dueNotices(l)) {
+				try {
+					pi.sendMessage({ customType: "dispatch-desk-report", content: `${n.row}\n${n.model}`, display: true, attribution: "agent" }, { deliverAs: "nextTurn", triggerTurn: false });
+					record({ sid: s, kind: "notice", key: n.key, hash: n.hash });
+				} catch (err) {
+					logError("report notice", err);
+				}
+			}
+		}, { waitMs: 1_500 });
 	};
 
 	// ---------- 外部消息：只由打开了调度器模式、用户最近发话的会话认领；分三档（见 tiers.ts），到点的连同攒着的一起认领 ----------
@@ -788,11 +795,12 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		if (!ctx.ui.custom) return ctx.ui.notify("这个 omp 版本不支持自定义面板", "warning");
 		const { jsx, signal } = (await import("@oh-my-pi/pi-tui")) as unknown as { jsx(type: string, props: Record<string, unknown>): unknown; signal<T>(v: T): { (): T; update(f: (v: T) => T): void } };
 		const tick = signal(0);
-		let st: PanelState = { sel: 0, scroll: 0, full: false };
 		let painted: Painted | undefined;
 		let items = pendingList(readTable());
 		// 每次打开留一条记录（只追加，不重画视图）：面板用了多少次、当时有几件，之后可以从任务表里数出来
 		append({ sid: session ?? "", kind: "panel_open", count: items.length, ...(direct ? { line: direct } : {}) });
+		// 每次落到一件待定项（打开、切项、点左列、拍板后刷新）：方向键回到操作栏，聚焦推荐的那个按钮
+		let st: PanelState = { sel: 0, scroll: 0, full: false, btn: defaultButton(items[0]), focus: "nav" };
 		const seenAt = Date.now();
 		// 只在用户自己选到某件（打开时的第一件、按键或点击换到它）时记已读；拍完板自动落到下一件不算看过
 		const markRead = () => {
@@ -802,21 +810,27 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		};
 		if (countsAsRead("open", 0, 0)) markRead();
 		for (;;) {
-			const act = (await ctx.ui.custom((tui, _theme, _keys, done) => {
+			const act = (await ctx.ui.custom((tui, theme, _keys, done) => {
 				// canvas 按信号重画：paint 里读 tick，状态变了就加一；有 requestRender 也一起调
 				const redraw = () => {
 					tick.update(n => n + 1);
 					(tui as { requestRender?(): void } | undefined)?.requestRender?.();
 				};
+				// 高度按 omp 报的终端行数算：弹窗占屏 70%、最多 30 行；全屏占满，只留 FULL_RESERVE 行给 omp 自己的顶部
 				const height = () => {
-					const rows = process.stdout.rows ?? 40;
-					return Math.max(4, Math.min(rows - 3, st.full ? rows : Math.min(24, Math.max(12, Math.floor(rows * 0.6)))));
+					const size = (tui as { size?: unknown } | undefined)?.size;
+					const reported = typeof size === "function" ? (size as () => { rows?: number } | undefined).call(tui) : (size as { rows?: number } | undefined);
+					const rows = reported?.rows ?? process.stdout.rows ?? 40;
+					return Math.max(4, Math.min(rows - FULL_RESERVE, st.full ? rows : Math.min(30, Math.floor(rows * 0.7))));
 				};
 				const apply = (r: ReturnType<typeof keyAction> | Hit) => {
 					if (!r) return false;
 					const before = st.sel;
 					if ("t" in r) {
-						if (r.t === "sel") st = { ...st, sel: r.i, scroll: 0 };
+						if (r.t === "sel") {
+							const i = (r as { i: number }).i;
+							st = { ...st, sel: i, scroll: 0, btn: defaultButton(items[i]), focus: "nav" };
+						}
 						else return done(r), true; // 全屏切换和各种动作都交给外层：全屏要换打开方式重开
 					} else st = { ...st, ...r };
 					if (painted) st.scroll = Math.min(st.scroll, painted.maxScroll);
@@ -829,10 +843,13 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 						tick();
 						const fresh = readTable().lastReply;
 						const extra = fresh && Date.parse(fresh) > seenAt ? "会话有新回复" : "";
-						painted = paintPanel(items, st, w, height(), extra);
+						painted = paintPanel(items, st, w, height(), extra, theme);
 						return painted.lines;
 					},
-					onKey: (k: { id?: string } | string) => apply(keyAction(typeof k === "string" ? k : (k?.id ?? ""), items, st, Math.max(1, height() - 6))),
+					onKey: (k: { id?: string; kind?: string } | string) => {
+						if (typeof k === "object" && k?.kind === "release") return false; // 只认按下和长按重复，松开不算一次按键
+						return apply(keyAction(typeof k === "string" ? k : (k?.id ?? ""), items, st, painted?.page ?? Math.max(1, height() - 8), { canEnter: painted?.canEnter ?? false }));
+					},
 					onMouse: (e: { row: number; col: number; button?: string; action?: string }) => {
 						return apply(mouseAction(e, painted, st.scroll) as Hit);
 					},
@@ -848,7 +865,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const refreshTo = (table: Table, key: string) => {
 				items = pendingList(table);
 				const idx = items.findIndex(x => x.key === key);
-				st = { ...st, sel: idx >= 0 ? idx : Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+				const sel = idx >= 0 ? idx : Math.min(st.sel, Math.max(0, items.length - 1));
+				st = { ...st, sel, scroll: 0, btn: defaultButton(items[sel]), focus: "nav" };
 			};
 			// 这次没记：刷新到现在的列表（原卡还在就停在原卡上），告诉用户原因
 			const refuse = (reason: Refusal) => {
@@ -929,7 +947,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				}
 			}
 			items = pendingList(readTable());
-			st = { ...st, sel: Math.min(st.sel, Math.max(0, items.length - 1)), scroll: 0 };
+			const sel = Math.min(st.sel, Math.max(0, items.length - 1));
+			st = { ...st, sel, scroll: 0, btn: defaultButton(items[sel]), focus: "nav" };
 			if (!items.length) return ctx.ui.notify("等你的事都处理完了", "info");
 		}
 	};
@@ -1244,7 +1263,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			"Create or update a task: its owner agent, goal, completion criteria, watched inputs, formal outputs and dependencies. Only the fields you pass are changed. A new task needs agent and done_when; after creating it, spawn the owner with the task tool using exactly that agent name, so agent://<name> is this task's owner. Watched Slack, Feishu and PR links are read by the receivers, and new activity there is routed to this task; the result of this call says which of the entries you added no receiver can observe. To set status to 完成, answer or close all open questions, close all items, register at least one formal output. Reviews are not a condition: whether a result was checked is shown on the board, not enforced. Before setting status to 取消 or 不归我们, close or move unanswered questions with tasktable_ask; items, outputs and reviews do not block cancellation. Any of 完成, 取消 and 不归我们 is refused while a PR attached to the task (in watch, outputs, or an item's pr/source/artifacts, except items marked 不归我们) is not yet merged or closed; there is no exemption for PRs deliberately left unmerged. Formal outputs can still be registered after closing the task.",
 		parameters: z.object({
 			task: z.string().describe("Task name, e.g. a ticket key like PROJ-123 or a short name."),
-			agent: z.string().optional().describe("Owner agent name in CamelCase ASCII (e.g. Proj123). Choose a name unique across all tasks, including closed tasks."),
+			agent: z.string().optional().describe("Owner agent name in CamelCase ASCII (e.g. Proj123). A name stays reserved for its task after a rename or closure."),
 			title: z.string().optional().describe("Short title the operator understands."),
 			goal: z.string().optional().describe("What the task is for. No implementation plan."),
 			done_when: z.string().optional().describe("Checkable completion criteria: commands, artifacts, links."),

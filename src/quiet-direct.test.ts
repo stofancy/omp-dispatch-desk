@@ -120,7 +120,7 @@ deskTest("汇报只贴到屏幕：dispatch-desk-report 的 triggerTurn 是 false
 	assert.equal(message.customType, "dispatch-desk-report");
 	assert.equal(message.display, true);
 	assert.equal(options.triggerTurn, false);
-	assert.match(message.content, /A \\/ T1 的汇报：核对结果[^\\n]*\\n  结论：全部通过\\n\\[REPORT · task A \\/ T1\\]/);
+	assert.match(message.content, /📄 汇报 · A \\/ T1｜核对结果[^\\n]*\\n  结论：全部通过\\n\\[REPORT · task A \\/ T1\\]/);
 	assert.doesNotMatch(message.content, /主会话：/);
 	assert.equal(sent.filter(x => x.options.triggerTurn).length, 0, "没有起过主会话的回合");
 `);
@@ -492,9 +492,10 @@ deskTest("80 列固定区为久未交回的任务逐项显示，超过三项时�
 		}) + "\\n");
 		return { id: agent, agentId: agent, type: "task", startTime: Date.now() - 20 * 60_000 };
 	});
+	const { stripAnsi } = await import("./tui");
 	const screen = createScreen({ on: () => true, session: () => "main", sessionDir: () => dir, userTurn: () => false });
 	let widget = [];
-	const ui = { setWidget: (_key, content) => { widget = content().render(80); } };
+	const ui = { setWidget: (_key, content) => { widget = content().render(80).map(stripAnsi); } };
 	const prefix = "⏱ 久未交回：";
 	for (const count of [2, 3, 5]) {
 		screen.tick(ui, jobs.slice(0, count));
@@ -649,10 +650,10 @@ deskTest("只开直连 /任务 A、不起调度会话：归到 A 的常规 GitHu
 // 核对和记账若没放进同一把锁，这里会多出第二条决定
 test("另一个入口持锁提交期间拍板：编号提问和无编号事项都只留对方那一条决定，本侧收到已处理提示，不投递", async () => {
 	const root = mkdtempSync(join(tmpdir(), "dispatch-commit-test-"));
-	const lock = join(root, "tasks", ".lock");
+	const lock = join(root, "tasks", "events.jsonl.lock");
 	const eventsFile = join(root, "tasks", "events.jsonl");
 	const script = deskScript(`
-		const lock = join(HOME, "tasks", ".lock");
+		const lock = join(HOME, "tasks", "events.jsonl.lock");
 		registerTask("A", "OwnerA");
 		await start();
 		await commands.get("任务").handler("A", ctx);
@@ -663,7 +664,7 @@ test("另一个入口持锁提交期间拍板：编号提问和无编号事项�
 		assert.deepEqual(readTable().asks.size, 1);
 
 		// 编号短答：对方持锁，本侧读到提问还开着后卡在锁上
-		mkdirSync(lock);
+		writeFileSync(lock, "99999 0\\n", { flag: "wx" });
 		writeFileSync(join(HOME, "go-ask"), String(n));
 		assert.deepEqual(await on.get("input")({ text: n + " 做" }, ctx), { handled: true });
 		assert.equal(notices.at(-1), "#" + n + " 已经处理或撤回了，这次没记");
@@ -675,7 +676,7 @@ test("另一个入口持锁提交期间拍板：编号提问和无编号事项�
 			const rows = factory({ requestRender() {} }, {}, {}, () => {}).paint(100);
 			assert.ok(rows.some(row => row.includes("明天发版吗")));
 			assert.equal(visits++, 0, "这件已被答掉，面板不再停在它上面");
-			mkdirSync(lock);
+			writeFileSync(lock, "99999 0\\n", { flag: "wx" });
 			writeFileSync(join(HOME, "go-item"), "");
 			return { t: "pick", option: "发" };
 		};
@@ -805,13 +806,14 @@ test("直连与调度进程并发提问、放行、申请监听和记纠正，�
 	const workers = 4;
 	const rounds = 5;
 	const tasks = join(root, "tasks");
-	const lock = join(tasks, ".lock");
+	const lock = join(tasks, "events.jsonl.lock");
 	const eventsFile = join(tasks, "events.jsonl");
 	const children = [];
 	const timeout = setTimeout(() => children.forEach(p => p.kill()), 8_000);
 	try {
 		// 模拟进程退出后留下的过期锁，由并发进程竞争回收。
-		mkdirSync(lock, { recursive: true });
+		mkdirSync(tasks, { recursive: true });
+		writeFileSync(lock, "99999 0\n");
 		const expired = Date.now() / 1_000 - 11;
 		utimesSync(lock, expired, expired);
 		// 一个任务同一时刻只绑一个直连会话：三个直连进程各绑自己的任务，提问都挂在 A

@@ -15,6 +15,7 @@ export const ERRLOG = join(HOME, "logs/extension-errors.log");
 export const USER_RULES = join(HOME, "rules.md"); // 用户自己的补充规则，接在插件规则后面
 export const CONFIG = join(HOME, "config.json"); // 规则参数（rules 段）和外部事件源的配置
 export const DISPATCH_STATE = join(HOME, "state/dispatch"); // 调度器模式的开关：每个打开的主会话一个文件
+export const TASK_BINDINGS = join(HOME, "state/bindings"); // 顶层直连任务：每个会话一个文件
 export const FEISHU_OWNER_CHAT = join(HOME, "state/feishu-owner-chat.json");
 
 export const PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url)); // 插件自己的目录：代码和自带的规则
@@ -23,6 +24,7 @@ export const DISPATCH_RULES = prompt("调度规则.md");
 export const OWNER_RULES = prompt("负责人规则.md");
 export const WRITING_RULES = prompt("对外文字.md"); // 负责 agent 和审查者共用：对外文字的写法和自检清单
 export const ORDERS = prompt("常设约束.md");
+export const DIRECT_RULES = prompt("直连任务.md"); // 直连任务的会话：本会话就是这个任务的负责人
 export const HEALTH = join(HOME, "state/health"); // 每个接收程序一个文件：最后一次成功的时间、最近的错
 export const WATCH_PLAN = join(HOME, "state/watch.json"); // 未完成任务登记的、接收程序读得到的盯办项：补读和实时推送照它定范围
 export const PR_STATE = join(HOME, "state/pr.json"); // PR 轮询写的：游标和每个 PR 现在的状态（open/merged/closed）；任务结束时据此拦未合并的 PR

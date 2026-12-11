@@ -265,6 +265,7 @@ export function matchesNotified(prev: string | undefined, rawPath: string, fullP
 	return prev === versionOf(fullPath, fileHash) || prev.endsWith(`\0${rawPath}\0${fileHash}\0`) || prev.endsWith(`\0${fullPath}\0${fileHash}\0`);
 }
 
+// row 给用户看（汇报卡片首行加结论段原文）；model 是跟在后面的一行标记，说明这段由程序直贴屏幕、无需专门回复
 export interface Notice { key: string; hash: string; row: string; model: string; urgent?: boolean; updated?: boolean; source?: string; path?: string }
 export function dueNotices(l: Table): Notice[] {
 	const out: Notice[] = [];
@@ -298,7 +299,7 @@ export function dueNotices(l: Table): Notice[] {
 		const source = by.trim();
 		const short = shortReportPath(path);
 		const row = reportHead({ what, title, ...(source ? { source } : {}), updated, path: short });
-		const model = `[REPORT · task ${what}] The program showed the operator the card above with the original text of the report's conclusion paragraph (${full})${updated ? ". This is a revised version of a report the operator has already seen" : ""}. Add at most one line of your own starting with 「主会话：」 if it conflicts with a recorded decision or affects other tasks.`;
+		const model = `[REPORT · task ${what}] Posted by the program straight to the operator's screen: the conclusion paragraph of ${full}, verbatim${updated ? " (revised version of a report the operator has already seen)" : ""}. Context only, no reply needed.`;
 		const gist = conclusionOf(path);
 		out.push({ key, hash, row: gist.length ? `${row}\n${gist.map(g => `  ${g}`).join("\n")}` : row, model, ...(updated ? { updated } : {}), ...(source ? { source } : {}), path: short });
 	};
@@ -350,8 +351,10 @@ function fromBlock(l: Table, base: Omit<Pending, "title" | "options" | "staleBod
 	};
 }
 
+// 同一个任务的排在一起（提问按编号，再是事项按变成等你的时间），任务之间按各自最早那一件的时间排：
+// 面板和常驻区照这个顺序，用户看完一个任务再看下一个，不在任务之间来回切
 export function pendingList(l: Table): Pending[] {
-	const out: Pending[] = [];
+	const asks: Pending[] = [];
 	const linked = new Set<string>();
 	for (const a of [...l.asks.values()].sort((x, y) => x.n - y.n)) {
 		if (a.item) linked.add(`${a.line}/${a.item}`);
@@ -369,7 +372,7 @@ export function pendingList(l: Table): Pending[] {
 		// 发件箱的选项（放行／不发）来自登记，终稿只是正文：不走「要你定」块解析
 		if (!a.report || a.send) {
 			const r = a.report ? readReport(a.report) : undefined;
-			out.push({
+			asks.push({
 				...base,
 				title: a.text,
 				options: a.options ?? [],
@@ -378,16 +381,21 @@ export function pendingList(l: Table): Pending[] {
 				staleBody: false,
 				...(a.report ? { reportHash: r?.hash ?? "", ...(r ? { reportText: r.text } : {}) } : {}),
 			});
-		} else out.push(fromBlock(l, base, a.text));
+		} else asks.push(fromBlock(l, base, a.text));
 	}
+	const items: Pending[] = [];
 	for (const [task, byTask] of l.items) {
 		for (const i of byTask.values()) {
 			if (linked.has(`${task}/${i.id}`) || !waitsOnOperator(l, i)) continue;
 			const p = fromBlock(l, { key: `${task}/${i.id}`, kind: "do", task, item: i.id, ...(i.report ? { path: i.report } : {}), opened: i.updated }, i.title);
-			out.push(p.options.length ? { ...p, kind: "decide" } : p); // 事项汇报里是「要你定」块：在面板里直接拍板
+			items.push(p.options.length ? { ...p, kind: "decide" } : p); // 事项汇报里是「要你定」块：在面板里直接拍板
 		}
 	}
-	return out;
+	const at = (p: Pending) => Date.parse(p.opened) || 0;
+	const groups = new Map<string, Pending[]>();
+	for (const p of [...asks, ...items.sort((a, b) => at(a) - at(b))]) groups.set(p.task, [...(groups.get(p.task) ?? []), p]);
+	const earliest = (group: Pending[]) => Math.min(...group.map(at));
+	return [...groups.values()].sort((a, b) => earliest(a) - earliest(b)).flat();
 }
 
 // 记成「等你」、还没被用户答掉的事项（答掉以后要事项自己再更新一次才算重新等你）

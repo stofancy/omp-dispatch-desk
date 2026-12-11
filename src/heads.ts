@@ -8,7 +8,7 @@ import { type Table, isDone } from "./table";
 export type Trigger =
 	| { kind: "job"; agent?: string; first: string; durationMs?: number } // 后台任务结束：子代理交回（agent 有值），或后台命令结束
 	| { kind: "mail"; agent: string; first: string } // 子代理发来的消息
-	| { kind: "stall"; agent: string; minutes: number } // 子代理很久没交回，程序叫醒主会话去看
+	| { kind: "stall"; agent: string; minutes: number } // 子代理很久没交回。旧版本为它送过一条消息叫醒主会话；现在只提示用户（screen.ts），这里留着画旧会话里的记录
 	| { kind: "inbox"; reminders: number; others: number; who: string[] } // 外部消息
 	| { kind: "report"; what: string }; // 程序贴进会话的汇报卡片：what 是「任务」或「任务 / 事项」
 
@@ -48,7 +48,7 @@ export function triggersOf(message: unknown): Trigger[] {
 		const who = [...new Set(lines.filter(l => !l.startsWith("source=reminder")).map(l => /\| who=([^|]+)/.exec(l)?.[1]?.trim() ?? "").filter(Boolean))];
 		return [{ kind: "inbox", reminders, others: lines.length - reminders, who }];
 	}
-	// 插件自己送达的：被 omp 压着的交回、久未交回的提醒（正文格式见 index.ts）
+	// 插件自己送达的：被 omp 压着的交回（正文格式见 screen.ts）；久未交回的提醒只有旧版本送过，旧会话里还有
 	if (m.customType === "dispatch-desk-handback") {
 		const agent = /agent:\/\/([^\s·)\]]+)/.exec(body)?.[1];
 		return agent ? [{ kind: "job", agent, first: firstLine(body.slice(body.indexOf("\n") + 1)) }] : [];

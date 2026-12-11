@@ -1,6 +1,6 @@
 // 任务表：全局一份只追加的事件日志 tasks/events.jsonl。所有状态都从事件折叠出来。
 // 事件里的字段名 line 就是任务名（沿用旧数据的字段名）。
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { type Stats, appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ERRLOG, TASKS } from "./paths";
 
@@ -239,6 +239,7 @@ function clearDelivery(l: Table, line: string, key: string): void {
 	else l.undelivered.delete(line);
 }
 function canAckDelivery(l: Table, line: string, u: Ev, by: string): boolean {
+	if (by === "direct:other") return false;
 	if (!by) return true;
 	if (by === "main" || by === "operator") return true;
 	return by === String(u.agent ?? "") || by === (l.tasks.get(line)?.agent ?? "");
@@ -377,10 +378,11 @@ export function append(ev: Omit<Ev, "ts">): void {
 }
 
 // 任务表的跨进程锁：几个 omp 进程和各自的定时器都会「读表 → 判断 → 记一笔」，排队做才不会各自读到旧表后做两遍。
-// fn 要同步跑完。等了 waitMs 还拿不到锁返回 undefined（调用方这一轮跳过，下一轮再来）；
-// 持锁的进程崩了留下的锁文件，超过 LOCK_STALE_MS 后清掉
+// fn 要同步跑完。未指定 waitMs 时一直等待直到拿到锁（用于编号分配与拍板提交）；指定 waitMs 时超时返回 undefined（用于定时器轮询）。
+// 持锁的进程崩了留下的锁文件，超过 LOCK_STALE_MS 后清掉；释放时核对 inode 避免误删新锁
 const LOCK_STALE_MS = 10_000;
 let lockDepth = 0;
+const sameFile = (a: Stats, b: Stats | undefined) => !!b && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
 const pause = (ms: number) => {
 	try {
 		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -388,33 +390,33 @@ const pause = (ms: number) => {
 		// 环境不支持同步等待：立刻重试
 	}
 };
+export function withTableLock<T>(fn: () => T, opts?: { path?: string; waitMs?: undefined }): T;
+export function withTableLock<T>(fn: () => T, opts: { path?: string; waitMs: number }): T | undefined;
 export function withTableLock<T>(fn: () => T, opts: { path?: string; waitMs?: number } = {}): T | undefined {
 	if (lockDepth > 0) return fn(); // 同一进程里嵌套调用：外层已经拿着锁
 	const lock = opts.path ?? `${EVENTS}.lock`;
-	const deadline = Date.now() + (opts.waitMs ?? 1_500);
+	const deadline = opts.waitMs === undefined ? undefined : Date.now() + opts.waitMs;
 	mkdirSync(dirname(lock), { recursive: true });
+	let held: Stats | undefined;
 	for (;;) {
 		try {
 			writeFileSync(lock, `${process.pid} ${Date.now()}\n`, { flag: "wx" });
+			held = statSync(lock, { throwIfNoEntry: false });
 			break;
 		} catch (err) {
 			if ((err as { code?: string }).code !== "EEXIST") throw err;
-			let age: number;
-			try {
-				age = Date.now() - statSync(lock).mtimeMs;
-			} catch {
-				continue; // 刚好被释放：马上再拿
-			}
-			if (age > LOCK_STALE_MS) {
+			const cur = statSync(lock, { throwIfNoEntry: false });
+			if (!cur) continue; // 刚好被释放：马上再拿
+			if (Date.now() - cur.mtimeMs > LOCK_STALE_MS) {
 				try {
-					unlinkSync(lock);
+					if (sameFile(cur, statSync(lock, { throwIfNoEntry: false }))) unlinkSync(lock);
 				} catch {
 					// 别的进程先清掉了
 				}
 				continue;
 			}
-			if (Date.now() >= deadline) return undefined;
-			pause(20);
+			if (deadline !== undefined && Date.now() >= deadline) return undefined;
+			pause(10 + Math.random() * 10);
 		}
 	}
 	lockDepth++;
@@ -423,7 +425,7 @@ export function withTableLock<T>(fn: () => T, opts: { path?: string; waitMs?: nu
 	} finally {
 		lockDepth--;
 		try {
-			unlinkSync(lock);
+			if (!held || sameFile(held, statSync(lock, { throwIfNoEntry: false }))) unlinkSync(lock);
 		} catch {
 			// 锁文件已经不在
 		}

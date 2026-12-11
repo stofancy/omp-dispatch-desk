@@ -267,6 +267,23 @@ test("汇报通知行带结论段原文：跳过标题和开头的要你定块�
 	}
 });
 
+test("待定按任务聚在一起：交错编号的提问 #1(A) #2(B) #3(A) 排成 #1 #3 #2；任务内先提问后事项，任务之间按各自最早那一件的时间", () => {
+	const asks = [ev(0, "ask", "A", { n: 1, text: "A 的第一问" }), ev(1, "ask", "B", { n: 2, text: "B 的问" }), ev(2, "ask", "A", { n: 3, text: "A 的第二问" })];
+	const list = pendingList(foldEvents(asks));
+	expect(list.map(p => p.key)).toEqual(["#1", "#3", "#2"]);
+	expect(list.map(p => p.task)).toEqual(["A", "A", "B"]);
+	// B 有一件更早的等你事项：B 整组排到前面，组内提问在事项前；A 的事项按变成等你的时间排在它的提问后面
+	const mixed = [
+		ev(0, "item", "B", { id: "T1", title: "点批准", state: "等你" }),
+		ev(1, "ask", "A", { n: 1, text: "A 的第一问" }),
+		ev(2, "ask", "B", { n: 2, text: "B 的问" }),
+		ev(3, "item", "A", { id: "T5", title: "后登记的", state: "等你" }),
+		ev(4, "ask", "A", { n: 3, text: "A 的第二问" }),
+		ev(5, "item", "A", { id: "T2", title: "先登记、后更新的", state: "等你" }),
+	];
+	expect(pendingList(foldEvents(mixed)).map(p => p.key)).toEqual(["#2", "B/T1", "#1", "#3", "A/T5", "A/T2"]);
+});
+
 test("要你定块和提问字段拒绝指向正文，允许自带说明的术语", async () => {
 	const { opaqueRefs } = await import("./pending");
 	expect(opaqueRefs("先做 M1 和 H2，见正文")).toEqual(["见正文"]);

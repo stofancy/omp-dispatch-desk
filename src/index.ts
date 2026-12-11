@@ -771,7 +771,14 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	// 编号短答、面板点击及数字键共用入口。
 	// 几个进程共用同一份面板和编号：「提问还开着」的核对和记账放在同一把任务表锁里，同时答同一件只有一侧提交。
 	// 面板来的带 guard：锁内再核对那一件没被改挂、用户看到的那版汇报没被换掉。没提交的一侧不记账、不投递，由调用方提示
-	const decideAsk = async (asked: Ask, answer: string, ctx: Ctx, verified?: VerifiedVersion, guard?: PanelGuard): Promise<Decided> => {
+	const decideAsk = async (
+		asked: Ask,
+		answer: string,
+		ctx: Ctx,
+		verified?: VerifiedVersion,
+		guard?: PanelGuard,
+		opts?: { allowRelease?: boolean; allowWatchApprove?: boolean },
+	): Promise<Decided> => {
 		const sid = session ?? "";
 		const commit = withTableLock((): Ask | Refusal => {
 			const l = readTable();
@@ -779,9 +786,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!ask) return "closed";
 			const stale = guard ? staleReason(l, guard) : undefined;
 			if (stale) return stale;
-			record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer, verified) });
+			record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer, verified, { allowRelease: opts?.allowRelease }) });
 			record({ sid, kind: "ask_close", line: ask.line, n: ask.n, outcome: answer, by: "operator" });
-			applyWatchApproval(ask, answer, sid);
+			if (opts?.allowWatchApprove !== false) applyWatchApproval(ask, answer, sid);
 			return ask;
 		});
 		if (typeof commit === "string") return { committed: false, reason: commit };
@@ -801,6 +808,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		append({ sid: session ?? "", kind: "panel_open", count: items.length, ...(direct ? { line: direct } : {}) });
 		// 每次落到一件待定项（打开、切项、点左列、拍板后刷新）：方向键回到操作栏，聚焦推荐的那个按钮
 		let st: PanelState = { sel: 0, scroll: 0, full: false, btn: defaultButton(items[0]), focus: "nav" };
+		const chatDrafts = new Map<string, string>(); // 追问被 OMP 队列拒收时保留草稿，重开同一项可编辑重发
 		const seenAt = Date.now();
 		// 只在用户自己选到某件（打开时的第一件、按键或点击换到它）时记已读；拍完板自动落到下一件不算看过
 		const markRead = () => {
@@ -935,21 +943,21 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					continue;
 				}
 			} else if (act.t === "text") {
-				const placeholder = p.kind === "send" ? "写修改意见退回重拟（不放行）；输入「放行」则放行" : "直接记入任务表并转交负责人，立即移出批示台";
-				const text = (await ctx.ui.input?.(`批复 ${keyLabel(p)} ${p.title}`, placeholder))?.trim();
+				const isSend = p.kind === "send";
+				const title = isSend ? `退回修改 ${keyLabel(p)} ${p.title}` : `批复 ${keyLabel(p)} ${p.title}`;
+				const placeholder = isSend ? "写修改意见退回重拟（本入口绝不放行；需放行请选放行选项）" : "直接记入任务表并转交负责人，立即移出批示台";
+				const text = (await ctx.ui.input?.(title, placeholder))?.trim();
 				if (!text) continue;
 				if (ask) {
-					// 无论输入预设选项还是自由批复，一律锁内核对后落账并移出批示台；发件箱只有整词「放行」才写放行哈希，其余文字作为修改意见退回重拟（不放行）
-					const result = await decideAsk(ask, text, ctx, verifiedOf(p), { p, painted });
+					// 自由批复与发件箱退回修改统一走 allowRelease:false / allowWatchApprove:false，不通过自由文本框默默扩大授权；放行与监听批准走面板明确列出的预设选项
+					const result = await decideAsk(ask, text, ctx, verifiedOf(p), { p, painted }, { allowRelease: false, allowWatchApprove: false });
 					if (!result.committed) {
 						refuse(result.reason);
 						if (!items.length) return;
 						continue;
 					}
 					if (!result.note) {
-						const v = decisionVersion(ask, text);
-						const sendBack = p.kind === "send" && !v.release_hash && !v.release_class;
-						ctx.ui.notify(sendBack ? `已批复 ${keyLabel(p)}（修改意见已转交，未放行）` : `已批复 ${keyLabel(p)}`, "info");
+						ctx.ui.notify(isSend ? `已退回修改 ${keyLabel(p)}（修改意见已转交，未放行）` : `已批复 ${keyLabel(p)}`, "info");
 					}
 				} else if (p.n === undefined) {
 					if (!(await commitItemDecision(text))) {
@@ -958,16 +966,38 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					}
 				}
 			} else if (act.t === "chat") {
-				const text = (await ctx.ui.input?.(`追问 ${keyLabel(p)} ${p.title}`, "发到当前会话继续讨论；批示台将自动收起，本项保留待定"))?.trim();
-				if (!text) continue;
 				const bound = directTask(ctx);
 				if (bound && p.task !== bound) {
 					ctx.ui.notify("该提问属于任务 " + p.task + "，请切换到对应任务会话或调度会话讨论", "warning");
 					continue;
 				}
-				pi.sendUserMessage(`${p.n !== undefined ? `${p.n} ` : `${p.task}/${p.item} `}${text}`, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+				const savedDraft = chatDrafts.get(p.key);
+				let raw: string | undefined;
+				if (savedDraft !== undefined && ctx.ui.editor) {
+					raw = await ctx.ui.editor(`追问 ${keyLabel(p)} ${p.title}（已保留未发草稿）`, savedDraft);
+				} else {
+					const hint = savedDraft !== undefined
+						? `上次未发出，直接回车重发草稿（${savedDraft.slice(0, 30)}${savedDraft.length > 30 ? "…" : ""}）或重新输入`
+						: "发到当前会话继续讨论；批示台将自动收起，本项保留待定";
+					raw = await ctx.ui.input?.(`追问 ${keyLabel(p)} ${p.title}`, hint);
+					if (raw !== undefined && !raw.trim() && savedDraft !== undefined) raw = savedDraft;
+				}
+				const text = raw?.trim();
+				if (!text) continue;
+				const payload = `${p.n !== undefined ? `${p.n} ` : `${p.task}/${p.item} `}${text}`;
+				try {
+					// 按 followUp 入队并等待 OMP 接收确认：拒收（如 PromptDroppedError）即落入 catch 保留草稿；空闲时由 OMP 队列排空异步起回合，不阻塞批示台等待整轮回复
+					await pi.sendUserMessage(payload, { deliverAs: "followUp" });
+				} catch (err) {
+					chatDrafts.set(p.key, text);
+					logError(`追问 ${keyLabel(p)} 未被会话接收`, err);
+					refreshTo(readTable(), p.key);
+					ctx.ui.notify(`追问未发出（${String((err as Error)?.message ?? err).slice(0, 120)}），草稿已保留，可重试`, "warning");
+					continue;
+				}
+				chatDrafts.delete(p.key);
 				ctx.ui.notify(`已将追问发到当前会话，${keyLabel(p)} 仍保留在批示台`, "info");
-				return; // 收起批示台，回到会话直接看回复
+				return; // OMP 确认接收后才收起批示台，回到会话直接看回复
 			}
 			items = pendingList(readTable());
 			const sel = Math.min(st.sel, Math.max(0, items.length - 1));

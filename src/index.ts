@@ -1583,7 +1583,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		const note = replaced.length ? ` Replaced unreleased earlier version ${replaced.join(", ")}.` : "";
 		// 用户整类放行过这一类、发给同一处、以同一身份：不出卡，直接按这一版放行
 		const cls = send.class ? before.classReleases.get(`${line}\0${send.class}`) : undefined;
-		if (cls && cls.to === send.to && (!cls.as || cls.as === send.as)) {
+		if (cls && cls.to === send.to && cls.as === send.as) {
 			record({ sid: s, kind: "ask", line, n, text: p.text?.trim() || `发给 ${send.to}（以 ${send.as} 的名义）`, report: send.path, send, ...(item ? { item } : {}) }, ctx);
 			record({ sid: s, kind: "decision", line, date: today(), text: `发给 ${send.to}（整类放行「${send.class}」）→ 放行`, n, release_hash: send.hash, by: "class" });
 			record({ sid: s, kind: "ask_close", line, n, outcome: "整类放行", by: "model" });
@@ -1656,8 +1656,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					const current = readTable();
 					checkTarget(current);
 					if (!p.checked?.trim()) throw new Error(`checked is required: say where you looked for an existing answer and what you found.\n${decidedFor(current, line, 0)}`);
-					// 登记前查重（登记了就会出卡、推飞书）：同一任务已有同一份汇报或同一个问题开着，返回那个编号，事项挂上去，不新建
-					const same = taskAsks(current, line).find(a => (p.report?.trim() && a.report === p.report.trim()) || questionSimilarity(a.text, question) >= SAME_QUESTION);
+					// 登记前查重（登记了就会出卡、推飞书）：同一任务已有同一份汇报的提问开着，是同一个决定，返回那个编号，事项挂上去，不新建。
+					// 措辞相似不算同一个决定（「合并 #52 吗」和「合并 #53 吗」），只在登记后给提示
+					const reportOf = p.report?.trim();
+					const same = reportOf ? taskAsks(current, line).find(a => !a.send && a.report === reportOf) : undefined;
 					if (same) {
 						if (item && !askItems(same).includes(item)) record({ sid: s, kind: "ask_link", line, n: same.n, item }, ctx);
 						return `question ${same.n} is already open for this (「${same.text}」)${item ? `; ${item} now points to it` : ""}. Ask with number ${same.n}; no new card was made.`;
@@ -1682,7 +1684,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				const after = readTable();
 				// 和刚定过的事说的是同一件：明确警告（不拒收，事实变了确实要重问）。投递失败的决定按原答复补交，不重问
 				const settled = after.decisions.filter(d => d.line === line).reverse().find(d => questionSimilarity(String(d.text).split(" → ")[0], after.asks.get(n)?.text ?? question) >= SAME_QUESTION);
-				const warn = settled ? `\nWARNING: this looks like a question the operator already decided on ${String(settled.date ?? settled.ts.slice(0, 10))}: ${String(settled.text).slice(-200)}. If nothing new makes that decision no longer apply, close ${n} now (action=close) and act on it; an undelivered decision is delivered again, never re-asked.` : "";
+				const similar = taskAsks(after, line).find(a => a.n !== n && !a.send && questionSimilarity(a.text, after.asks.get(n)?.text ?? question) >= SAME_QUESTION);
+				const warn = (similar ? `\nWARNING: question ${similar.n} (「${similar.text}」) is still open and reads alike. If it is the same decision, close ${n} and point the item at ${similar.n} by registering with the same report; if it is a different decision, keep both.` : "") + (settled ? `\nWARNING: this looks like a question the operator already decided on ${String(settled.date ?? settled.ts.slice(0, 10))}: ${String(settled.text).slice(-200)}. If nothing new makes that decision no longer apply, close ${n} now (action=close) and act on it; an undelivered decision is delivered again, never re-asked.` : "");
 				const decided = decidedFor(after, line, n);
 				let hint = "";
 				if (!item) for (const i of items?.values() ?? []) {

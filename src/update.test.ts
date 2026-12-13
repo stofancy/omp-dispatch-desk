@@ -1065,3 +1065,46 @@ toolTest("整类放行生效：同一类、同一目标、同一身份的新终�
 	await ask({ action: "send", task: "P", report: c, to: "#other", as: "机器人", class: "日报" });
 	assert.deepEqual(cards(), ["#" + readTable().lastAsk]);
 `);
+
+toolTest("措辞相似、对象不同的两个决定各自独立：「合并 #52 吗」和「合并 #53 吗」各有编号，第二个只收到提示", DEDUPE_PRELUDE + `
+	await update({ task: "P", id: "T1", title: "PR 52", state: "进行中" });
+	await update({ task: "P", id: "T2", title: "PR 53", state: "进行中" });
+	await open({ task: "P", item: "T1", text: "要合并 PR #52 吗" });
+	const a = readTable().lastAsk;
+	const r = await open({ task: "P", item: "T2", text: "要合并 PR #53 吗" });
+	const b = readTable().lastAsk;
+	assert.notEqual(a, b);
+	assert.match(r.content[0].text, new RegExp("WARNING: question " + a + " .*reads alike"));
+	await on.get("input")({ text: a + " 做" }, ctx);
+	assert.deepEqual(cards(), ["#" + b], "答掉 #52 不会顺带答掉 #53");
+`);
+
+toolTest("事项 pr 字段挂着已合并的 PR、块里是另一个动作：卡照常出现，只有块绑定的 PR 收口才自动关", DEDUPE_PRELUDE + `
+	mkdirSync(join(HOME, "state"), { recursive: true });
+	writeFileSync(join(HOME, "state/pr.json"), JSON.stringify({ status: { "github:o/r#51": { state: "merged" } } }));
+	const doIt = join(HOME, "T1.md");
+	writeFileSync(doIt, "要你做：到本机切回 main 并更新插件\\n在哪：本机终端\\n不做会怎样：插件还停在旧分支\\n\\n正文\\n");
+	await update({ task: "P", id: "T1", title: "收尾", state: "等你", report: doIt, pr: "https://github.com/o/r/pull/51" });
+	assert.deepEqual(cards(), ["P/T1"]);
+`);
+
+toolTest("旧日志里的整类放行没记发送身份：从原编号的发件箱恢复身份，换了身份照常出卡；恢复不了也出卡", DEDUPE_PRELUDE + `
+	const a = join(HOME, "daily-1.md");
+	writeFileSync(a, "日报一");
+	await ask({ action: "send", task: "P", report: a, to: "#daily", as: "机器人", class: "日报" });
+	const n = readTable().lastAsk;
+	// 升级前的写法：只有 release_class 和 release_to
+	append({ sid: "old", kind: "decision", line: "P", text: "发给 #daily → 整类放行", n, by: "operator", release_class: "日报", release_to: "#daily" });
+	append({ sid: "old", kind: "ask_close", line: "P", n, by: "operator" });
+	assert.equal(readTable().classReleases.get("P\\0日报").as, "机器人");
+	const b = join(HOME, "daily-2.md");
+	writeFileSync(b, "日报二");
+	await ask({ action: "send", task: "P", report: b, to: "#daily", as: "用户本人", class: "日报" });
+	assert.deepEqual(cards(), ["#" + readTable().lastAsk], "身份不同：不套用整类放行");
+	// 原编号也查不到：身份记空，不当成任意身份
+	append({ sid: "old", kind: "decision", line: "P", text: "整类放行", by: "operator", release_class: "周报", release_to: "#weekly" });
+	const c = join(HOME, "weekly.md");
+	writeFileSync(c, "周报");
+	await ask({ action: "send", task: "P", report: c, to: "#weekly", as: "机器人", class: "周报" });
+	assert.equal(cards().length, 2);
+`);

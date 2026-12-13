@@ -21,12 +21,13 @@ const itemKind = (i: Item) => kindOf(i.status, i.state);
 // 事项还要用户亲自定或动手（批示台、常驻区和看板计数共用这一个判断）：
 // - 用户答掉以后，进度、证据、下一步的更新都不重开；只有汇报开头换了新块（新问题、新动手项）才重新等你
 // - 调度模式下的「要你定」只经编号提问拍板，事项本身不出卡
-// - 「要你做」指向的 PR 都已合并或关闭：外部状态已满足，不再等用户
+// - 「要你做」块的「在哪」指向的 PR 都已合并或关闭：这个动作就在那个 PR 上，外部状态已满足，不再等用户。
+//   只看块本身绑定的 PR：事项字段 pr 挂着已合并的 PR、块里是别的动作（如合并后到本机切回 main）时照常等你
 export function waitsOnOperator(l: Table, i: Item, prs: Map<string, PrStatus> = readPrStatus()): boolean {
 	if (itemKind(i) !== "you" || i.viaAsk) return false;
 	const key = `${i.line}/${i.id}`;
 	if (l.answered.has(key) && l.answered.get(key) === (i.blockHash ?? "")) return false;
-	const refs = prRefs([i.pr, i.blockWhere].filter(Boolean).join(" "));
+	const refs = prRefs(i.blockWhere ?? "");
 	return !(refs.length && refs.every(r => isFinal(prs.get(r.key))));
 }
 

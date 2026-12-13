@@ -14,7 +14,7 @@ export interface OutputChange { add?: Output[]; remove?: string[] }
 // 事项的固定状态；status 是可选的补充说明，写成「状态（说明）」。搁置 = 有意放着、不在等谁；不归我们 = 别人在跟，我们不做（关闭）
 export const STATES = ["进行中", "等你", "等别人", "卡住", "搁置", "完成", "取消", "不归我们"] as const;
 export type State = (typeof STATES)[number];
-export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; waiting_who?: string[]; after?: string[]; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; report?: string; reportAt?: string} // reportAt：登记汇报文件的时间
+export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; waiting_who?: string[]; after?: string[]; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; report?: string; reportAt?: string; blockHash?: string; blockWhere?: string; viaAsk?: boolean } // reportAt：登记汇报文件的时间；blockHash/blockWhere：最近一次记成等你时汇报开头块的哈希和「在哪」；viaAsk：调度模式下的「要你定」，只经编号提问拍板，事项本身不出卡
 // 提问的结构化字段：背景（读者不看会话也懂）、选项（每项带后果）、推荐和理由。旧数据没有，只有问题本身
 export interface AskOption { option: string; consequence: string }
 export interface Ask { n: number; line: string; text: string; opened: string; item?: string; items?: string[]; background?: string; options?: AskOption[]; recommend?: string; why?: string; watchPending?: { task: string; entries: string[] }; report?: string; send?: Send } // report：这件事的汇报文件（开头是「要你定」块）；send：发件箱里的一件
@@ -351,7 +351,11 @@ function fold(l: Table, ev: Ev): void {
 			if (typeof ev.block_hash === "string") l.decidedBlocks.set(ev.block_hash, { ts: ev.ts, ...(typeof ev.n === "number" ? { n: ev.n } : {}), text: String(ev.text ?? "") });
 			if (typeof ev.report === "string" && typeof ev.block_hash === "string" && typeof ev.body_hash === "string") l.decidedBodies.set(ev.report, { blockHash: ev.block_hash, bodyHash: ev.body_hash });
 			if (typeof ev.release_hash === "string" && typeof ev.n === "number") l.releases.set(ev.n, { at: ev.ts, hash: ev.release_hash });
-			if (typeof ev.release_class === "string") l.classReleases.set(`${line}\0${ev.release_class}`, { at: ev.ts, to: String(ev.release_to ?? ""), as: String(ev.release_as ?? "") });
+			if (typeof ev.release_class === "string") {
+				// 旧日志没记 release_as：从原编号的发件箱记录恢复发送身份；恢复不了记空串，登记时不当成任何身份
+				const as = typeof ev.release_as === "string" ? ev.release_as : (typeof ev.n === "number" ? l.sends.get(ev.n)?.send.as : undefined) ?? "";
+				l.classReleases.set(`${line}\0${ev.release_class}`, { at: ev.ts, to: String(ev.release_to ?? ""), as });
+			}
 			// 在面板里对「等你」事项拍板：算答掉了，事项要再更新一次才重新等你
 			if (ev.by === "operator" && typeof ev.item === "string") markAnswered(l, line, ev.item);
 			break;

@@ -241,7 +241,7 @@ def triage(items, tasks, watch=None, *, batch_log=None):
 
     items: [{who, where, text, thread?, earlier?, operator_said?, operator_minutes_before?, started_by_operator?, broadcast?, note?}]
     tasks: [{name, title, goal, items}]，watch: {slack, github, ado}（插件写在 watch.json，items 是最近动过的未完成事项）。
-    纯致谢不问模型，直接丢；其余用 omp 自己的打印模式调模型，模型默认是 omp 的 smol 角色。返回每条的 (category, task, summary, reason)；调用出错抛异常，由调用方把这批全部叫醒。
+    纯致谢不问模型，直接丢；其余用 omp 自己的打印模式调模型，模型默认是 omp 的 smol 角色。返回每条的 (category, task, summary, reason)；调用出错或超时抛 RuntimeError，由调用方把这批全部叫醒。
     """
     batches = 0
     failed = True
@@ -265,9 +265,11 @@ def triage(items, tasks, watch=None, *, batch_log=None):
                     res = subprocess.run([TRIAGE.get("command") or "omp", "-p", "--no-session", "--model", TRIAGE.get("model") or "pi/smol", "--no-tools", "--no-skills", "--no-rules",
                                           "--no-context-files", "--no-extensions", "--no-lsp", "--no-title", "--system-prompt", prompt, f"@{path}", "Triage the messages above."],
                                          cwd=tmp, capture_output=True, text=True, timeout=180)
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as exc:
                     batches += 1
-                    raise
+                    # 超时异常的原文只有命令行；omp 自己打印的重试原因（如连不上模型网关）在 stderr 里，带上才看得出为什么超时
+                    err = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr or ""
+                    raise RuntimeError(f"omp timed out after {exc.timeout:g}s: {err.strip()[-200:]}") from exc
                 batches += 1
                 if res.returncode:
                     raise RuntimeError(f"omp exit {res.returncode}: {res.stderr.strip()[-200:]}")

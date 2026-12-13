@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reportHead } from "./pending";
-import { REPORT_FOLD, codeStamp, formatDirectLine, messageRow } from "./screen";
+import { codeStamp, formatDirectLine, messageRow } from "./screen";
 import { stripAnsi, visibleWidth } from "./tui";
 
 let dir: string;
@@ -89,27 +89,17 @@ test("汇报卡片正文按 Markdown 排版：星号和反引号不再裸露，�
 	expect(plain[first + 1]).toMatch(/^│ {3}很长/);
 });
 
-test("汇报卡片折叠：只显示前 5 行正文，底边写还有几行、展开键和短路径；展开后底边写明结束的是哪份汇报", () => {
+test("汇报卡片不跟 omp 的 Ctrl+O（展开工具输出）走：expanded 真假画出的完全一样，整段结论都在，底边只有短路径、不提 Ctrl+O", () => {
 	const folded = messageRow(card(LONG)).render(80).map(stripAnsi);
 	const open = messageRow(card(LONG), { expanded: true }).render(80).map(stripAnsi);
-	const bodyRows = open.length - 4; // 顶边、标题、分隔线、底边以外
-	expect(folded.length).toBe(4 + REPORT_FOLD);
-	expect(folded.at(-1)).toContain(`▸ 还有 ${bodyRows - REPORT_FOLD} 行 · 按 Ctrl+O 展开 · lines/PROJ-1/reports/T1.md`);
-	expect(folded.join("\n")).not.toContain("仅在核验完成后发布");
-	expect(open.join("\n")).toContain("仅在核验完成后发布");
-	expect(open.at(-1)).toContain("汇报结束 · PROJ-1 / T1 · 按 Ctrl+O 折叠 · lines/PROJ-1/reports/T1.md");
+	expect(folded).toEqual(open);
+	expect(folded.join("\n")).toContain("仅在核验完成后发布");
+	expect(folded.join("\n")).not.toContain("Ctrl+O");
+	expect(folded.at(-1)).toMatch(/^╰─ lines\/PROJ-1\/reports\/T1\.md ─+╯$/);
 	// 窄屏放不下整条路径：截开头、留文件名
-	const narrow = messageRow(card(LONG)).render(52).map(stripAnsi).at(-1)!;
-	expect(narrow).toContain("Ctrl+O 展开");
-	expect(narrow).toMatch(/…\S*T1\.md/);
-	// 短汇报不折：底边只有路径；只多出一行也不折
+	expect(messageRow(card(LONG)).render(30).map(stripAnsi).at(-1)!).toMatch(/…\S*T1\.md/);
 	const short = messageRow(card(["一句结论"])).render(80).map(stripAnsi);
 	expect(short.length).toBe(5);
-	expect(short.at(-1)).toMatch(/^╰─ lines\/PROJ-1\/reports\/T1\.md ─+╯$/);
-	expect(short.join("\n")).not.toContain("Ctrl+O");
-	const six = messageRow(card(Array.from({ length: REPORT_FOLD + 1 }, (_, i) => `第 ${i + 1} 行`))).render(80).map(stripAnsi);
-	expect(six.length).toBe(4 + REPORT_FOLD + 1);
-	expect(six.join("\n")).not.toContain("还有");
 });
 
 test("汇报卡片：改过再送达的标已更新并换警示色边框；没有结论段时不画分隔线；升级前送进会话的旧写法照样画成卡片", () => {
@@ -130,15 +120,13 @@ test("汇报卡片：改过再送达的标已更新并换警示色边框；没�
 	expect(old.every(l => visibleWidth(l) === 60)).toBe(true);
 });
 
-test("长中文结论按分屏宽度折行，折叠限高并明确标出展开入口；首行没按卡片格式写时从给模型的那一行取任务名", () => {
+test("长中文结论按分屏宽度折行、整段画出；首行没按卡片格式写时从给模型的那一行取任务名", () => {
 	const end = "仅在核验完成后发布";
 	const message = { customType: "dispatch-desk-report", content: `汇报 · 试运行\n${"这是必须读完的条件。".repeat(20)}${end}\n[REPORT · task A] Model-only` };
 	const brief = messageRow(message).render(52);
-	expect(brief.length).toBe(4 + REPORT_FOLD);
 	expect(stripAnsi(brief[0])).toContain("╭─ 汇报 · A ─");
-	expect(stripAnsi(brief.at(-1)!)).toContain("Ctrl+O 展开");
 	expect(brief.every(l => visibleWidth(l) === 52)).toBe(true);
-	const shown = messageRow(message, { expanded: true }).render(52).map(stripAnsi).join("").replace(/[ │]/g, "");
+	const shown = brief.map(stripAnsi).join("").replace(/[ │]/g, "");
 	expect(shown).toContain(end);
 	expect(shown).not.toContain("Model-only");
 	// 极窄时退成不带框的几行，照样不超宽

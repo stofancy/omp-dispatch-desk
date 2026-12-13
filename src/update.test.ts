@@ -361,7 +361,7 @@ toolTest("编号决定走原生定向投递，问题关闭后重复输入不会�
 	await open({});
 	const sends = [];
 	const live = {
-		getSessionFile: () => "main.jsonl",
+		sessionFile: "main.jsonl",
 		getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
 	};
@@ -421,7 +421,7 @@ toolTest("异步投递挂起期间：ask_close 与 delivery(pending) 已同步�
 	let release;
 	const inFlight = new Promise(r => { release = r; });
 	const live = {
-		getSessionFile: () => "main.jsonl",
+		sessionFile: "main.jsonl",
 		getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({ execute: async () => inFlight }),
 	};
@@ -538,7 +538,7 @@ toolTest("面板端到端：汇报文件未改、仅将提问从 A 迁移到 B �
 	});
 	const sends = [];
 	const live = {
-		getSessionFile: () => "main.jsonl",
+		sessionFile: "main.jsonl",
 		getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
 	};
@@ -606,7 +606,7 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 	let failNext = true;
 	const sends = [];
 	const live = {
-		getSessionFile: () => "main.jsonl",
+		sessionFile: "main.jsonl",
 		getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({
 			execute: async (_id, p) => {
@@ -795,7 +795,7 @@ toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台�
 	const notices = [];
 	let nextSendUserError = null;
 	const live = {
-		getSessionFile: () => "main.jsonl",
+		sessionFile: "main.jsonl",
 		getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
 	};
@@ -932,4 +932,27 @@ toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台�
 	await hostCommands.get("批示").handler("", ctx);
 	assert.equal(readTable().releases.has(okN), true, "面板明确选放行照常写 release_hash");
 	assert.equal(readTable().classReleases.size, 0, "单次放行不扩大为整类放行");
+`);
+
+toolTest("负责 agent 有作业但会话没打开：omp 回执「not started yet」只是进了内存队列，决定保持待核对，不记已送达", `
+	await create();
+	await open({});
+	const notes = [];
+	ctx.ui = { notify: (m, level) => notes.push([m, level]) };
+	const live = {
+		sessionFile: "main.jsonl",
+		getEnabledToolNames: () => ["write"],
+		getToolByName: () => ({ execute: async () => ({ content: [{ type: "text", text: "Queued for A (not started yet; delivered when it starts)." }] }) }),
+	};
+	install({
+		zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool() {}, getSessionName: () => "调度",
+		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/A.jsonl" } }) } },
+	});
+	await on.get("session_start")({}, ctx);
+	const n = [...readTable().asks.keys()][0];
+	await on.get("input")({ text: n + " 做" }, ctx);
+	const list = readTable().undelivered.get("A") ?? [];
+	assert.deepEqual(list.map(u => [u.key, u.status]), [["#" + n, "pending"]]);
+	assert.ok(notes.some(([m, level]) => level === "warning" && m.includes("已排队，待 A 启动后送达")), JSON.stringify(notes));
+	assert.ok(!notes.some(([m]) => m.includes("已送达")));
 `);

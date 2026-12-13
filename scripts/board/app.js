@@ -172,7 +172,7 @@ const shipRow = t => {
   const m = tc?.byModel?.[0]?.model;
   return `<div class="srow" data-go="${enc(t.name)}" tabindex="0"><span><span class="nm">${esc(labelOf(t))}</span>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</span>
   <span>${t.outputs.length ? t.outputs.map(o => `<div class="out"><span class="k">${esc(o.kind)}</span>${outLink(o)}</div>`).join("") : `<span class="miss">${noOutput(t)}</span>`}</span>
-  <span class="meta">${esc(t.status)} · ${hm(t.closedAt ?? t.updated).slice(6)}${tc?.total.calls ? ` · <b class="cost-inline">${m ? `${esc(shortModel(m))} ` : ""}${fmtUsd(tc.total.usd)}</b>` : ""}<br>${[rounds(t.rounds), t.reopens && `重开过 ${t.reopens} 次`, `过程产物 ${t.proc.length}`].filter(Boolean).join(" · ")}</span></div>`;
+  <span class="meta">${esc(t.status)} · ${hm(t.closedAt ?? t.updated).slice(6)}${tc?.total.calls ? ` · <b class="cost-inline">${m ? `${esc(shortModel(m))} ` : ""}${fmtUsd(tc.total.usd)}</b>` : ""}<br>${[t.reopens && `重开过 ${t.reopens} 次`, `过程产物 ${t.proc.length}`].filter(Boolean).join(" · ")}</span></div>`;
 };
 
 const FLT = { you: "等你的事", blocked: "有事项卡住的任务", chase: "催办到期的任务", us: "在做的任务", them: "等别人的任务", none: "没人推的任务", today: "今天交付的任务" };
@@ -394,7 +394,7 @@ function pageTask(name, tab) {
     const ic = itemCostOf(t.name, i.id);
     const icStr = ic?.calls ? ` · ${ic.topModel ? `${esc(shortModel(ic.topModel))} ` : ""}${fmtUsd(ic.usd)}` : "";
     return `<div class="irow${isOpen(i) ? "" : " shut"}${sel === keyOf(t.name, i.id) ? " sel" : ""}" data-item="${enc(t.name)}/${enc(i.id)}" tabindex="0">${g(i.kind)}<span class="id">${esc(i.id)}</span><span>${esc(i.title)}${i.next && isOpen(i) ? `<span class="nx">${esc(i.next)}</span>` : ""}</span>
-    <span class="s">${L[i.kind]}${i.kind === "waiting" && i.waitingOn ? ` · ${esc(cut(i.waitingOn, 12))}` : ""}${i.chase && isOpen(i) ? ` · ${due(i) ? "催办已到" : i.chase.slice(5) + " 催"}` : ""}${i.rounds[0] ? ` · ${rounds(i.rounds)}` : ""}${i.pr ? " · PR" : ""}${icStr}</span></div>`;
+    <span class="s">${L[i.kind]}${i.kind === "waiting" && i.waitingOn ? ` · ${esc(cut(i.waitingOn, 12))}` : ""}${i.chase && isOpen(i) ? ` · ${due(i) ? "催办已到" : i.chase.slice(5) + " 催"}` : ""}${i.pr ? " · PR" : ""}${icStr}</span></div>`;
   };
   const tabs = [["items", "事项", t.items.length], ["map", "进度图", ""], ["asks", "提问", t.askLog.length], ["proc", "过程产物", t.proc.length], ["watch", "外部输入", t.watch.length], ["cost", "开销", ""], ["info", "背景与审查", ""], ["log", "时间线", t.timeline.length]];
   let body;
@@ -465,7 +465,7 @@ function drawer() {
   if (!i) { setMarkup(el, ""); return; }
   const asks = t.askLog.filter(a => a.item === i.id);
   const hist = t.history[i.id] ?? [];
-  const kv = [["任务", `<a class="lk" href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${t.closed ? " · 已完成" : ""}`], i.waitingOn && ["等谁", esc(i.waitingOn)], i.chase && ["催办", `${esc(i.chase)}${due(i) ? " · 已到" : ""}`], i.pr && ["PR", link(i.pr)], ["更新", `${hm(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`], i.review && ["审查", `${i.review.verdict === "pass" ? "通过" : "不通过"} · ${esc(i.review.by)}${i.rounds[0] > 1 ? ` · ${rounds(i.rounds)}` : ""}`]].filter(Boolean);
+  const kv = [["任务", `<a class="lk" href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${t.closed ? " · 已完成" : ""}`], i.waitingOn && ["等谁", esc(i.waitingOn)], i.chase && ["催办", `${esc(i.chase)}${due(i) ? " · 已到" : ""}`], i.pr && ["PR", link(i.pr)], ["更新", `${hm(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`]].filter(Boolean);
   const ic = itemCostOf(t.name, i.id);
   if (ic?.calls) {
     kv.push(["开销", `${costChip({ model: ic.topModel, tokens: ic.tokens, usd: ic.usd, genSec: ic.genSec, href: taskHref(t.name, "cost") })}`]);

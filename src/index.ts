@@ -172,16 +172,18 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 
 	const jobs = (ctx: Ctx): Job[] => ctx.getAsyncJobSnapshot?.()?.running ?? [];
 
+	// 注册表里在跑的子代理：被 write agent:// 叫醒的那些不是后台作业，不在 jobs(ctx) 里
+	const runningAgents = (): string[] => {
+		const refs: Array<{ id: string; kind?: string; status?: string }> = pi.pi?.AgentRegistry?.global().list?.() ?? [];
+		return refs.filter(r => r.kind === "sub" && r.status === "running").map(r => r.id);
+	};
 	const screen = createScreen({
 		on: () => isOn(session),
 		session: () => session,
 		sessionDir: () => ui?.sessionManager?.getSessionFile?.()?.replace(/\.jsonl$/, ""),
 		userTurn: () => userTurn,
 		send: message => pi.sendMessage(message, { deliverAs: "nextTurn", triggerTurn: true }),
-		runningAgents: () => {
-			const refs: Array<{ id: string; kind?: string; status?: string }> = pi.pi?.AgentRegistry?.global().list?.() ?? [];
-			return refs.filter(r => r.kind === "sub" && r.status === "running").map(r => r.id);
-		},
+		runningAgents,
 	});
 	// 回复上方的标头：omp 画每块回复文字时来问。旧版本的 omp 没有这个接口就不画
 	const draw = pi as unknown as { registerAssistantTextRenderer?(fn: typeof screen.render): void; registerMessageRenderer?(type: string, fn: typeof messageRow): void; pi?: { settings?: unknown } };
@@ -286,7 +288,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		const parts = [`📋 没关的任务 ${open}`, `等你 ${you.n}`];
 		if (blocked.length) parts.push(`卡住 ${blocked.length}`);
 		if (balls.none.length) parts.push(`没人推 ${balls.none.length}`);
-		parts.push(`在跑的 agent ${jobs(ctx).length}`, `新消息 ${inboxSinceInput}`);
+		parts.push(`在跑的 agent ${new Set([...jobs(ctx).map(j => j.agentId ?? j.id), ...runningAgents()]).size}`, `新消息 ${inboxSinceInput}`);
 		if (urgentSinceInput) parts.push(`其中私信/@你 ${urgentSinceInput}`); // 都是你上次发话以来到的，发话后清零
 		const quiet = droppedSince(l.lastInput);
 		if (quiet) parts.push(`拦下无关 ${quiet}`);

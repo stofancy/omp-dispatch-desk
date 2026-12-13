@@ -293,3 +293,20 @@ test("要你定块和提问字段拒绝指向正文，允许自带说明的术�
 	const ok = parseBlock("要你定：S3 对象存储继续使用现有桶吗\n- 做 → 修掉掉档\n- 不做 → 留着\n推荐：做（影响大）\n");
 	expect("error" in ok).toBe(false);
 });
+
+test("场景五：同一汇报只补证据或附件，结论段没变，不再上屏；结论段变了才再报", () => {
+	const dir = mkdtempSync(join(tmpdir(), "notice-gist-"));
+	try {
+		const file = join(dir, "r.md");
+		writeFileSync(file, "# 汇报\n\n结论：四个缺陷都修好了。\n\n## 证据\n- 测试 394 pass\n");
+		const reg = [ev(0, "notice", "A", { key: "start" }), ev(1, "task", "A", { agent: "OwnerA", done_when: "x" }), ev(2, "item", "A", { id: "T1", title: "结论", report: file })];
+		const n1 = dueNotices(foldEvents(reg))[0];
+		const shown = [...reg, ev(3, "notice", "A", { key: n1.key, hash: n1.hash })];
+		writeFileSync(file, "# 汇报\n\n结论：四个缺陷都修好了。\n\n## 证据\n- 测试 394 pass\n- 评审回复已发出\n");
+		expect(dueNotices(foldEvents([...shown, ev(4, "item", "A", { id: "T1", report: file })]))).toEqual([]);
+		writeFileSync(file, "# 汇报\n\n结论：四个缺陷都修好了，PR 已合并。\n\n## 证据\n");
+		expect(dueNotices(foldEvents(shown)).map(n => n.updated)).toEqual([true]);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});

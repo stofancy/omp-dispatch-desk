@@ -20,7 +20,7 @@ import { basename, dirname, join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { holdHandback, lastStep, releaseHandback } from "./agents";
 import { bindTask, boundTask, clearDirectHeartbeat, directSessionOf, touchDirectHeartbeat, unbindTask } from "./binding";
-import { stats } from "./derive";
+import { stats, waitsOnOperator } from "./derive";
 import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, projectProfile, pushFeishuAsk, replyFeishu, rememberOwnerChat, runLark } from "./feishu";
 import { HARNESSES, startHarness, type HarnessHost } from "./harness-workers";
 import { handbackKind, turnTasks } from "./heads";
@@ -30,13 +30,13 @@ import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
-import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, logError, isFinished, openTasks, readTable, squash, stateOf, takeover, taskOfAgent, today, withTableLock, writeAtomic } from "./table";
+import { type Ask, type AskOption, type Ev, GENERAL, askItems, taskAsks, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, logError, isFinished, openTasks, readTable, squash, stateOf, takeover, taskOfAgent, today, withTableLock, writeAtomic } from "./table";
 import { type Tier, due, isDmPlace, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, fileInbox, handoff, renderViews, since, snapshot, taskCard } from "./views";
 import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, defaultButton, mouseAction, reportChanged, keyAction, keyLabel, paintPanel, reportLines } from "./panel";
 import { stripAnsi } from "./tui";
-import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, decidedError, dueNotices, readReport, waitsOnOperator, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
+import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, questionSimilarity, SAME_QUESTION, decidedError, dueNotices, readReport, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
 import { BRIEF_HINT, briefMissing, briefsOf } from "./brief";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
@@ -1146,7 +1146,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const l = readTable();
 			const owned = id && !id.includes(".") ? taskOfAgent(l, id) : undefined;
 			if (owned) {
-				text += `<dispatch-desk-owner-rules>\n${renderRules(PROMPTS.owner, settings())}</dispatch-desk-owner-rules>\n${writingRules()}${taskCard(owned, l)}`;
+				const extra = read(USER_RULES); // 用户的补充规则（含何时请示）负责 agent 也要守
+				text += `<dispatch-desk-owner-rules>\n${renderRules(PROMPTS.owner, settings())}</dispatch-desk-owner-rules>\n${extra ? `<dispatch-desk-user-rules>\n${extra}</dispatch-desk-user-rules>\n` : ""}${writingRules()}${taskCard(owned, l)}`;
 				// 新派来接手有历史的任务（原会话没了，同名或带 -N 后缀）：补上交接包，直到它第一次记任务表（带后缀的登记名同时改成它）
 				if (readFresh(ctx).includes(id) || (owned.agent && owned.agent !== id)) text += `\n${handoff(owned, l, id)}`;
 			}
@@ -1529,20 +1530,25 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const { error, ...fix } = checkItemState(p, l.items.get(line)?.get(p.id));
 			if (error) throw new Error(error);
 			const was = l.items.get(line)?.get(p.id);
-			if (stateOf(fix.status ?? p.status ?? was?.status ?? "", fix.state ?? p.state ?? (p.status === undefined ? was?.state : undefined)) === "等你") {
+			let blockInfo: Record<string, unknown> = {};
+			// 只改进度、证据、下一步（没给状态也没换汇报）：不重新校验块，事项还等着原来那个块
+			const touchesWait = p.state !== undefined || p.status !== undefined || p.report !== undefined;
+			if (touchesWait && stateOf(fix.status ?? p.status ?? was?.status ?? "", fix.state ?? p.state ?? (p.status === undefined ? was?.state : undefined)) === "等你") {
 				// 等你 = 要用户定或动手：汇报文件开头要有「要你定」或「要你做」块，卡片只显示块里的问题
 				const report = p.report ?? was?.report;
 				const { block, error: bad } = blockOf(report);
 				if (!block) throw new Error(`state 等你 needs a report file whose head says what the operator must decide or do: ${bad}.\n${BLOCK_FORMAT}`);
 				const again = block.kind === "decide" ? decidedError(l, block) : undefined;
 				if (again) throw new Error(again);
+				// 记下这次等的是哪个块：用户答掉以后只有换了新块才重新等你。调度模式下的「要你定」只经主会话登记的编号提问拍板，事项本身不出卡
+				blockInfo = { block_hash: block.hash, ...(block.where ? { block_where: block.where } : {}), ...(block.kind === "decide" && !directTask(ctx) ? { via_ask: true } : {}) };
 			}
 			if (p.after_add?.length) {
 				const error = afterError(l, line, p.id, p.after_add);
 				if (error) throw new Error(error);
 			}
 			const { task: _task, ...fields } = p;
-			record({ sid: s, kind: "item", line, ...fields, ...fix, by: byOf(ctx, line) }, ctx);
+			record({ sid: s, kind: "item", line, ...fields, ...fix, ...blockInfo, by: byOf(ctx, line) }, ctx);
 			const updated = readTable();
 			const afterItem = updated.items.get(line)?.get(p.id);
 			const hints = [
@@ -1568,13 +1574,28 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		for (const [n, x] of before.sends) if (before.asks.has(n) && x.send.path === path && x.send.hash === draft.hash) return { content: [{ type: "text", text: `already in the outbox as ${n}` }] };
 		const n = before.lastAsk + 1;
 		const send = { to: p.to!.trim(), as: p.as!.trim(), path: path as string, hash: draft.hash, ...(p.class?.trim() ? { class: p.class.trim() } : {}) };
+		// 同一份终稿改了稿、旧版还没放行：旧版撤下，只留当前这一版的卡
+		const replaced: number[] = [];
+		for (const [old, x] of before.sends) if (before.asks.has(old) && x.send.path === path && !before.releases.has(old)) {
+			record({ sid: s, kind: "ask_close", line: before.asks.get(old)!.line, n: old, outcome: `终稿改稿，换成 ${n}`, by: "model" }, ctx);
+			replaced.push(old);
+		}
+		const note = replaced.length ? ` Replaced unreleased earlier version ${replaced.join(", ")}.` : "";
+		// 用户整类放行过这一类、发给同一处、以同一身份：不出卡，直接按这一版放行
+		const cls = send.class ? before.classReleases.get(`${line}\0${send.class}`) : undefined;
+		if (cls && cls.to === send.to && cls.as === send.as) {
+			record({ sid: s, kind: "ask", line, n, text: p.text?.trim() || `发给 ${send.to}（以 ${send.as} 的名义）`, report: send.path, send, ...(item ? { item } : {}) }, ctx);
+			record({ sid: s, kind: "decision", line, date: today(), text: `发给 ${send.to}（整类放行「${send.class}」）→ 放行`, n, release_hash: send.hash, by: "class" });
+			record({ sid: s, kind: "ask_close", line, n, outcome: "整类放行", by: "model" });
+			return { content: [{ type: "text", text: `outbox number ${n}, released by the operator's standing release of class 「${send.class}」 (${cls.at.slice(0, 10)}); send this exact draft, no card was shown.${note}` }] };
+		}
 		const options = [
 			{ option: "放行", consequence: "按这一版终稿发出；终稿再改要重新放行" },
 			...(send.class ? [{ option: "整类放行", consequence: `以后「${send.class}」这一类不再逐条等你放行` }] : []),
 			{ option: "不发", consequence: "不发，负责 agent 按你的话改或作罢" },
 		];
 		record({ sid: s, kind: "ask", line, n, text: p.text?.trim() || `发给 ${send.to}（以 ${send.as} 的名义）`, options, recommend: "放行", why: "终稿全文在卡片里", report: send.path, send, ...(item ? { item } : {}) }, ctx);
-		return { content: [{ type: "text", text: `outbox number ${n}. Do not send until the operator releases ${n}; the program records the release against this exact draft (any edit needs a new release).` }] };
+		return { content: [{ type: "text", text: `outbox number ${n}. Do not send until the operator releases ${n}; the program records the release against this exact draft (any edit needs a new release).${note}` }] };
 	};
 
 	const askTool = {
@@ -1631,10 +1652,18 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!p.text) throw new Error("text is required");
 			if (p.action === "open") {
 				const question = p.text;
-				const n = withTableLock(() => {
+				const n = withTableLock((): number | string => {
 					const current = readTable();
 					checkTarget(current);
 					if (!p.checked?.trim()) throw new Error(`checked is required: say where you looked for an existing answer and what you found.\n${decidedFor(current, line, 0)}`);
+					// 登记前查重（登记了就会出卡、推飞书）：同一任务已有同一份汇报的提问开着，是同一个决定，返回那个编号，事项挂上去，不新建。
+					// 措辞相似不算同一个决定（「合并 #52 吗」和「合并 #53 吗」），只在登记后给提示
+					const reportOf = p.report?.trim();
+					const same = reportOf ? taskAsks(current, line).find(a => !a.send && a.report === reportOf) : undefined;
+					if (same) {
+						if (item && !askItems(same).includes(item)) record({ sid: s, kind: "ask_link", line, n: same.n, item }, ctx);
+						return `question ${same.n} is already open for this (「${same.text}」)${item ? `; ${item} now points to it` : ""}. Ask with number ${same.n}; no new card was made.`;
+					}
 					const n = current.lastAsk + 1;
 					// 给了现成汇报就校验开头的「要你定」块；只给字段时，写成 lines/<任务>/asks/<编号>.md
 					let report = p.report?.trim();
@@ -1651,14 +1680,20 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					record({ sid: s, kind: "ask", line, n, text: block.question, checked: p.checked, background: p.background?.trim(), options: block.options, recommend: block.recommend, why: block.why, report, ...(item ? { item } : {}) }, ctx);
 					return n;
 				});
-				const decided = decidedFor(readTable(), line, n);
+				if (typeof n === "string") return { content: [{ type: "text", text: n }] };
+				const after = readTable();
+				// 和刚定过的事说的是同一件：明确警告（不拒收，事实变了确实要重问）。投递失败的决定按原答复补交，不重问
+				const settled = after.decisions.filter(d => d.line === line).reverse().find(d => questionSimilarity(String(d.text).split(" → ")[0], after.asks.get(n)?.text ?? question) >= SAME_QUESTION);
+				const similar = taskAsks(after, line).find(a => a.n !== n && !a.send && questionSimilarity(a.text, after.asks.get(n)?.text ?? question) >= SAME_QUESTION);
+				const warn = (similar ? `\nWARNING: question ${similar.n} (「${similar.text}」) is still open and reads alike. If it is the same decision, close ${n} and point the item at ${similar.n} by registering with the same report; if it is a different decision, keep both.` : "") + (settled ? `\nWARNING: this looks like a question the operator already decided on ${String(settled.date ?? settled.ts.slice(0, 10))}: ${String(settled.text).slice(-200)}. If nothing new makes that decision no longer apply, close ${n} now (action=close) and act on it; an undelivered decision is delivered again, never re-asked.` : "");
+				const decided = decidedFor(after, line, n);
 				let hint = "";
 				if (!item) for (const i of items?.values() ?? []) {
 					if (isDone(i.status)) continue;
 					hint = `\nIf this question is about an item, use tasktable_ask action=move n=${n} item=<item id> so the board counts the question and item as one.`;
 					break;
 				}
-				return { content: [{ type: "text", text: `question number ${n}${decided ? `\n${decided}\nIf one of these already answers it, close ${n} now (action=close) instead of asking.` : ""}${hint}` }] };
+				return { content: [{ type: "text", text: `question number ${n}${warn}${decided ? `\n${decided}\nIf one of these already answers it, close ${n} now (action=close) instead of asking.` : ""}${hint}` }] };
 			}
 			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }), ...(ask ? decisionVersion(ask, p.text) : {}) }, ctx);
 			if (ask) record({ sid: s, kind: "ask_close", line, n: ask.n, outcome: p.text, by: "operator" });

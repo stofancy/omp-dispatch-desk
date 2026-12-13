@@ -4,7 +4,7 @@ import { foldEvents } from "./table";
 
 const fixture = (...events: [kind: string, line: string, fields?: Record<string, unknown>][]) => foldEvents(events.map(([kind, line, fields], n) => JSON.stringify({ ts: new Date(Date.UTC(2026, 11, 3, 12, 0, n)).toISOString(), sid: "s", kind, line, ...fields })));
 
-test("等你的事项：未答提问代算；用户答后要等事项再更新；撤回不代算", () => {
+test("等你的事项：未答提问代算；用户答掉后只改进度不重开；撤回不代算", () => {
 	const l = fixture(
 		["task", "A", { status: "完成" }],
 		["item", "A", { id: "T1", state: "等你" }], ["ask", "A", { n: 1, item: "T1" }],
@@ -13,7 +13,7 @@ test("等你的事项：未答提问代算；用户答后要等事项再更新�
 		["item", "A", { id: "T4", state: "等你" }], ["ask", "A", { n: 4, item: "T4" }], ["ask_close", "A", { n: 4, by: "model" }],
 	);
 	const m = mineOf(l, "A");
-	expect([m.n, m.asks.map(a => a.n), m.items.map(i => i.id)]).toEqual([3, [1], ["T3", "T4"]]);
+	expect([m.n, m.asks.map(a => a.n), m.items.map(i => i.id)]).toEqual([2, [1], ["T4"]]);
 });
 
 test("分组按最早的事项或提问排；只有提问的日常也算没关", () => {

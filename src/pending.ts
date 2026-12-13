@@ -6,7 +6,9 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { HOME } from "./paths";
-import { type Ask, type AskOption, type Item, type Send, type Table, isDone, stateOf, writeAtomic } from "./table";
+import { waitsOnOperator } from "./derive";
+import { readPrStatus } from "./prs";
+import { type Ask, type AskOption, type Send, type Table, askItems, writeAtomic } from "./table";
 
 export interface Block {
 	kind: "decide" | "do";
@@ -132,6 +134,23 @@ export function writeAskFile(path: string, p: { text: string; background?: strin
 	writeAtomic(reportPath(path), lines.join("\n"));
 }
 
+// 两个提问说的是不是同一件事：去掉空白和标点后按相邻两字重合度算（中文没有分词，两字片段足够区分）。
+// 阈值按 12-13 的真实重复问题定：「先切到修复分支吗」和「先改用修复分支的插件吗」0.75；不同的事在 0.5 以下
+export const SAME_QUESTION = 0.7;
+const grams = (s: string) => {
+	const t = s.replace(/[\s\p{P}\p{S}]/gu, "").toLowerCase();
+	const g = new Set<string>();
+	for (let i = 0; i + 1 < t.length; i++) g.add(t.slice(i, i + 2));
+	return g;
+};
+export function questionSimilarity(a: string, b: string): number {
+	const x = grams(a), y = grams(b);
+	if (!x.size || !y.size) return 0;
+	let n = 0;
+	for (const g of x) if (y.has(g)) n++;
+	return n / Math.min(x.size, y.size);
+}
+
 // 已拍板的那一版：拍过的块再登记成要用户定，拒收
 export function decidedError(l: Table, block: Block): string | undefined {
 	const d = l.decidedBlocks.get(block.hash);
@@ -158,7 +177,7 @@ export function decisionVersion(ask: Ask, answer: string, verified?: VerifiedVer
 	if (opts?.allowRelease !== false && ask.send && (word === "放行" || word === "发" || (word === "整类放行" && ask.send.class))) {
 		// 放行绑登记时的终稿哈希，不重读磁盘：登记后文件被改成别的稿，releaseState 会读出「放行后终稿改过」，不会给没看过的那版盖章
 		out.release_hash = ask.send.hash;
-		if (word === "整类放行" && ask.send.class) Object.assign(out, { release_class: ask.send.class, release_to: ask.send.to });
+		if (word === "整类放行" && ask.send.class) Object.assign(out, { release_class: ask.send.class, release_to: ask.send.to, release_as: ask.send.as });
 	}
 	return out;
 }
@@ -287,11 +306,14 @@ export function dueNotices(l: Table): Notice[] {
 		if (!path || !at || at < from) return;
 		const key = `report:${task}/${item ?? ""}`;
 		const full = reportPath(path);
-		const fileHash = readReport(path)?.hash ?? "";
+		// 用户屏幕上看到的是结论段：版本按结论段算，只补证据、附件不再上屏。升级前按全文哈希记的照样算送达过
+		const gist = conclusionOf(path);
+		const raw = readReport(path)?.hash ?? "";
+		const fileHash = gist.length ? sha(gist.join("\n")) : raw;
 		const hash = versionOf(full, fileHash);
 		const scopeHash = taskVersion(task, full, fileHash);
 		const prev = l.notified.get(key);
-		if (matchesNotified(prev, path, full, fileHash) || delivered.has(scopeHash)) return;
+		if (matchesNotified(prev, path, full, fileHash) || matchesNotified(prev, path, full, raw) || delivered.has(scopeHash)) return;
 		delivered.add(scopeHash);
 		// 这个任务或事项名下送达过别的版本、这次内容确实变了：卡片上标「已更新」
 		const before = prev ? deliveredVersion(prev) : undefined;
@@ -301,7 +323,6 @@ export function dueNotices(l: Table): Notice[] {
 		const short = shortReportPath(path);
 		const row = reportHead({ what, title, ...(source ? { source } : {}), updated, path: short });
 		const model = `[REPORT · task ${what}] Posted by the program straight to the operator's screen: the conclusion paragraph of ${full}, verbatim${updated ? " (revised version of a report the operator has already seen)" : ""}. Context only, no reply needed.`;
-		const gist = conclusionOf(path);
 		out.push({ key, hash, row: gist.length ? `${row}\n${gist.map(g => `  ${g}`).join("\n")}` : row, model, ...(updated ? { updated } : {}), ...(source ? { source } : {}), path: short });
 	};
 	const who = (by: string | undefined) => (by === "main" ? "主会话" : (by ?? ""));
@@ -358,7 +379,7 @@ export function pendingList(l: Table): Pending[] {
 	const asks: Pending[] = [];
 	const linked = new Set<string>();
 	for (const a of [...l.asks.values()].sort((x, y) => x.n - y.n)) {
-		if (a.item) linked.add(`${a.line}/${a.item}`);
+		for (const id of askItems(a)) linked.add(`${a.line}/${id}`);
 		const base = {
 			key: `#${a.n}`,
 			kind: a.send ? ("send" as const) : ("decide" as const),
@@ -385,9 +406,10 @@ export function pendingList(l: Table): Pending[] {
 		} else asks.push(fromBlock(l, base, a.text));
 	}
 	const items: Pending[] = [];
+	const prs = readPrStatus();
 	for (const [task, byTask] of l.items) {
 		for (const i of byTask.values()) {
-			if (linked.has(`${task}/${i.id}`) || !waitsOnOperator(l, i)) continue;
+			if (linked.has(`${task}/${i.id}`) || !waitsOnOperator(l, i, prs)) continue;
 			const p = fromBlock(l, { key: `${task}/${i.id}`, kind: "do", task, item: i.id, ...(i.report ? { path: i.report } : {}), opened: i.updated }, i.title);
 			items.push(p.options.length ? { ...p, kind: "decide" } : p); // 事项汇报里是「要你定」块：在面板里直接拍板
 		}
@@ -399,10 +421,4 @@ export function pendingList(l: Table): Pending[] {
 	return [...groups.values()].sort((a, b) => earliest(a) - earliest(b)).flat();
 }
 
-// 记成「等你」、还没被用户答掉的事项（答掉以后要事项自己再更新一次才算重新等你）
-export function waitsOnOperator(l: Table, i: Item): boolean {
-	if (isDone(i.status) || stateOf(i.status, i.state) !== "等你") return false;
-	const answered = l.answered.get(`${i.line}/${i.id}`);
-	return !answered || Date.parse(answered) <= Date.parse(i.updated);
-}
 

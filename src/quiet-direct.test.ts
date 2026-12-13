@@ -831,7 +831,7 @@ test("直连与调度进程并发提问、放行、申请监听和记纠正，�
 			writeFileSync(join(ready, sid), "");
 			while (readdirSync(ready).length < ${workers}) await Bun.sleep(5);
 			for (let i = 0; i < ${rounds}; i++) {
-				await open({ task: "A" });
+				await open({ task: "A", text: "问题" + crypto.randomUUID() }); // 每轮问的是不同的事：同一个问题已开着会返回原编号，不新建
 				const draft = join(HOME, sid + "-" + i + ".md");
 				writeFileSync(draft, "发版通知");
 				await run("ask", { action: "send", task: "A", report: draft, to: "#releases", as: "机器人" });

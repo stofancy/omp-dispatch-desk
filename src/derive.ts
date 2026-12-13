@@ -1,5 +1,5 @@
-import { type PrStatus, prLabel, taskPrs } from "./prs";
-import { type Ask, type Item, type State, type Table, type Task, GENERAL, TIDY_KINDS, blankTask, isDone, itemRef, localDay, isFinished, openTasks, stateOf, taskAsks, tidyItems } from "./table";
+import { type PrStatus, isFinal, prLabel, prRefs, readPrStatus, taskPrs } from "./prs";
+import { type Ask, type Item, type State, type Table, type Task, GENERAL, askItems, TIDY_KINDS, blankTask, isDone, itemRef, localDay, isFinished, openTasks, stateOf, taskAsks, tidyItems } from "./table";
 
 // 认不出的旧写法按字面粗分，分不出的算进行中，账面仍会提醒整理。
 export type Kind = "you" | "blocked" | "waiting" | "active" | "parked" | "done" | "cancelled" | "notours";
@@ -18,17 +18,23 @@ export function kindOf(status: string, state?: string): Kind {
 	return "active";
 }
 const itemKind = (i: Item) => kindOf(i.status, i.state);
-function soloYou(l: Table, i: Item): boolean {
-	if (itemKind(i) !== "you") return false;
-	const answered = l.answered.get(`${i.line}/${i.id}`);
-	return !answered || Date.parse(answered) <= Date.parse(i.updated);
+// 事项还要用户亲自定或动手（批示台、常驻区和看板计数共用这一个判断）：
+// - 用户答掉以后，进度、证据、下一步的更新都不重开；只有汇报开头换了新块（新问题、新动手项）才重新等你
+// - 调度模式下的「要你定」只经编号提问拍板，事项本身不出卡
+// - 「要你做」指向的 PR 都已合并或关闭：外部状态已满足，不再等用户
+export function waitsOnOperator(l: Table, i: Item, prs: Map<string, PrStatus> = readPrStatus()): boolean {
+	if (itemKind(i) !== "you" || i.viaAsk) return false;
+	const key = `${i.line}/${i.id}`;
+	if (l.answered.has(key) && l.answered.get(key) === (i.blockHash ?? "")) return false;
+	const refs = prRefs([i.pr, i.blockWhere].filter(Boolean).join(" "));
+	return !(refs.length && refs.every(r => isFinal(prs.get(r.key))));
 }
 
-export function mineOf(l: Table, task: string): { asks: Ask[]; items: Item[]; n: number } {
+export function mineOf(l: Table, task: string, prs: Map<string, PrStatus> = readPrStatus()): { asks: Ask[]; items: Item[]; n: number } {
 	const asks = taskAsks(l, task);
-	const linked = new Set(asks.map(a => a.item));
+	const linked = new Set(asks.flatMap(askItems));
 	const items: Item[] = [];
-	for (const i of l.items.get(task)?.values() ?? []) if (!linked.has(i.id) && soloYou(l, i)) items.push(i);
+	for (const i of l.items.get(task)?.values() ?? []) if (!linked.has(i.id) && waitsOnOperator(l, i, prs)) items.push(i);
 	return { asks, items, n: asks.length + items.length };
 }
 
@@ -74,8 +80,8 @@ export function pendingByTask(l: Table): PendingGroup[] {
 const YOU = "你", BLOCKED = "卡住", UNKNOWN = "没写清等谁";
 export interface ItemHold { d: string[]; v: string[] }
 function directHold(l: Table, i: Item, kind: Kind): string[] {
-	for (const a of l.asks.values()) if (a.line === i.line && a.item === i.id) return [YOU];
-	if (soloYou(l, i)) return [YOU];
+	for (const a of l.asks.values()) if (a.line === i.line && askItems(a).includes(i.id)) return [YOU];
+	if (waitsOnOperator(l, i)) return [YOU];
 	if (kind === "waiting") return i.waiting_who?.length ? [...new Set(i.waiting_who)] : [UNKNOWN];
 	return kind === "blocked" ? [BLOCKED] : [];
 }
@@ -101,7 +107,7 @@ function collectHeldTask(l: Table, t: Task, names: Set<string>, seenTasks: Set<s
 	if (isDone(t.status) || seenTasks.has(t.name)) return;
 	seenTasks.add(t.name);
 	const items = l.items.get(t.name);
-	if (taskAsks(l, t.name).some(a => !a.item || !items?.has(a.item))) names.add(YOU);
+	if (taskAsks(l, t.name).some(a => !askItems(a).some(id => items?.has(id)))) names.add(YOU);
 	if (items?.size) {
 		for (const i of items.values()) collectHeldItem(l, i, names, seenItems, seenTasks);
 	} else {

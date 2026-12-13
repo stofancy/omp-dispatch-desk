@@ -197,7 +197,7 @@ export function snapshot(running: string[], l: Table = readTable(), monitoring: 
 			return `- [${key}] (${task} -> agent://${agent}) ${status}: ${String(u.label ?? key)} -> ${clip(String(u.answer ?? ""), 120)} (ack via ack_decisions=["${key}"])`;
 		}),
 	);
-	if (pendingDeliveries.length) must.push("Operator decisions needing delivery follow-up (verify or hand off to the owner, then clear with ack_decisions):", ...pendingDeliveries);
+	if (pendingDeliveries.length) must.push("Operator decisions needing delivery follow-up (verify or hand the same decision to the owner again, never re-ask the operator; then clear with ack_decisions):", ...pendingDeliveries);
 	if (running.length) must.push(`Agents running (${running.length}): ${running.join("; ")}`);
 	// 故障用户在屏幕上看得到：新出现的让模型说一次，说过的不重复
 	const unsaid = monitoring.faults?.filter(f => f.fresh) ?? [];

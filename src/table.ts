@@ -14,10 +14,10 @@ export interface OutputChange { add?: Output[]; remove?: string[] }
 // 事项的固定状态；status 是可选的补充说明，写成「状态（说明）」。搁置 = 有意放着、不在等谁；不归我们 = 别人在跟，我们不做（关闭）
 export const STATES = ["进行中", "等你", "等别人", "卡住", "搁置", "完成", "取消", "不归我们"] as const;
 export type State = (typeof STATES)[number];
-export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; waiting_who?: string[]; after?: string[]; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; report?: string; reportAt?: string } // reportAt：登记汇报文件的时间
+export interface Item { line: string; id: string; title: string; status: string; state?: string; waiting_on?: string; waiting_who?: string[]; after?: string[]; next?: string; chase?: string; pr?: string; source?: string; artifacts?: string[]; by?: string; updated: string; report?: string; reportAt?: string} // reportAt：登记汇报文件的时间
 // 提问的结构化字段：背景（读者不看会话也懂）、选项（每项带后果）、推荐和理由。旧数据没有，只有问题本身
 export interface AskOption { option: string; consequence: string }
-export interface Ask { n: number; line: string; text: string; opened: string; item?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; watchPending?: { task: string; entries: string[] }; report?: string; send?: Send } // report：这件事的汇报文件（开头是「要你定」块）；send：发件箱里的一件
+export interface Ask { n: number; line: string; text: string; opened: string; item?: string; items?: string[]; background?: string; options?: AskOption[]; recommend?: string; why?: string; watchPending?: { task: string; entries: string[] }; report?: string; send?: Send } // report：这件事的汇报文件（开头是「要你定」块）；send：发件箱里的一件
 export interface Send { to: string; as: string; path: string; hash: string; class?: string }
 export interface Correction extends Ask { rule?: string; ask?: number } // ask：规则提议登记成的那个提问的编号
 export interface Task {
@@ -41,7 +41,7 @@ export interface Table {
 	tasks: Map<string, Task>;
 	items: Map<string, Map<string, Item>>; // 任务 → 事项号 → 事项
 	asks: Map<number, Ask>; // 待用户决定
-	answered: Map<string, string>; // 任务/事项 → 用户答掉指向它的提问的最近时间
+	answered: Map<string, string>; // 任务/事项 → 用户答掉它时事项登记的块哈希（没有块记空串）：块换成新问题才重新等你
 	lastAsk: number; // 编号只增不复用：迟到的「1 做」不会落到别的问题上
 	corrections: Map<number, Correction>; // 已记录且尚未关闭的用户纠正
 	lastCorrection: number;
@@ -53,7 +53,7 @@ export interface Table {
 	decidedBlocks: Map<string, { ts: string; n?: number; text: string }>; // 拍过板的「要你定」块哈希 → 那次决定
 	decidedBodies: Map<string, { blockHash: string; bodyHash: string }>; // 汇报文件 → 最近一次拍板时块和正文的哈希
 	releases: Map<number, { at: string; hash: string }>; // 发件箱编号 → 用户放行时终稿的哈希
-	classReleases: Map<string, { at: string; to: string }>; // 「任务\0类别」→ 用户整类预先放行的时间和那一类的发送目标（定时简报、每日刷新）
+	classReleases: Map<string, { at: string; to: string; as: string }>; // 「任务\0类别」→ 用户整类预先放行的时间和那一类的发送目标（定时简报、每日刷新）
 	reportsRead: Map<string, string>; // 汇报文件 → 用户在面板里看过时内容的哈希
 	notified: Map<string, string>; // 待定或汇报的键 → 程序在会话里报过一行时的内容哈希：同一版只报一次
 	sends: Map<number, { line: string; send: Send }>; // 发件箱登记过的每一件（提问关了也留着：放行绑的那一版终稿）
@@ -205,6 +205,7 @@ export function askFromEvent(ev: Ev, line: string): Ask {
 	return {
 		n: Number(ev.n), line, text: String(ev.text), opened: ev.ts,
 		...(typeof ev.item === "string" && ev.item ? { item: ev.item } : {}),
+		...(Array.isArray(ev.items) && ev.items.length ? { items: strings(ev.items) } : {}),
 		...(typeof ev.background === "string" ? { background: ev.background } : {}),
 		...(options?.length ? { options } : {}),
 		...(typeof ev.recommend === "string" ? { recommend: ev.recommend } : {}),
@@ -214,6 +215,14 @@ export function askFromEvent(ev: Ev, line: string): Ask {
 		...(ev.send && typeof ev.send === "object" ? { send: ev.send as Send } : {}),
 	};
 }
+
+// 用户答掉事项：记下它当时登记的块。之后的进度更新不重开，只有换了新块（新问题、新动手项）才重新等你
+function markAnswered(l: Table, line: string, id: string): void {
+	l.answered.set(`${line}/${id}`, l.items.get(line)?.get(id)?.blockHash ?? "");
+}
+
+// 一个提问覆盖的全部事项：item 加上同一决定覆盖的其余事项
+export const askItems = (a: Ask): string[] => [...(a.item ? [a.item] : []), ...(a.items ?? [])];
 
 export function moveAsk(ask: Ask, line: string, item: unknown): void {
 	ask.line = line;
@@ -291,6 +300,13 @@ function fold(l: Table, ev: Ev): void {
 				if (typeof v === "string") next[f] = v;
 			}
 			if (typeof ev.report === "string") next.reportAt = ev.ts;
+			if (typeof ev.block_hash === "string") next.blockHash = ev.block_hash;
+			if (typeof ev.block_hash === "string") {
+				if (typeof ev.block_where === "string") next.blockWhere = ev.block_where;
+				else delete next.blockWhere;
+				if (ev.via_ask === true) next.viaAsk = true;
+				else delete next.viaAsk;
+			}
 			if (ev.artifacts_add !== undefined || ev.artifacts_remove !== undefined) {
 				const gone = new Set(strings(ev.artifacts_remove));
 				next.artifacts = [...new Set([...(next.artifacts ?? []), ...strings(ev.artifacts_add)])].filter(a => !gone.has(a));
@@ -318,9 +334,15 @@ function fold(l: Table, ev: Ev): void {
 			if (ask) moveAsk(ask, line, ev.item);
 			break;
 		}
+		case "ask_link": {
+			// 已有提问再覆盖一个事项：多个事项引用同一个提问编号，用户只答一次
+			const ask = l.asks.get(Number(ev.n));
+			if (ask && typeof ev.item === "string" && ev.item && !askItems(ask).includes(ev.item)) ask.items = [...(ask.items ?? []), ev.item];
+			break;
+		}
 		case "ask_close": {
 			const n = Number(ev.n), ask = l.asks.get(n);
-			if (ev.by === "operator" && ask?.item) l.answered.set(`${ask.line}/${ask.item}`, ev.ts);
+			if (ev.by === "operator" && ask) for (const id of askItems(ask)) markAnswered(l, ask.line, id);
 			l.asks.delete(n);
 			break;
 		}
@@ -329,9 +351,9 @@ function fold(l: Table, ev: Ev): void {
 			if (typeof ev.block_hash === "string") l.decidedBlocks.set(ev.block_hash, { ts: ev.ts, ...(typeof ev.n === "number" ? { n: ev.n } : {}), text: String(ev.text ?? "") });
 			if (typeof ev.report === "string" && typeof ev.block_hash === "string" && typeof ev.body_hash === "string") l.decidedBodies.set(ev.report, { blockHash: ev.block_hash, bodyHash: ev.body_hash });
 			if (typeof ev.release_hash === "string" && typeof ev.n === "number") l.releases.set(ev.n, { at: ev.ts, hash: ev.release_hash });
-			if (typeof ev.release_class === "string") l.classReleases.set(`${line}\0${ev.release_class}`, { at: ev.ts, to: String(ev.release_to ?? "") });
+			if (typeof ev.release_class === "string") l.classReleases.set(`${line}\0${ev.release_class}`, { at: ev.ts, to: String(ev.release_to ?? ""), as: String(ev.release_as ?? "") });
 			// 在面板里对「等你」事项拍板：算答掉了，事项要再更新一次才重新等你
-			if (ev.by === "operator" && typeof ev.item === "string") l.answered.set(`${line}/${ev.item}`, ev.ts);
+			if (ev.by === "operator" && typeof ev.item === "string") markAnswered(l, line, ev.item);
 			break;
 		case "input":
 			l.lastInput = ev.ts;

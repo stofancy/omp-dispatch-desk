@@ -624,14 +624,15 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 	await on.get("session_start")({}, ctx);
 	await create("A");
 	const report = join(process.env.DISPATCH_DESK_HOME, "item-t2.md");
-	writeFileSync(report, "要你定：第一轮怎么处理\\n- 方案甲 → 走甲\\n- 方案乙 → 走乙\\n推荐：方案甲（更快）\\n\\n第一轮正文\\n");
+	// 调度模式下事项的「要你定」只经编号提问拍板；面板上直接作答的是「要你做」
+	writeFileSync(report, "要你做：第一轮发版审批\\n在哪：发版控制台\\n不做会怎样：发不了版\\n\\n第一轮正文\\n");
 	await update({ task: "A", id: "T2", title: "发版审批", state: "等你", report });
 	ctx.ui = {
 		notify() {},
 		async custom(factory) {
 			const node = factory({ requestRender() {} }, {}, {}, () => {});
 			node.paint(100);
-			return { t: "pick", option: "方案甲" };
+			return { t: "done" };
 		},
 	};
 	// 第 1 次拍板：投递失败
@@ -646,7 +647,7 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 
 	// 负责人更新同一事项 T2（新一轮「等你」），第 2 次拍板投递成功
 	await new Promise(r => setTimeout(r, 5));
-	writeFileSync(report, "要你定：第二轮怎么处理\\n- 方案丙 → 走丙\\n- 方案丁 → 走丁\\n推荐：方案丙（稳妥）\\n\\n第二轮正文\\n");
+	writeFileSync(report, "要你做：第二轮发版审批\\n在哪：发版控制台\\n不做会怎样：发不了版\\n\\n第二轮正文\\n");
 	await update({ task: "A", id: "T2", title: "发版审批", state: "等你", report });
 	failNext = false;
 	ctx.ui = {
@@ -654,7 +655,7 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 		async custom(factory) {
 			const node = factory({ requestRender() {} }, {}, {}, () => {});
 			node.paint(100);
-			return { t: "pick", option: "方案丙" };
+			return { t: "done" };
 		},
 	};
 	await hostCommands.get("待定").handler("", ctx);
@@ -662,11 +663,11 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 	assert.equal(afterSecond.decisions.length, 2);
 	const secondId = afterSecond.decisions[1].decision_id;
 	assert.notEqual(secondId, firstId, "两次无编号决定拥有各自独立的 decision_id");
-	assert.deepEqual(sends, [{ path: "agent://A", content: "用户决定 A/T2：\\n方案丙" }]);
+	assert.deepEqual(sends, [{ path: "agent://A", content: "用户决定 A/T2：\\n已完成" }]);
 	// 第 1 条失败记录仍保留，未被第 2 条的 pending/sent 覆盖或清除
 	assert.equal(afterSecond.undelivered.get("A")?.length, 1);
 	assert.equal(afterSecond.undelivered.get("A")[0].key, firstId);
-	assert.equal(afterSecond.undelivered.get("A")[0].answer, "方案甲");
+	assert.equal(afterSecond.undelivered.get("A")[0].answer, "已完成");
 	// 单独核销第 1 条
 	await task({ task: "A", ack_decisions: [firstId] });
 	assert.equal(readTable().undelivered.get("A"), undefined);
@@ -955,4 +956,112 @@ toolTest("负责 agent 有作业但会话没打开：omp 回执「not started ye
 	assert.deepEqual(list.map(u => [u.key, u.status]), [["#" + n, "pending"]]);
 	assert.ok(notes.some(([m, level]) => level === "warning" && m.includes("已排队，待 A 启动后送达")), JSON.stringify(notes));
 	assert.ok(!notes.some(([m]) => m.includes("已送达")));
+`);
+
+// ---------- 12-13 请示盘点的回归场景（事件形状照当天的任务表） ----------
+const DEDUPE_PRELUDE = `
+	const { writeFileSync, mkdirSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { pendingList } = await import("./pending");
+	const HOME = process.env.DISPATCH_DESK_HOME;
+	const cards = () => pendingList(readTable()).map(p => p.key);
+	await create("P");
+`;
+
+toolTest("场景一：一次审批覆盖三个事项（父仓 T2/T3/T5 共用一份汇报），事项不各自出卡，三次登记得到同一个编号，用户只答一次", DEDUPE_PRELUDE + `
+	const report = join(HOME, "T2.md");
+	writeFileSync(report, "要你定：批准父仓整理的三项远端写入？\\n- 全批 → 推送并开 PR\\n- 不批 → 停在本地\\n推荐：全批（都可撤回）\\n\\n正文\\n");
+	for (const id of ["T2", "T3", "T5"]) await update({ task: "P", id, title: id, state: "等你", report });
+	assert.deepEqual(cards(), [], "调度模式下事项的「要你定」块不自己出卡");
+	const first = await ask({ action: "open", task: "P", item: "T2", report, text: "批准三项远端写入？", checked: "查了任务表" });
+	const n = readTable().lastAsk;
+	assert.match(first.content[0].text, new RegExp("question number " + n));
+	for (const id of ["T3", "T5"]) {
+		const again = await ask({ action: "open", task: "P", item: id, report, text: "批准三项远端写入？", checked: "查了任务表" });
+		assert.match(again.content[0].text, new RegExp("question " + n + " is already open"));
+	}
+	assert.equal(readTable().lastAsk, n, "没有新建编号");
+	assert.deepEqual(cards(), ["#" + n]);
+	await on.get("input")({ text: n + " 全批" }, ctx);
+	assert.deepEqual(cards(), []);
+	assert.equal(readTable().decisions.length, 1, "同一个决定只记一次");
+	// 负责 agent 随后各自更新进度：不重开
+	for (const id of ["T2", "T3", "T5"]) await update({ task: "P", id, next: "推送中" });
+	assert.deepEqual(cards(), []);
+`);
+
+toolTest("场景二：两份终稿放行后，不再出现要求放行同两份终稿的事项卡；同一终稿改稿自动撤下未放行的旧版", DEDUPE_PRELUDE + `
+	const d36 = join(HOME, "pr36.md"), d37 = join(HOME, "pr37.md");
+	writeFileSync(d36, "请评审 #36 第一稿"); writeFileSync(d37, "请评审 #37");
+	await ask({ action: "send", task: "P", report: d36, to: "https://git.example/pulls/36", as: "用户本人" });
+	const old36 = readTable().lastAsk;
+	writeFileSync(d36, "请评审 #36 第二稿");
+	const r = await ask({ action: "send", task: "P", report: d36, to: "https://git.example/pulls/36", as: "用户本人" });
+	const n36 = readTable().lastAsk;
+	assert.match(r.content[0].text, new RegExp("Replaced unreleased earlier version " + old36));
+	await ask({ action: "send", task: "P", report: d37, to: "https://git.example/pulls/37", as: "用户本人" });
+	const n37 = readTable().lastAsk;
+	assert.deepEqual(cards(), ["#" + n36, "#" + n37], "旧版 #36 不再并存");
+	await on.get("input")({ text: n36 + " 放行" }, ctx);
+	await on.get("input")({ text: n37 + " 放行" }, ctx);
+	// 负责 agent 把「放行这两条」写进事项汇报再记等你：不出第二张卡
+	const report = join(HOME, "T2.md");
+	writeFileSync(report, "要你定：放行发件箱两条评审请求？\\n- 放行 → 发出\\n- 不发 → 不发\\n推荐：放行（终稿已核对）\\n\\n正文\\n");
+	for (const id of ["T2", "T3"]) await update({ task: "P", id, title: id, state: "等你", report });
+	assert.deepEqual(cards(), []);
+	assert.equal(readTable().decisions.length, 2);
+`);
+
+toolTest("场景三：#72 答完后负责 agent 追加评审进度、换个说法再记等你，旧问题不复活；主会话再登记同义问题收到明确警告", DEDUPE_PRELUDE + `
+	const report = join(HOME, "T1.md");
+	writeFileSync(report, "要你定：PR #51 合入前，本机先切到修复分支吗？\\n- 先切 → 现在生效\\n- 等合入 → 合入后生效\\n推荐：先切（可撤回）\\n\\n正文\\n");
+	await update({ task: "P", id: "T1", title: "修批示台", state: "等你", report });
+	await ask({ action: "open", task: "P", item: "T1", report, text: "先切到修复分支吗？", checked: "查了任务表" });
+	const n = readTable().lastAsk;
+	await on.get("input")({ text: n + " 先切" }, ctx);
+	await update({ task: "P", id: "T1", next: "处理 PR 评审" });
+	writeFileSync(report, "要你定：PR #51 合入前，本机先改用修复分支的插件吗？\\n- 先切 → 现在生效\\n- 等合入 → 合入后生效\\n推荐：先切（可撤回）\\n\\n评审已处理\\n");
+	await update({ task: "P", id: "T1", state: "等你", report });
+	assert.deepEqual(cards(), [], "改了措辞的块也不会自己出卡");
+	const again = await ask({ action: "open", task: "P", item: "T1", report, text: "先切到修复分支吗？", checked: "查了任务表" });
+	assert.match(again.content[0].text, /WARNING: this looks like a question the operator already decided/);
+	assert.match(again.content[0].text, /先切/);
+`);
+
+toolTest("场景四：ERD 答「发布」后照做，进度与证据更新不产生第二张批准卡；「要你做」照常出卡，挂的 PR 合并后自动消失", DEDUPE_PRELUDE + `
+	await open({ task: "P", text: "ERD 发布吗" });
+	const n = readTable().lastAsk;
+	await on.get("input")({ text: n + " 做" }, ctx);
+	await update({ task: "P", id: "T4", title: "发布 ERD", state: "进行中", next: "已发布，补证据" });
+	assert.deepEqual(cards(), []);
+	const doIt = join(HOME, "T4.md");
+	writeFileSync(doIt, "要你做：合并 PR\\n在哪：https://github.com/o/r/pull/51\\n不做会怎样：修复不生效\\n\\n正文\\n");
+	await update({ task: "P", id: "T4", state: "等你", report: doIt });
+	assert.deepEqual(cards(), ["P/T4"]);
+	await update({ task: "P", id: "T4", next: "等用户合并" });
+	assert.deepEqual(cards(), ["P/T4"], "还没合并：照常等你");
+	mkdirSync(join(HOME, "state"), { recursive: true });
+	writeFileSync(join(HOME, "state/pr.json"), JSON.stringify({ status: { "github:o/r#51": { state: "merged" } } }));
+	assert.deepEqual(cards(), [], "PR 合并后「要你做」卡自动关闭");
+	const { mineOf } = await import("./derive");
+	assert.equal(mineOf(readTable(), "P").n, 0, "看板计数和批示台用同一个判断");
+`);
+
+toolTest("整类放行生效：同一类、同一目标、同一身份的新终稿不出卡，直接记放行；目标不同照常出卡", DEDUPE_PRELUDE + `
+	const a = join(HOME, "daily-1.md");
+	writeFileSync(a, "日报一");
+	await ask({ action: "send", task: "P", report: a, to: "#daily", as: "机器人", class: "日报" });
+	const n = readTable().lastAsk;
+	await on.get("input")({ text: n + " 整类放行" }, ctx);
+	const b = join(HOME, "daily-2.md");
+	writeFileSync(b, "日报二");
+	const r = await ask({ action: "send", task: "P", report: b, to: "#daily", as: "机器人", class: "日报" });
+	const m = readTable().lastAsk;
+	assert.match(r.content[0].text, /released by the operator's standing release/);
+	assert.equal(readTable().releases.get(m)?.hash !== undefined, true);
+	assert.deepEqual(cards(), []);
+	const c = join(HOME, "daily-3.md");
+	writeFileSync(c, "日报三");
+	await ask({ action: "send", task: "P", report: c, to: "#other", as: "机器人", class: "日报" });
+	assert.deepEqual(cards(), ["#" + readTable().lastAsk]);
 `);

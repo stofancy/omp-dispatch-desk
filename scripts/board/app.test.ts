@@ -141,3 +141,28 @@ test("任务开销按页面精度显示分摊后的次数、金额、时长和 T
 	expect(html).not.toContain("5.399999999999999");
 	expect(html).not.toContain("38.400000000000006");
 });
+
+test("事项没有审查轮次字段时，任务详情页、交付行和事项抽屉照常渲染", () => {
+	const item = {
+		id: "T1", title: "整理分支", status: "进行中", kind: "active", waitingOn: "", artifacts: [], updated: "2026-12-14T00:00:00Z",
+		segs: [], after: [], who: [], hold: { d: [], v: [] }, idle: false,
+	};
+	const task = {
+		name: "P", title: "父仓整理", agent: "P", goal: "", doneWhen: "", status: "进行中", watch: [], ball: "us", updated: "2026-12-14T00:00:00Z",
+		born: "2026-12-13T00:00:00Z", reopens: 0, items: [item], outputs: [], askLog: [], proc: [], timeline: [], decisions: [], history: {},
+		counts: {}, progress: { closed: 0 }, mine: { n: 0, asks: [], items: [] }, hold: [], tidy: [], gate: { asks: [], items: [], outputs: 0 },
+	};
+	const render = loadApp(`(snapshot) => {
+		data = snapshot;
+		tasks = new Map(snapshot.tasks.map(t => [t.name, t]));
+		const drawerEl = { hidden: true, scrollTop: 0, innerHTML: "" };
+		document.querySelector = s => (s === "#drawer" ? drawerEl : { addEventListener() {} });
+		sel = "P/T1";
+		drawer();
+		return { page: pageTask("P", "items"), ship: shipRow({ ...snapshot.tasks[0], closed: true, status: "完成" }), drawerShown: !drawerEl.hidden };
+	}`);
+	const out = render({ today: "2026-12-14", generated: "2026-12-14T00:00:00Z", tasks: [task], stats: { chase: [] } });
+	expect(out.page).toContain('data-item="P/T1"');
+	expect(out.ship).toContain("过程产物 0");
+	expect(out.drawerShown).toBe(true);
+});

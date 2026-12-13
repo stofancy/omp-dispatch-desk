@@ -298,10 +298,11 @@ export function createScreen(deps: ScreenDeps) {
 			if (row) (late ? slow : busy).push(row);
 		}
 		const inJobs = new Set(jobs.map(j => j.agentId ?? j.id));
+		// 只报任务名：没有后台作业的起始时间，会话文件也没法按当前轮切分，刚被叫醒时 lastStep 读到的是上一轮的结尾
 		for (const id of deps.runningAgents?.() ?? []) {
-			if (inJobs.has(id)) continue;
-			const row = describe(l, { id, type: "task", agentId: id });
-			if (row) busy.push(row);
+			if (inJobs.has(id) || id.includes(".")) continue;
+			const task = taskOfJob(l, id);
+			if (task) busy.push(task);
 		}
 		if (busy.length) tail.push({ tone: "muted", text: `🏃 在跑：${busy.join("；")}` });
 		const directList = deps.directSessions?.() ?? activeDirectSessions();

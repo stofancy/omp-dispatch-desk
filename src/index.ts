@@ -806,7 +806,14 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				// 负责 agent 停着（parked）时 omp 的 write 会把它叫醒再送达（回执 "Queued for X (was parked; revived)"）
 				const result = await write.execute(`desk-decision:${crypto.randomUUID()}`, { path: `agent://${owner}`, content });
 				if (result.isError) throw new Error(resultText(result) || "OMP 未接收决定");
-				revived = /revived/i.test(resultText(result));
+				const receipt = resultText(result);
+				// agent 有作业但会话还没打开：omp 把消息放进内存队列（"Queued for X (not started yet; delivered when it starts)"），
+				// 启动前作业被取消或进程退出就丢了。留着 pending，由现有核销路径收尾
+				if (/not started yet/i.test(receipt)) {
+					ctx.ui.notify(`决定 ${label} 已排队，待 ${owner} 启动后送达；送达前一直标为待核对`, "warning");
+					return undefined;
+				}
+				revived = /revived/i.test(receipt);
 			}
 			record({ ...delivery, status: "sent" });
 			ctx.ui.notify(`决定 ${label} 已送达${direct ? "本会话" : ` ${owner}${revived ? "（它原本停着，已叫醒）" : ""}`}`, "info");

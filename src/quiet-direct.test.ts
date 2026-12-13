@@ -963,11 +963,16 @@ deskTest("固定区：被 write 叫醒、不在后台作业列表里的负责 ag
 	const { createScreen } = await import("./screen");
 	const { stripAnsi } = await import("./tui");
 	registerTask("A", "OwnerA");
+	// 上一轮已正常交回（最后一条是不带工具调用的回复），刚被叫醒、新一轮还没有助手输出
+	const dir = join(HOME, "sessions", "main");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "OwnerA.jsonl"), JSON.stringify({ type: "message", timestamp: new Date(Date.now() - 30 * 60_000).toISOString(), message: { role: "assistant", content: [{ type: "text", text: "做完：已交回" }] } }) + "\\n");
 	let widget = [];
 	const ui = { setWidget: (_key, content) => { widget = typeof content === "function" ? content().render(160).map(stripAnsi) : []; } };
-	const screen = createScreen({ on: () => true, session: () => "main", sessionDir: () => undefined, userTurn: () => false, runningAgents: () => ["OwnerA", "Helper"] });
+	const screen = createScreen({ on: () => true, session: () => "main", sessionDir: () => dir, userTurn: () => false, runningAgents: () => ["OwnerA", "Helper"] });
 	screen.tick(ui, []);
-	assert.ok(widget.some(l => l.startsWith("🏃 在跑：A")), widget.join("\\n"));
+	assert.ok(widget.includes("🏃 在跑：A"), widget.join("\\n"));
+	assert.ok(!widget.some(l => l.includes("已写完交回")), "不把上一轮的结尾当成这一轮的进度");
 	append({ sid: "s", kind: "delivery", key: "#68", line: "A", agent: "OwnerA", label: "#68（发给 PR 36）", status: "failed", answer: "放行" });
 	screen.tick(ui, []);
 	assert.ok(widget.some(l => l.includes("⚠️ 决定未送达 1 件：#68（发给 PR 36） → OwnerA")), widget.join("\\n"));

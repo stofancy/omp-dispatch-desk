@@ -203,8 +203,19 @@ log = []
 with patch("inbox.subprocess.run", side_effect=[CompletedProcess([], 0, '{"results": []}', ""), TimeoutExpired("omp", 180)]):
     try:
         triage([{"who": "A", "text": "发布开始"}, {"who": "B", "text": "发布结束"}], [], batch_log=log)
-    except TimeoutExpired:
+    except RuntimeError:
         print(json.dumps(log))`)).toEqual([{ kind: "triage_run", items: 2, batches: 2, failed: true }]);
+});
+
+test("triage: 超时报错带上 omp 的 stderr（如连不上模型网关），不只是命令行", () => {
+	expect(py(`from subprocess import TimeoutExpired
+from unittest.mock import patch
+err = b"Working...\\nRetrying (3/10): Couldn't connect to 192.168.0.118:4000 (connection refused)."
+with patch("inbox.subprocess.run", side_effect=TimeoutExpired(["omp", "-p", "--no-session"], 180, stderr=err)):
+    try:
+        triage([{"who": "A", "text": "发布开始"}], [])
+    except RuntimeError as e:
+        print(json.dumps(str(e)))`)).toBe("omp timed out after 180s: Working...\nRetrying (3/10): Couldn't connect to 192.168.0.118:4000 (connection refused).");
 });
 
 test("write_event: 配了分拣时默认进 inbox/raw；wake=True（提醒、PR 可合并）直接进 inbox/new", () => {

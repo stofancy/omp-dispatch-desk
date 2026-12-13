@@ -369,7 +369,7 @@ deskTest("直连 A 给 B 拍板和自定义批复只留待核销记录，给 B �
 
 	// 在 A 会话放一个正好叫 OwnerB 的可用子代理；跨任务操作不能查询它。
 	let lookups = 0;
-	const session = { getSessionFile: () => "main.jsonl", getEnabledToolNames: () => ["write"],
+	const session = { sessionFile: "main.jsonl", getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({ execute: (_id, args) => { sent.push(args); return {}; } }) };
 	pi.pi = { MAIN_AGENT_ID: "main", AgentRegistry: { global: () => {
 		lookups++;
@@ -514,7 +514,7 @@ deskTest("直连接管调度任务后决定只有一个接收方：旧负责 age
 	setOn("main", true);
 	// 调度会话 main 里登记着活的负责 agent：write agent://OwnerA 送得到
 	const writes = [];
-	const mainSession = { getSessionFile: () => "main.jsonl", getEnabledToolNames: () => ["write"],
+	const mainSession = { sessionFile: "main.jsonl", getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({ execute: (_id, args) => { writes.push(args.path); return {}; } }) };
 	pi.pi = { MAIN_AGENT_ID: "main", AgentRegistry: { global: () => ({
 		get: id => id === "main" ? { kind: "main", session: mainSession } : id === "OwnerA" ? { sessionFile: "main/OwnerA.jsonl" } : undefined,
@@ -957,4 +957,21 @@ deskTest("直连会话上线、上轮中断、新轮无工具、本轮第一步�
 	screen.tick(deskUi, []);
 	assert.equal(widget.length, 0, "退出后直连状态撤掉：" + JSON.stringify(widget));
 	assert.equal(sends.length, 0, "纯只读展示：0 次 sendMessage");
+`);
+
+deskTest("固定区：被 write 叫醒、不在后台作业列表里的负责 agent 也显示在跑；送不到的决定一直标红，核销后消失", `
+	const { createScreen } = await import("./screen");
+	const { stripAnsi } = await import("./tui");
+	registerTask("A", "OwnerA");
+	let widget = [];
+	const ui = { setWidget: (_key, content) => { widget = typeof content === "function" ? content().render(160).map(stripAnsi) : []; } };
+	const screen = createScreen({ on: () => true, session: () => "main", sessionDir: () => undefined, userTurn: () => false, runningAgents: () => ["OwnerA", "Helper"] });
+	screen.tick(ui, []);
+	assert.ok(widget.some(l => l.startsWith("🏃 在跑：A")), widget.join("\\n"));
+	append({ sid: "s", kind: "delivery", key: "#68", line: "A", agent: "OwnerA", label: "#68（发给 PR 36）", status: "failed", answer: "放行" });
+	screen.tick(ui, []);
+	assert.ok(widget.some(l => l.includes("⚠️ 决定未送达 1 件：#68（发给 PR 36） → OwnerA")), widget.join("\\n"));
+	append({ sid: "s", kind: "delivery", key: "#68", line: "A", agent: "OwnerA", status: "sent" });
+	screen.tick(ui, []);
+	assert.ok(!widget.some(l => l.includes("决定未送达")));
 `);

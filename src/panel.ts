@@ -7,7 +7,7 @@ import type { Ask, Table } from "./table";
 import { type BgToken, type FgToken, clipAnsi, fillSurface, kindBadge, padAnsi, renderMdLines, resolveTheme, visibleWidth, wrapText } from "./tui";
 
 export { stripDecisionBlock };
-export type PanelAction = { t: "pick"; option: string } | { t: "done" } | { t: "text" } | { t: "chat" } | { t: "open" } | { t: "close" } | { t: "full" };
+export type PanelAction = { t: "pick"; option: string } | { t: "done" } | { t: "text" } | { t: "chat" } | { t: "open" } | { t: "copy" } | { t: "close" } | { t: "full" };
 export type Hit = { row: number; from: number; to: number; act: PanelAction | { t: "sel"; i: number } | { t: "full" } };
 // focus：方向键现在管哪一块。nav = 上下切待定项、左右选底部操作；body = 上下逐行滚右侧正文
 export type PanelFocus = "nav" | "body";
@@ -327,10 +327,12 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 				styled: `${theme.fg(tone, k)}${sep}${theme.fg("muted", label)}`,
 			};
 		};
+		// 批示台收鼠标点击，终端原生拖选被占用（要按住 Shift 拖）：(Y)复制 把右栏全文（问题、选项、命令、正文）放进剪贴板
+		const copySeg = { ...pair("(Y)", "复制"), act: { t: "copy" } as PanelAction };
 		const openSeg = { ...pair("(O)", "原文"), act: { t: "open" } as PanelAction };
 		const closeSeg = { ...pair("(Esc)", "关闭"), act: { t: "close" } as PanelAction };
-		const toolsPlain = `${openSeg.plain}  ${closeSeg.plain}`;
-		const toolsStyled = `${openSeg.styled}  ${closeSeg.styled}`;
+		const toolsPlain = `${copySeg.plain}  ${openSeg.plain}  ${closeSeg.plain}`;
+		const toolsStyled = `${copySeg.styled}  ${openSeg.styled}  ${closeSeg.styled}`;
 		const toolsW = visibleWidth(toolsPlain);
 		const joinPairs = (ps: Array<{ plain: string; styled: string }>) => ({
 			plain: ps.map(x => x.plain).join("  "),
@@ -357,7 +359,9 @@ export function paintPanel(items: Pending[], st: PanelState, w: number, h: numbe
 		const footText = chosenNav
 			? `${chosenNav.styled}${" ".repeat(gap)}${toolsStyled}`
 			: clipAnsi(toolsStyled, innerW);
-		const toolsFrom = 2 + (chosenNav ? visibleWidth(chosenNav.plain) + gap : 0);
+		const copyFrom = 2 + (chosenNav ? visibleWidth(chosenNav.plain) + gap : 0);
+		if (copyFrom + visibleWidth(copySeg.plain) <= cols - 1) hits.push({ row: footRow, from: copyFrom, to: copyFrom + visibleWidth(copySeg.plain), act: copySeg.act });
+		const toolsFrom = copyFrom + visibleWidth(copySeg.plain) + 2;
 		if (toolsFrom + visibleWidth(openSeg.plain) <= cols - 1) hits.push({ row: footRow, from: toolsFrom, to: toolsFrom + visibleWidth(openSeg.plain), act: openSeg.act });
 		const closeFrom = toolsFrom + visibleWidth(openSeg.plain) + 2;
 		if (closeFrom + visibleWidth(closeSeg.plain) <= cols - 1) hits.push({ row: footRow, from: closeFrom, to: closeFrom + visibleWidth(closeSeg.plain), act: closeSeg.act });
@@ -436,6 +440,7 @@ export function keyAction(id: string, items: Pending[], st: PanelState, page: nu
 	if (key === "e") return { t: "text" };
 	if (key === "c") return { t: "chat" };
 	if (key === "o") return { t: "open" };
+	if (key === "y") return { t: "copy" };
 	if (key === "d" && p.kind === "do") return { t: "done" };
 	if (/^[1-9]$/.test(key) && p.kind !== "do") {
 		const o = p.options[Number(key) - 1];

@@ -361,7 +361,7 @@ toolTest("编号决定走原生定向投递，问题关闭后重复输入不会�
 	await open({});
 	const sends = [];
 	const live = {
-		getSessionFile: () => "main.jsonl",
+		sessionFile: "main.jsonl",
 		getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
 	};
@@ -421,7 +421,7 @@ toolTest("异步投递挂起期间：ask_close 与 delivery(pending) 已同步�
 	let release;
 	const inFlight = new Promise(r => { release = r; });
 	const live = {
-		getSessionFile: () => "main.jsonl",
+		sessionFile: "main.jsonl",
 		getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({ execute: async () => inFlight }),
 	};
@@ -538,7 +538,7 @@ toolTest("面板端到端：汇报文件未改、仅将提问从 A 迁移到 B �
 	});
 	const sends = [];
 	const live = {
-		getSessionFile: () => "main.jsonl",
+		sessionFile: "main.jsonl",
 		getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
 	};
@@ -606,7 +606,7 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 	let failNext = true;
 	const sends = [];
 	const live = {
-		getSessionFile: () => "main.jsonl",
+		sessionFile: "main.jsonl",
 		getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({
 			execute: async (_id, p) => {
@@ -795,7 +795,7 @@ toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台�
 	const notices = [];
 	let nextSendUserError = null;
 	const live = {
-		getSessionFile: () => "main.jsonl",
+		sessionFile: "main.jsonl",
 		getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
 	};

@@ -400,7 +400,7 @@ test("宽屏、标准屏、窄屏：行数正好、每一行正好铺满宽度�
 				for (const l of painted.lines) expect(/^\x1b\[48;5;23[35]m/.test(l)).toBe(true);
 				// 决策操作栏热区：那几列上画的正是这个决策按钮（胶囊内边距与聚焦标记）
 				const buttons = allButtonsOf(list[sel]);
-				const btnHits = painted.hits.filter(h => h.act.t !== "sel" && h.act.t !== "full" && h.act.t !== "open" && h.act.t !== "close");
+				const btnHits = painted.hits.filter(h => h.act.t !== "sel" && h.act.t !== "full" && h.act.t !== "open" && h.act.t !== "copy" && h.act.t !== "close");
 				expect(btnHits.map(h => h.act)).toEqual(buttons.map(b => b.act));
 				btnHits.forEach((h, i) => {
 					const focused = focus === "nav" && i === st.btn;
@@ -612,4 +612,13 @@ test("提问迁移 A→B 且汇报文件未改：actionTarget 核对 task/item/p
 	expect(actionTarget(foldEvents(before), oldItem)?.ask?.line).toBe("A");
 	const moved = [...before, ev(3, "ask_move", "B", { n: 5 })];
 	expect(actionTarget(foldEvents(moved), oldItem)).toBeUndefined();
+});
+
+test("复制：Y 键和底栏 (Y)复制 都给出 copy 动作", () => {
+	const p = { key: "#1", kind: "decide", n: 1, task: "A", title: "跑这条命令吗", options: [{ option: "跑", consequence: "执行 lark-cli auth login" }], staleBody: false, opened: "" } as never;
+	expect(keyAction("y", [p], { sel: 0, scroll: 0, full: false }, 10)).toEqual({ t: "copy" });
+	const painted = paintPanel([p], { sel: 0, scroll: 0, full: false }, 120, 30);
+	const hit = painted.hits.find(h => h.act.t === "copy")!;
+	expect(painted.lines[hit.row]).toBeDefined();
+	expect(hitAt(painted, hit.row, hit.from)).toEqual({ t: "copy" });
 });

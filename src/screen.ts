@@ -134,6 +134,8 @@ export interface ScreenDeps {
 	userTurn(): boolean; // 这一轮是用户发话引起的
 	send(message: Message): void; // 给主会话送一条消息并叫醒它：只用于被 omp 压着的交回
 	directSessions?(): DirectHeartbeat[]; // 在线直连会话（只读展示用，默认从心跳文件读取）
+	// omp 注册表里现在在跑的子代理名字。被 write agent:// 叫醒的 agent 不是后台作业，不在 getAsyncJobSnapshot 里
+	runningAgents?(): string[];
 }
 
 const cols = () => process.stdout.columns ?? 100;
@@ -141,9 +143,10 @@ const minutes = (ms: number) => Math.max(0, Math.round(ms / 60_000));
 const span = (min: number) => (min < 60 ? `${min} 分钟` : `${Math.floor(min / 60)} 小时${min % 60 ? ` ${min % 60} 分` : ""}`);
 
 // ---------- 汇报卡片：四边闭合的圆角框 + 实心底色 ----------
-export const REPORT_FOLD = 5; // 折叠时正文显示的行数；只多出一行时不折
+// 卡片总是整段画出，不折叠：omp 传给渲染器的 expanded 是它全局的「展开工具输出」开关（Ctrl+O，app.tools.expand），
+// 跟着它折叠会让一次 Ctrl+O 同时展开汇报卡和下面所有工具调用。结论段本身最多 12 行（pending.ts CONCLUSION_MAX），不需要再折
 // 卡片的每一行都铺满 max 列的底色，左右竖框贯穿全部正文行：长汇报滚到哪一行都看得出还在卡片里
-function reportCard(content: string, shownText: string, expanded: boolean, max: number, theme: UiTheme): string[] {
+function reportCard(content: string, shownText: string, max: number, theme: UiTheme): string[] {
 	const user = shownText.split("\n");
 	const head = parseReportHead(user[0]) ?? { what: reportWhat(content) ?? "", title: user[0], updated: false, path: "" };
 	const gist = user.slice(1).map(l => (l.startsWith("  ") ? l.slice(2) : l)).join("\n");
@@ -173,28 +176,11 @@ function reportCard(content: string, shownText: string, expanded: boolean, max: 
 		if (body.length) out.push(surface(`${edge(box.teeRight)}${theme.fg("borderMuted", box.horizontal.repeat(max - 2))}${edge(box.teeLeft)}`));
 	}
 
-	const foldable = body.length > REPORT_FOLD + 1;
-	const folded = foldable && !expanded;
-	for (const l of folded ? body.slice(0, REPORT_FOLD) : body) out.push(framed(l));
+	for (const l of body) out.push(framed(l));
 
-	// 底边：折叠时写还有几行和展开键，展开的长汇报写明结束的是哪一份，路径放在最后（截开头、留文件名）
+	// 底边：短路径（截开头、留文件名）
 	const room = max - 6;
-	const path = (used: number) => {
-		const left = room - used - 3;
-		return head.path && left >= 8 ? ` · ${theme.fg("dim", clipHead(head.path, left))}` : "";
-	};
-	let foot: string;
-	if (folded) {
-		const more = `▸ 还有 ${body.length - REPORT_FOLD} 行`;
-		const core = `${more} · 按 Ctrl+O 展开`;
-		foot = visibleWidth(core) > room ? theme.fg("accent", clipAnsi(core, room)) : `${theme.fg("accent", more)} · 按 ${theme.bold(theme.fg("accent", "Ctrl+O"))} 展开${path(visibleWidth(core))}`;
-	} else if (foldable) {
-		const tail = " · 按 Ctrl+O 折叠";
-		const what = head.what ? ` · ${clipAnsi(head.what, Math.max(4, room - visibleWidth(tail) - 8 - 14))}` : "";
-		const core = `汇报结束${what}${tail}`;
-		foot = visibleWidth(core) > room ? theme.fg("muted", clipAnsi(core, room)) : `${theme.fg("muted", "汇报结束")}${theme.fg("customMessageLabel", what)} · 按 ${theme.bold(theme.fg("accent", "Ctrl+O"))} 折叠${path(visibleWidth(core))}`;
-	} else foot = head.path ? theme.fg("dim", clipHead(head.path, room)) : "";
-	out.push(border(box.bottomLeft, box.bottomRight, foot));
+	out.push(border(box.bottomLeft, box.bottomRight, head.path ? theme.fg("dim", clipHead(head.path, room)) : ""));
 	return out;
 }
 
@@ -227,7 +213,7 @@ export function messageRow(message: { customType?: string; content?: unknown }, 
 		render(max: number): string[] {
 			const theme = resolveTheme(rawTheme);
 			const width = Math.max(1, Math.floor(max));
-			return report ? reportCard(content, row, !!options?.expanded, width, theme) : eventBar(type, row, content, !!options?.expanded, width, theme);
+			return report ? reportCard(content, row, width, theme) : eventBar(type, row, content, !!options?.expanded, width, theme);
 		},
 		// 汇报卡片不算紧凑块：和下面的工具日志、主会话发言之间留一行空
 		isTranscriptBlockCompact: () => (report ? false : !options?.expanded),
@@ -302,16 +288,27 @@ export function createScreen(deps: ScreenDeps) {
 		const tail: Array<{ tone: FgToken; text?: string; direct?: DirectHeartbeat[] }> = [];
 		const busy: string[] = [];
 		const slow: string[] = [];
+		// 送不到负责 agent 的用户决定：一直标在固定区，主会话转交、核销（ack_decisions）后才消失
+		const lost = [...l.undelivered.entries()].flatMap(([task, list]) =>
+			list.map(u => `${String(u.label ?? u.key ?? "")} → ${String(u.agent ?? task)}${u.status === "pending" ? "（送达待核对）" : ""}`),
+		);
 		for (const j of jobs) {
 			const late = stalled.has(runKey(j));
 			const row = describe(l, j, late);
 			if (row) (late ? slow : busy).push(row);
+		}
+		const inJobs = new Set(jobs.map(j => j.agentId ?? j.id));
+		for (const id of deps.runningAgents?.() ?? []) {
+			if (inJobs.has(id)) continue;
+			const row = describe(l, { id, type: "task", agentId: id });
+			if (row) busy.push(row);
 		}
 		if (busy.length) tail.push({ tone: "muted", text: `🏃 在跑：${busy.join("；")}` });
 		const directList = deps.directSessions?.() ?? activeDirectSessions();
 		if (directList.length) tail.push({ tone: "accent", direct: directList });
 		for (const row of slow.slice(0, 3)) tail.push({ tone: "warning", text: `⏱ 久未交回：${row}` });
 		if (slow.length > 3) tail.push({ tone: "warning", text: `… 另有 ${slow.length - 3} 个` });
+		if (lost.length) tail.push({ tone: "error", text: `⚠️ 决定未送达 ${lost.length} 件：${lost.join("；")}` });
 		if (current.length) tail.push({ tone: "warning", text: `⚠️ 告警：${current.map(f => f.text).join("；")}` });
 		if (stale) tail.push({ tone: "accent", text: "🔄 插件已更新：重启会话（omp -c）后生效" });
 		const groups = pendingList(l);

@@ -34,7 +34,8 @@ import { type Ask, type AskOption, type Ev, GENERAL, OUTPUT_KINDS, changedOutput
 import { type Tier, due, isDmPlace, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, fileInbox, handoff, renderViews, since, snapshot, taskCard } from "./views";
-import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, defaultButton, mouseAction, reportChanged, keyAction, keyLabel, paintPanel } from "./panel";
+import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, defaultButton, mouseAction, reportChanged, keyAction, keyLabel, paintPanel, reportLines } from "./panel";
+import { stripAnsi } from "./tui";
 import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, decidedError, dueNotices, readReport, waitsOnOperator, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
 import { BRIEF_HINT, briefMissing, briefsOf } from "./brief";
 import { isChannelWatch, matchTask } from "./watch";
@@ -177,6 +178,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		sessionDir: () => ui?.sessionManager?.getSessionFile?.()?.replace(/\.jsonl$/, ""),
 		userTurn: () => userTurn,
 		send: message => pi.sendMessage(message, { deliverAs: "nextTurn", triggerTurn: true }),
+		runningAgents: () => {
+			const refs: Array<{ id: string; kind?: string; status?: string }> = pi.pi?.AgentRegistry?.global().list?.() ?? [];
+			return refs.filter(r => r.kind === "sub" && r.status === "running").map(r => r.id);
+		},
 	});
 	// 回复上方的标头：omp 画每块回复文字时来问。旧版本的 omp 没有这个接口就不画
 	const draw = pi as unknown as { registerAssistantTextRenderer?(fn: typeof screen.render): void; registerMessageRenderer?(type: string, fn: typeof messageRow): void; pi?: { settings?: unknown } };
@@ -774,6 +779,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			return `（${error}）`;
 		}
 		const content = `用户决定 ${label}：\n${answer}`;
+		let revived = false;
 		try {
 			if (direct) {
 				record({ ...delivery, status: "pending", answer });
@@ -783,7 +789,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				const registry = host.AgentRegistry.global();
 				const main = registry.get(ctx.agent?.id ?? host.MAIN_AGENT_ID);
 				const file = ctx.sessionManager?.getSessionFile?.();
-				if (!owner || !file || main?.kind !== "main" || main.session?.getSessionFile() !== file || !/^[a-zA-Z0-9_-]+$/.test(owner) || ["all", "peers", host.MAIN_AGENT_ID].includes(owner) || /^\d+$/.test(owner)) {
+				// omp 的 AgentSession 用 sessionFile 属性报会话文件（没有 getSessionFile 方法）
+				if (!owner || !file || main?.kind !== "main" || main.session?.sessionFile !== file || !/^[a-zA-Z0-9_-]+$/.test(owner) || ["all", "peers", host.MAIN_AGENT_ID].includes(owner) || /^\d+$/.test(owner)) {
 					throw new Error("没有可确认归属的负责人会话");
 				}
 				const registered = registry.get(owner);
@@ -794,10 +801,13 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				const write = main.session.getToolByName("write");
 				if (!write || !main.session.getEnabledToolNames().includes("write")) throw new Error("OMP 未启用原生 write");
 				record({ ...delivery, status: "pending", answer });
+				// 负责 agent 停着（parked）时 omp 的 write 会把它叫醒再送达（回执 "Queued for X (was parked; revived)"）
 				const result = await write.execute(`desk-decision:${crypto.randomUUID()}`, { path: `agent://${owner}`, content });
 				if (result.isError) throw new Error(resultText(result) || "OMP 未接收决定");
+				revived = /revived/i.test(resultText(result));
 			}
 			record({ ...delivery, status: "sent" });
+			ctx.ui.notify(`决定 ${label} 已送达${direct ? "本会话" : ` ${owner}${revived ? "（它原本停着，已叫醒）" : ""}`}`, "info");
 		} catch (err) {
 			const recipient = direct ? `任务 ${line} 的直连会话` : owner;
 			logError(`决定 ${label} 未送达 ${recipient}`, err);
@@ -960,10 +970,23 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					refuse(refused);
 					return false;
 				}
-				const note = await deliverDecision(p.task, decisionId, `${p.task}/${p.item}`, answer, ctx, decisionId);
-				if (!note) ctx.ui.notify(`已批复 ${keyLabel(p)}`, "info");
+				await deliverDecision(p.task, decisionId, `${p.task}/${p.item}`, answer, ctx, decisionId);
 				return true;
 			};
+			if (act.t === "copy") {
+				// 右栏全文按纯文本、不折行放进剪贴板（omp 自带的复制：OSC 52 加本机剪贴板命令）。
+				// 动态导入：这个模块只在 omp 宿主进程里由 omp 提供，本仓库没有安装它（与上面 config/registry、pi-tui 同理），静态导入会让测试进程加载失败
+				const text = reportLines(p, 100_000).map(stripAnsi).join("\n").replace(/[ \t]+$/gm, "");
+				try {
+					const { copyToClipboard } = (await import("@oh-my-pi/pi-coding-agent/utils/clipboard")) as { copyToClipboard(text: string): Promise<void> };
+					await copyToClipboard(text);
+					ctx.ui.notify(`已复制 ${keyLabel(p)} 的全文（${text.split("\n").length} 行）`, "info");
+				} catch (err) {
+					logError("批示台复制", err);
+					ctx.ui.notify(`复制失败（${String((err as Error)?.message ?? err).slice(0, 120)}）；按 O 打开原文后可选中复制`, "warning");
+				}
+				continue;
+			}
 			if (act.t === "open") {
 				const text = p.reportText ?? (p.reportHash !== undefined ? undefined : (p.path ? readReport(p.path)?.text : undefined));
 				if (text !== undefined) await ctx.ui.editor?.(`${p.task} 的汇报（只读，改了不保存）`, text);
@@ -995,9 +1018,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 						if (!items.length) return;
 						continue;
 					}
-					if (!result.note) {
-						ctx.ui.notify(isSend ? `已退回修改 ${keyLabel(p)}（修改意见已转交，未放行）` : `已批复 ${keyLabel(p)}`, "info");
-					}
+					if (!result.note && isSend) ctx.ui.notify(`已退回修改 ${keyLabel(p)}（修改意见已转交，未放行）`, "info");
 				} else if (p.n === undefined) {
 					if (!(await commitItemDecision(text))) {
 						if (!items.length) return;

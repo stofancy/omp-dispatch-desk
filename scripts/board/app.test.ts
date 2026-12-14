@@ -166,3 +166,34 @@ test("事项没有审查轮次字段时，任务详情页、交付行和事项�
 	expect(out.ship).toContain("过程产物 0");
 	expect(out.drawerShown).toBe(true);
 });
+
+test("总览先拍板后动手，推荐选项有明确标记，且不显示无汇报文件的噪音", () => {
+	const render = loadApp(`(snapshot) => {
+		data = snapshot;
+		tasks = new Map(snapshot.tasks.map(t => [t.name, t]));
+		return pageNow();
+	}`);
+	const opened = "2026-12-14T10:00:00Z", updated = "2026-12-14T12:00:00Z";
+	const base = { counts: {}, progress: { closed: 0, total: 1 }, outputs: [], proc: [], timeline: [], history: {}, hold: [], tidy: [], gate: { asks: [], items: [], outputs: 0 }, born: opened, reopens: 0 };
+	const askTask = { ...base, name: "Release", title: "生产切换", status: "进行中", agent: "A", goal: "", doneWhen: "", watch: [], ball: "you", updated, closed: false, daily: false,
+		items: [{ id: "T1", title: "确认灰度窗口", status: "等你", kind: "you", waitingOn: "", artifacts: [], updated, segs: [], after: [], who: [], hold: { d: [], v: [] }, idle: false }],
+		askLog: [{ n: 101, text: "灰度窗口选哪个？", opened, item: "T1", options: [{ option: "今晚", consequence: "按时上线" }, { option: "明早", consequence: "顺延 12 小时" }], recommend: "明早", why: "不增加风险", state: "open", pend: { status: "汇报缺「要你定」块" } }],
+		mine: { n: 1, asks: [101], items: [] } };
+	const itemTask = { ...base, name: "Renew", title: "域名续费", status: "进行中", agent: "B", goal: "", doneWhen: "", watch: [], ball: "you", updated, closed: false, daily: false,
+		items: [{ id: "T2", title: "核对续费清单", status: "等你", kind: "you", waitingOn: "", next: "核对后付款", artifacts: [], updated, segs: [], after: [], who: [], hold: { d: [], v: [] }, idle: false, pend: { status: "汇报缺「要你定」块" } }],
+		askLog: [], mine: { n: 1, asks: [], items: ["T2"] } };
+	const snapshot = { today: "2026-12-15", generated: "2026-12-15T01:00:00Z", answered: [], actions: [], monitors: { tasks: {} }, tasks: [askTask, itemTask],
+		stats: { open: 2, shut: 0, today: [], blocked: [], chase: [], review: [], odd: [], balls: { you: ["Release", "Renew"], us: [], them: [], none: [] },
+			you: { n: 2, asks: 1, items: 1, oldest: opened, tasks: [{ task: "Renew", asks: [], items: ["T2"] }, { task: "Release", asks: [101], items: [] }] },
+			holds: { you: { d: 2, v: 0 }, others: [], idle: 0 } } };
+	const html = render(snapshot);
+	const decision = html.indexOf("灰度窗口选哪个？"), chore = html.indexOf("核对续费清单");
+	expect(decision).toBeGreaterThan(-1);
+	expect(chore).toBeGreaterThan(decision);
+	expect(html).toContain('class="tk-kind">需要你拍板</span>');
+	expect(html).toContain('class="opt-badge">推荐</span>');
+	expect(html).toContain('data-copy="101 明早"');
+	expect(html).toContain('tk-kind">需要你动手</span>');
+	expect(html).not.toContain("没有汇报文件");
+	expect(html).not.toMatch(/等了 \d+ (分钟|小时|天)前/);
+});

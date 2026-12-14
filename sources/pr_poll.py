@@ -2,7 +2,7 @@
 
 看哪些 PR：你自己开着的，加上任务挂着、还没合并或关闭的（别人开的也算；任务已关闭也照看；插件写在 state/watch.json）。
 每个 PR 现在的状态（open / merged / closed）记进 state/pr.json 的 status：插件据此不让挂着未合并 PR 的任务结束。
-GitHub 走 gh CLI；Azure DevOps 走 az CLI，只有 config.json 里配了 ado.org 才查。
+GitHub 走 gh CLI；Azure DevOps 走 az CLI，只有 config.json 里配了 ado.org 才查；Gitea 走 tea CLI，只有配了 gitea.url 才查，只看任务登记的 PR。
 一个 PR 第一次看到只记下当前位置。按 PR 标题开头的卡号归到一条线（config.json 的 line_pattern），没有卡号的用登记它的任务。
 """
 import json
@@ -37,6 +37,12 @@ def reason(stderr):
     return stderr.strip()[-300:]
 
 
+def http_error(stderr):
+    """tea api -i 打在 stderr 的最后一个 HTTP 状态行是 4xx/5xx 就返回它。"""
+    codes = re.findall(r"^HTTP/[\d.]+ (\d{3})[^\n]*$", stderr or "", re.M)
+    return f"HTTP {codes[-1]}" if codes and int(codes[-1]) >= 400 else None
+
+
 def run_json(args):
     attempt = 0
     while True:
@@ -48,6 +54,9 @@ def run_json(args):
                 raise
         else:
             if not p.returncode:
+                bad = http_error(p.stderr) if args[0] == "tea" else None
+                if bad:  # tea api 遇到 4xx/5xx 仍然退出 0，状态行在 -i 打出的 stderr 里
+                    raise RuntimeError(f"tea api {args[-1]}: {bad}")
                 return json.loads(p.stdout or "null")
             if last or not any(t in p.stderr for t in TRANSIENT):
                 raise RuntimeError(f"{args[0]} {args[1]} exit {p.returncode}: {reason(p.stderr)}")  # 认证过期、404 之类不是抖动，立刻照原样报
@@ -109,8 +118,9 @@ def collect(repo, n, since):
     return sorted(hits, key=lambda h: h[0])
 
 
-def emit(hits, since, me, url, where, line, repo, n, waiting, pushed):
-    """把新动态写成外部消息，返回新的游标。带正文的 approve：正文照评论推，批准状态另记进 waiting。"""
+def emit(hits, since, me, url, where, line, repo, n, waiting, pushed, push=None):
+    """把新动态写成外部消息，返回新的游标。带正文的 approve：正文照评论推，批准状态另记进 waiting。push 默认写成 GitHub 事件。"""
+    push = push or gh_event
     newest = since
     for at, who, link, kind, body in hits:
         if at <= since:
@@ -120,7 +130,7 @@ def emit(hits, since, me, url, where, line, repo, n, waiting, pushed):
             continue
         approve = kind == "review APPROVED"
         if wanted_hit(kind, body) or (approve and (body or "").strip()):
-            gh_event(who, where, link, line=line, note=kind, text=body, wake=kind == "review CHANGES_REQUESTED")
+            push(who, where, link, line=line, note=kind, text=body, wake=kind == "review CHANGES_REQUESTED")
         if approve and url not in pushed:
             waiting.setdefault(url, {"who": who, "where": where, "link": link, "line": line, "repo": repo, "n": n})
     return newest
@@ -293,6 +303,104 @@ def ado(state, org, watched, failed):
         if p.get("status") != "active":
             mark(state, key, "merged" if p.get("status") == "completed" else "closed", st["url"])
 
+# ---------- Gitea（config.json 的 gitea.url / gitea.login）----------
+# 走 tea CLI 的 `tea api`：令牌由 tea 从 ~/.config/tea/config.yml 里对应 login 读，本程序不碰令牌，只发 GET。
+# 只看任务登记的 PR。事件和 GitHub 同形：评论、要求修改照推；approve 凑齐可合并推一次；合并、关闭各推一次。
+GITEA_KIND = {"APPROVED": "review APPROVED", "REQUEST_CHANGES": "review CHANGES_REQUESTED", "COMMENT": "review COMMENTED"}
+
+
+def utc(ts):
+    """Gitea 的时间带时区（+08:00），换成和游标同一种 UTC 写法才能按字符串比较。"""
+    if not ts:
+        return ""
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def gitea_event(who, where, link, *, note=None, **kw):
+    """同 gh_event：Gitea 的评论、review 链接各自唯一，同一条动态只进一次收件箱。"""
+    key = hashlib.sha1(f"{link}|{note}".encode()).hexdigest()[:16]
+    return write_event("gitea", who, where, link, note=note, key=key, **kw)
+
+
+def gitea_collect(api, repo, n, since):
+    """某个 PR 在 since 之后的评论、review 和 review 里的行内评论：[(时间, 谁, 链接, 类型, 正文)]，从旧到新。"""
+    hits = []
+    for c in api(f"repos/{repo}/issues/{n}/comments?since={since}&limit=50"):
+        hits.append((utc(c["created_at"]), c["user"]["login"], c["html_url"], "comment", c.get("body")))
+    for r in api(f"repos/{repo}/pulls/{n}/reviews?limit=50"):
+        at = utc(r.get("submitted_at"))
+        kind = GITEA_KIND.get(r.get("state"))
+        if not kind or at <= since:  # PENDING（草稿）、REQUEST_REVIEW 之类不算动态
+            continue
+        hits.append((at, r["user"]["login"], r["html_url"], kind, r.get("body")))
+        if r.get("comments_count"):
+            for c in api(f"repos/{repo}/pulls/{n}/reviews/{r['id']}/comments"):
+                hits.append((utc(c["created_at"]), c["user"]["login"], c["html_url"], "review comment", c.get("body")))
+    return sorted(hits, key=lambda h: h[0])
+
+
+def gitea_ready(api, repo, p, reviews):
+    """可合并：开着、不是草稿、没冲突、每位审查者最新的结论里没有「要求修改」、提交的检查（没有检查也算）全过。"""
+    if p.get("state") != "open" or p.get("draft") or not p.get("mergeable"):
+        return False
+    latest = {}
+    for r in sorted(reviews, key=lambda r: utc(r.get("submitted_at"))):
+        if r.get("state") in ("APPROVED", "REQUEST_CHANGES"):
+            latest[r["user"]["login"]] = r["state"]
+    if "REQUEST_CHANGES" in latest.values():
+        return False
+    status = api(f"repos/{repo}/commits/{p['head']['sha']}/status") or {}
+    return (status.get("state") or "success") == "success"
+
+
+def gitea(state, cfg, watched, failed):
+    login = cfg.get("login")
+    api = lambda path: run_json(["tea", "api", "-i", *(["-l", login] if login else []), path])
+    me = state.get("gitea_me") or state.setdefault("gitea_me", api("user")["login"])
+    seen = state.setdefault("gitea", {})  # PR 链接 → {since: 游标, final: 合并或关闭已推过}
+    waiting = state.setdefault("gitea_approved", {})
+    pushed = state.setdefault("gitea_ready_pushed", {})
+    for w in watched:
+        repo, n = w["repo"], w["number"]
+        url = f"{cfg['url'].rstrip('/')}/{repo}/pulls/{n}"
+        prev = seen.get(url)
+        if prev and prev.get("final"):
+            continue
+        try:
+            p = api(f"repos/{repo}/pulls/{n}")
+        except Exception as exc:  # 一个 PR 读不了不影响别的
+            failed.append(f"gitea {repo}#{n}: {exc}")
+            continue
+        title = p.get("title") or ""
+        where, line = f"{repo}#{n} {title[:60]}", line_of(title) or w["task"]
+        is_open = p.get("state") == "open"
+        if prev is None:  # 第一次看到只记下当前位置；已经结束的直接记终态
+            seen[url] = {"since": iso_now(), **({} if is_open else {"final": True})}
+            continue
+        since = prev["since"]
+        try:
+            newest = emit(gitea_collect(api, repo, n, since), since, me, url, where, line, repo, n, waiting, pushed, push=gitea_event)
+            if is_open and (url in waiting or url in pushed):
+                reviews = api(f"repos/{repo}/pulls/{n}/reviews?limit=50")
+                if url in waiting and gitea_ready(api, repo, p, reviews):
+                    a = waiting.pop(url)
+                    pushed[url] = True
+                    gitea_event(a["who"], a["where"], a["link"], line=a["line"], note="review APPROVED: ready to merge", wake=True)
+                elif any(r.get("state") == "REQUEST_CHANGES" for r in reviews if utc(r.get("submitted_at")) > since):
+                    pushed.pop(url, None)
+        except Exception as exc:  # 读不了游标不动，下一轮再来
+            failed.append(f"gitea {repo}#{n}: {exc}")
+            continue
+        entry = {"since": newest}
+        if not is_open:  # 合并或关闭：别人做的推一次，之后不再看
+            closer = (p.get("merged_by") or {}).get("login") if p.get("merged") else None
+            if closer != me:
+                gitea_event(closer or "?", where, p.get("html_url") or url, line=line, note="merged" if p.get("merged") else "closed", wake=True)
+            entry["final"] = True
+            waiting.pop(url, None)
+            pushed.pop(url, None)
+        seen[url] = entry
+
 
 def main():
     state = load_state("pr.json", {})
@@ -301,6 +409,8 @@ def main():
     jobs = [("github", lambda: github(state, plan.get("github", []), failed))]
     if CONFIG.get("ado", {}).get("org"):
         jobs.append(("ado", lambda: ado(state, CONFIG["ado"]["org"], plan.get("ado", []), failed)))
+    if CONFIG.get("gitea", {}).get("url"):
+        jobs.append(("gitea", lambda: gitea(state, CONFIG["gitea"], plan.get("gitea", []), failed)))
     done = 0
     for name, job in jobs:
         try:

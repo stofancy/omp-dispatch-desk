@@ -19,7 +19,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync 
 import { basename, dirname, join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { holdHandback, lastStep, releaseHandback } from "./agents";
-import { bindTask, boundTask, clearDirectHeartbeat, directSessionOf, touchDirectHeartbeat, unbindTask } from "./binding";
+import { activeDirectSessions, bindTask, boundTask, clearDirectHeartbeat, directSessionOf, touchDirectHeartbeat, unbindTask } from "./binding";
 import { stats, waitsOnOperator } from "./derive";
 import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, projectProfile, pushFeishuAsk, replyFeishu, rememberOwnerChat, runLark } from "./feishu";
 import { HARNESSES, startHarness, type HarnessHost } from "./harness-workers";
@@ -142,14 +142,25 @@ const writingRules = () => `<dispatch-desk-writing-rules>\n${renderRules(PROMPTS
 const clock = (ms: number) => new Date(ms).toLocaleTimeString("sv-SE").slice(0, 5);
 
 // 外部消息归到哪个任务：先按任务登记的「要盯的外部输入」；没命中再用消息源自带的归属（频道配置、PR 标题里的卡号），但只认任务表里未完成的任务
-function route(l: Table, ev: InboxFile): { task?: string; tag: string } {
+// 任务绑着直连会话时，它是唯一的负责方：direct 标出来，调度会话不再把消息交给登记的负责 agent
+function route(l: Table, ev: InboxFile): { task?: string; direct?: boolean; tag: string } {
 	const open = openTasks(l);
 	const m = matchTask(ev, open.map(t => ({ name: t.name, watch: t.watch })));
 	if (m.candidates.length) return { tag: `task=? (candidates: ${m.candidates.join(", ")})` };
 	const name = m.task ?? (open.some(t => t.name === ev.line) ? ev.line : undefined);
 	if (!name) return { tag: "task=?" };
+	if (directOwnerOf(name)) return { task: name, direct: true, tag: `task=${name} | owner=direct session (the operator works this task in its own /任务 session; already filed in its task card; never write agent:// for it)` };
 	const agent = l.tasks.get(name)?.agent;
 	return { task: name, tag: `task=${name} | owner=${agent ? `agent://${agent}` : "none"}` };
+}
+// /任务 <新名字> 现场登记时给任务起的负责 agent 名：任务名里的字母数字拼成 CamelCase，和别的任务（含已关的）撞名就加序号
+function directAgentName(l: Table, task: string): string {
+	const parts = task.split(/[^A-Za-z0-9]+/).filter(Boolean);
+	let base = parts.map(p => p[0].toUpperCase() + p.slice(1).toLowerCase()).join("");
+	if (!/^[A-Za-z]/.test(base)) base = `Task${base}`;
+	let name = base;
+	for (let i = 2; agentTaken(l, name, task); i++) name = `${base}${i}`;
+	return name;
 }
 // 要马上有人看的外部消息：私信、@你、到期提醒（消息源标 urgent），和分拣判了「叫醒」的。
 // 分拣只给叫醒的那一档写 triage（一句理由，见 sources/inbox.py 的 drain），所以带这个字段就是判了叫醒
@@ -300,7 +311,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	const directStatus = (task: string): string => {
 		const items = pendingList(readTable());
 		const mine = items.filter(p => p.task === task).length;
-		return `🎯 直连任务 ${task} · 等你 ${items.length} 件${items.length ? `（本任务 ${mine}）· Alt+J 开批示台` : ""}`;
+		return `🎯 直连任务 ${task} · 等你 ${items.length} 件${items.length ? `（本任务 ${mine}）· Alt+J 开批示台` : ""}${urgentSinceInput ? ` · 要马上看的消息 ${urgentSinceInput}` : ""}`;
 	};
 	const showStatus = (ctx: Ctx) => {
 		const direct = directOf(session);
@@ -367,15 +378,18 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		const lines: string[] = [];
 		let count = 0;
 		let urgent = false;
+		const online = new Set(activeDirectSessions().map(h => h.task));
 		for (const { f, ev } of pending) {
+			const { task, direct, tag } = route(l, ev);
+			if (direct && task && online.has(task)) continue; // 直连会话在线：留给它自己认领和提示
 			try {
 				renameSync(join(INBOX_NEW, f), join(INBOX_CLAIMED, f)); // 认领：只有一个进程能改名成功
 			} catch {
 				continue;
 			}
-			const { task, tag } = route(l, ev);
 			let filed = false;
-			if (task && !interrupts(ev)) {
+			// 直连会话离线时，要马上看的也记进它的任务卡，续上会话就读得到；同时照旧送进主会话让用户知道
+			if (task && (direct || !interrupts(ev))) {
 				try {
 					fileInbox(task, ev);
 					filed = true;
@@ -384,7 +398,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				}
 			}
 			record({ sid: session ?? "", kind: "inbox", line: task, source: ev.source, who: ev.who, where: ev.where, link: ev.link, urgent: !!ev.urgent, ...(filed ? { filed: true } : {}) });
-			if (filed) continue; // 已经在任务收件箱里：不进主会话，也不算它的新消息
+			if (filed && !interrupts(ev)) continue; // 已经在任务收件箱里：不进主会话，也不算它的新消息
 			inboxSinceInput++;
 			if (ev.urgent) urgentSinceInput++;
 			urgent ||= !!ev.urgent;
@@ -404,10 +418,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		);
 	};
 
-	// 直连任务的会话认领外部消息：只拿明确归到本任务、又不用马上打断谁的常规消息（例：PR 的「要求修改」「已合并」），
-	// 记进任务收件箱，下一轮在任务卡里读到。调度会话关着时这些进展也不丢。
-	// 别的任务的、没归属的、私信、@你、分拣判了叫醒的，以及读不出来的文件，都原样留在 inbox/new 等调度会话
-	const claimDirectInbox = (directTask: string) => {
+	// 直连任务的会话认领归到本任务的全部外部消息，记进任务收件箱，下一轮在任务卡里读到；调度会话关着时也不丢。
+	// 私信、@你、分拣判了叫醒的另在屏幕上提示一次、计入状态栏，但不起模型回合：要不要停下手头的事由用户定。
+	// 别的任务的、没归属的，以及读不出来的文件，都原样留在 inbox/new 等调度会话
+	const claimDirectInbox = (directTask: string, ctx?: Ctx) => {
 		if (!existsSync(INBOX_NEW)) return;
 		const names = readdirSync(INBOX_NEW).filter((n: string) => n.endsWith(".json")).sort();
 		if (!names.length) return;
@@ -416,7 +430,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			let ev: InboxFile;
 			try {
 				ev = JSON.parse(readFileSync(join(INBOX_NEW, f), "utf8"));
-				if (!ev || typeof ev !== "object" || route(l, ev).task !== directTask || interrupts(ev)) continue;
+				if (!ev || typeof ev !== "object" || route(l, ev).task !== directTask) continue;
 				mkdirSync(INBOX_CLAIMED, { recursive: true });
 				renameSync(join(INBOX_NEW, f), join(INBOX_CLAIMED, f)); // 认领：只有一个进程能改名成功
 			} catch {
@@ -433,7 +447,12 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				}
 				continue;
 			}
-			record({ sid: session ?? "", kind: "inbox", line: directTask, source: ev.source, who: ev.who, where: ev.where, link: ev.link, urgent: false, filed: true });
+			const loud = interrupts(ev);
+			record({ sid: session ?? "", kind: "inbox", line: directTask, source: ev.source, who: ev.who, where: ev.where, link: ev.link, urgent: loud, filed: true });
+			if (loud) {
+				urgentSinceInput++;
+				ctx?.ui.notify(`📨 ${directTask} 有要马上看的消息：${ev.who ?? "?"} @ ${ev.where ?? ""}（已记进任务卡，下一轮读到）`, "warning");
+			}
 		}
 	};
 
@@ -474,7 +493,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const direct = directOf(sid);
 			if (!direct) return;
 			try {
-				claimDirectInbox(direct);
+				claimDirectInbox(direct, ctx);
 			} catch (err) {
 				logError(`direct inbox ${direct}`, err);
 			}
@@ -655,10 +674,32 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				ctx.ui.notify("当前会话处于调度模式，请在独立会话中使用 /任务 直连单个任务，或先 /调度 off", "warning");
 				return;
 			}
-			const task = name === GENERAL ? undefined : l.tasks.get(name);
-			if (!task) {
-				ctx.ui.notify(`任务表里没有任务「${name}」。${list}。新任务先用 tasktable_task 登记（调度会话或已直连的会话里有这个工具），再 /任务 <任务名>`, "warning");
+			if (name === GENERAL) {
+				ctx.ui.notify(`「${GENERAL}」不能直连。${list}`, "warning");
 				return;
+			}
+			let task = l.tasks.get(name);
+			let created = false;
+			if (!task?.recorded) {
+				// 新任务现场登记：完成判据是登记的必填项，输入它就是确认；留空或没有交互界面就不登记
+				const doneWhen = (await ctx.ui.input?.(`新任务「${name}」的完成判据（可核对：命令、产物、链接；留空取消）`))?.trim();
+				if (!doneWhen) {
+					ctx.ui.notify(`没有登记新任务「${name}」。${list}`, "info");
+					return;
+				}
+				const fresh = withTableLock(() => {
+					const now = readTable();
+					if (now.tasks.get(name)?.recorded) return undefined;
+					const agent = directAgentName(now, name);
+					record({ sid: session!, kind: "task", line: name, agent, done_when: doneWhen });
+					return agent;
+				});
+				task = readTable().tasks.get(name);
+				if (!task) return;
+				if (fresh) {
+					created = true;
+					ctx.ui.notify(`已登记任务 ${name}（完成判据：${doneWhen}）`, "info");
+				}
 			}
 			// 一个任务同一时刻只归一个直连会话：检查和写入放在任务表锁里，两个会话同时绑只有一个成功
 			const sid = session;
@@ -673,7 +714,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			await syncTools().catch(err => logError("tools", err));
 			refreshDirectHeartbeat(ctx, false);
 			showStatus(ctx);
-			const handover = task.agent ? `；已交接为本直连会话负责；调度台与飞书对该任务的决定不再发给旧子代理 agent://${task.agent}` : "";
+			const handover = task.agent && !created ? `；已交接为本直连会话负责；调度台与飞书对该任务的决定不再发给旧子代理 agent://${task.agent}` : "";
 			ctx.ui.notify(`已直连任务 ${name}：本会话共享任务表、批示台和任务收件箱，无主会话中转${handover}${isDone(task.status) ? `（这个任务已记成「${task.status}」）` : ""}`, "info");
 		},
 	};
@@ -1081,8 +1122,15 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	pi.on("input", async (e: { text?: string }, ctx: Ctx) => {
 		if (!isMain(ctx)) return;
 		const text = String(e.text ?? "");
-		// 直连任务的会话只认编号短答：不认领收件箱，不记发话
-		if (on(ctx) ? await recordInput(text, ctx) : isDirect(ctx) && (await recordAnswers(text, ctx))) return { handled: true };
+		// 直连任务的会话只认编号短答，不记发话；用户发了话就算看过了，状态栏里「要马上看的消息」清零
+		if (on(ctx)) {
+			if (await recordInput(text, ctx)) return { handled: true };
+			return;
+		}
+		if (!isDirect(ctx)) return;
+		if (await recordAnswers(text, ctx)) return { handled: true };
+		urgentSinceInput = 0;
+		showStatus(ctx);
 	});
 
 	// 不常变的规则正文（调度规则、常设约束）。用户每次发话时放进系统提示词（见 before_agent_start），那里进缓存；

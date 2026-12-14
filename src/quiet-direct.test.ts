@@ -15,7 +15,7 @@ function deskScript(body: string) {
 			import { mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 			import { join } from "node:path";
 			import install from "./index";
-			import { bindTask, boundTask } from "./binding";
+			import { bindTask, boundTask, clearDirectHeartbeat, touchDirectHeartbeat } from "./binding";
 			import { CONFIG, ERRLOG, HOME, INBOX_CLAIMED, INBOX_NEW, OPERATOR_NEW, TASK_BINDINGS } from "./paths";
 			import { setOn } from "./switch";
 			import { EVENTS, append, readTable } from "./table";
@@ -186,7 +186,7 @@ deskTest("已归到任务的常规外部消息记进任务收件箱：照常认�
 	assert.deepEqual(events("inbox").map(e => [e.line, e.source, e.who, e.filed]), [["A", "slack", "Kyle", true], ["A", "github", "Bo", true], ["发布 1/2", "slack", "Ann", true]]);
 	// 负责 agent 下次干活时在任务卡里读到
 	const l = readTable();
-	assert.match(taskCard(l.tasks.get("A"), l), /记进这个任务、没叫醒任何人的外部消息[\\s\\S]*Kyle @ #proj：CI 绿了，可以看一下[\\s\\S]*Bo @ o\\/r#7（approved: ready to merge）/);
+	assert.match(taskCard(l.tasks.get("A"), l), /记进这个任务的外部消息[\\s\\S]*Kyle @ #proj：CI 绿了，可以看一下[\\s\\S]*Bo @ o\\/r#7（approved: ready to merge）/);
 	assert.doesNotMatch(statuses.at(-1), /新消息 [1-9]/, "没进会话的不算主会话的新消息");
 
 	// 要马上有人看的：私信或 @你（urgent）、分拣判了叫醒的（带 triage 理由）、没归到任务的
@@ -220,8 +220,8 @@ deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → �
 	assert.equal(commands.get("task"), cmd);
 	await cmd.handler("", ctx);
 	assert.match(notices.at(-1), /本会话没有直连任务。开放任务：A、B/);
-	await cmd.handler("没登记的", ctx);
-	assert.match(notices.at(-1), /任务表里没有任务「没登记的」。开放任务：A、B。.*tasktable_task/);
+	await cmd.handler("没登记的", ctx); // 没有交互输入：不登记、不绑定
+	assert.equal(notices.at(-1), "没有登记新任务「没登记的」。开放任务：A、B");
 	assert.equal(boundTask("main"), undefined);
 
 	await cmd.handler(" A ", ctx);
@@ -598,7 +598,7 @@ deskTest("直连接管调度任务后决定只有一个接收方：旧负责 age
 	assert.deepEqual(deliveries(back).map(d => d[1]), ["pending", "sent"]);
 `);
 
-deskTest("只开直连 /任务 A、不起调度会话：归到 A 的常规 GitHub 状态被认领进任务收件箱并出现在下一轮任务卡；别的任务的、urgent、分拣叫醒、私信、没归属和坏文件原样留在 inbox/new", `
+deskTest("只开直连 /任务 A、不起调度会话：归到 A 的消息都被认领进任务收件箱并出现在下一轮任务卡，私信/@你/分拣叫醒的另提示一次、计入状态栏、不起回合；别的任务的、没归属和坏文件原样留在 inbox/new", `
 	registerTask("A", "OwnerA", { watch_add: ["https://github.com/o/r/pull/7"] });
 	registerTask("B", "OwnerB");
 	await start();
@@ -612,20 +612,32 @@ deskTest("只开直连 /任务 A、不起调度会话：归到 A 的常规 GitHu
 	drop("0006-slack-none.json", { source: "slack", who: "Zed", where: "#random", text: "这个谁在管" }, 0);
 	writeFileSync(join(INBOX_NEW, "0007-broken.json"), "{ 写到一半");
 	writeFileSync(join(INBOX_NEW, "0008-null.json"), "null");
-	const left = ["0002-slack-b.json", "0003-github-a-urgent.json", "0004-slack-a-triage.json", "0005-slack-a-dm.json", "0006-slack-none.json", "0007-broken.json", "0008-null.json"];
+	const left = ["0002-slack-b.json", "0006-slack-none.json", "0007-broken.json", "0008-null.json"];
 	await tick();
 	assert.deepEqual(readdirSync(INBOX_NEW).sort(), left);
-	assert.deepEqual(readdirSync(INBOX_CLAIMED), ["0001-github-a.json"]);
-	assert.deepEqual(inboxOf("A").map(r => [r.who, r.where, r.note, r.text, r.link]), [["Bo", "o/r#7", "changes requested", "要求修改：补上并发测试", "https://github.com/o/r/pull/7"]]);
-	assert.deepEqual(events("inbox").map(e => [e.sid, e.line, e.source, e.who, e.where, e.link, e.urgent, e.filed]), [["main", "A", "github", "Bo", "o/r#7", "https://github.com/o/r/pull/7", false, true]]);
-	assert.equal(sent.length + userMessages.length, 0, "只记进任务收件箱，不起任何回合");
-	assert.match(await cardText(), /<task-card task="A">[\\s\\S]*记进这个任务、没叫醒任何人的外部消息[\\s\\S]*Bo @ o\\/r#7（changes requested）：要求修改：补上并发测试/);
+	assert.deepEqual(readdirSync(INBOX_CLAIMED).sort(), ["0001-github-a.json", "0003-github-a-urgent.json", "0004-slack-a-triage.json", "0005-slack-a-dm.json"]);
+	assert.deepEqual(inboxOf("A").map(r => [r.who, r.where, r.note, r.text, r.link, !!r.urgent]), [
+		["Bo", "o/r#7", "changes requested", "要求修改：补上并发测试", "https://github.com/o/r/pull/7", false],
+		["Kyle", "o/r#7", undefined, "@你 现在能合吗", "https://github.com/o/r/pull/7", true],
+		["Bo", "#proj", undefined, "这里要改", undefined, true],
+		["Bo", "DM", undefined, "私下说一句", undefined, true],
+	]);
+	assert.deepEqual(events("inbox").map(e => [e.sid, e.line, e.who, e.urgent, e.filed]), [["main", "A", "Bo", false, true], ["main", "A", "Kyle", true, true], ["main", "A", "Bo", true, true], ["main", "A", "Bo", true, true]]);
+	assert.equal(sent.length + userMessages.length, 0, "只记进任务收件箱、提示在屏幕上，不起任何回合");
+	assert.equal(notices.filter(m => m.startsWith("📨 A 有要马上看的消息")).length, 3);
+	assert.equal(statuses.at(-1), "🎯 直连任务 A · 等你 0 件 · 要马上看的消息 3");
+	const card = await cardText();
+	assert.match(card, /<task-card task="A">[\\s\\S]*记进这个任务的外部消息[\\s\\S]*Bo @ o\\/r#7（changes requested）：要求修改：补上并发测试/);
+	assert.match(card, /【私信\\/@你\\/要处理】[^\\n]*Bo @ DM：私下说一句/);
+	// 用户发了话就算看过了：计数清零；编号短答不算
+	assert.equal(await on.get("input")({ text: "先看一下 Kyle 的问题" }, ctx), undefined);
+	assert.equal(statuses.at(-1), "🎯 直连任务 A · 等你 0 件");
 
 	// 回合开始前刚到的：注入任务卡前先认领，这一轮就读得到，不等下一拍
 	drop("0009-github-a.json", { ...pr, line: "A", note: "merged", text: "已合并" }, 0);
 	assert.match(await cardText(), /Bo @ o\\/r#7（merged）：已合并/);
 	assert.deepEqual(readdirSync(INBOX_NEW).sort(), left);
-	assert.equal(events("inbox").length, 2);
+	assert.equal(events("inbox").length, 5);
 
 	// 记不进任务收件箱：文件放回 inbox/new，不记账，不丢
 	rmSync(join(HOME, "lines", "A"), { recursive: true });
@@ -633,7 +645,7 @@ deskTest("只开直连 /任务 A、不起调度会话：归到 A 的常规 GitHu
 	drop("0010-github-a.json", { ...pr, line: "A", note: "approved", text: "可合并" }, 0);
 	await tick();
 	assert.deepEqual(readdirSync(INBOX_NEW).sort(), [...left, "0010-github-a.json"]);
-	assert.equal(events("inbox").length, 2);
+	assert.equal(events("inbox").length, 5);
 	assert.match(readFileSync(ERRLOG, "utf8"), /task inbox A/);
 	rmSync(join(HOME, "lines", "A"));
 	await tick();
@@ -645,6 +657,68 @@ deskTest("只开直连 /任务 A、不起调度会话：归到 A 的常规 GitHu
 	drop("0011-github-a.json", { ...pr, line: "A", note: "commented", text: "又一条" }, 0);
 	await tick();
 	assert.ok(readdirSync(INBOX_NEW).includes("0011-github-a.json"));
+`);
+
+deskTest("/任务 <新名字>：输入完成判据即登记并直连，负责 agent 名由任务名生成、避开已用名；留空不登记；「日常」不能直连", `
+	registerTask("A", "Cnp1400");
+	await start();
+	const cmd = commands.get("任务");
+	const asked = [];
+	let answer = "";
+	ctx.ui.input = async title => { asked.push(title); return answer; };
+	await cmd.handler("CNP-1400 x", ctx);
+	assert.match(asked.at(-1), /新任务「CNP-1400 x」的完成判据/);
+	assert.equal(notices.at(-1), "没有登记新任务「CNP-1400 x」。开放任务：A");
+	assert.equal(readTable().tasks.has("CNP-1400 x"), false);
+	assert.equal(boundTask("main"), undefined);
+
+	answer = "  PR 合并，dev 上下单成功  ";
+	await cmd.handler("CNP-1400 x", ctx);
+	const t = readTable().tasks.get("CNP-1400 x");
+	assert.deepEqual([t.recorded, t.agent, t.doneWhen], [true, "Cnp1400X", "PR 合并，dev 上下单成功"]);
+	assert.equal(boundTask("main"), "CNP-1400 x");
+	assert.ok(notices.includes("已登记任务 CNP-1400 x（完成判据：PR 合并，dev 上下单成功）"));
+	assert.equal(notices.at(-1), "已直连任务 CNP-1400 x：本会话共享任务表、批示台和任务收件箱，无主会话中转", "新登记的任务没有旧负责 agent 可交接");
+	assert.deepEqual(events("direct_bind").map(e => e.line), ["CNP-1400 x"]);
+	assert.ok(active.includes("tasktable_update"));
+
+	await cmd.handler("off", ctx);
+	await cmd.handler("cnp 1400 x", ctx); // squash 后与 Cnp1400X 撞名：加序号
+	assert.equal(readTable().tasks.get("cnp 1400 x").agent, "Cnp1400X2");
+	await cmd.handler("off", ctx);
+	await cmd.handler("中文任务", ctx);
+	assert.match(readTable().tasks.get("中文任务").agent, /^Task/);
+	await cmd.handler("off", ctx);
+	const before = asked.length;
+	await cmd.handler("日常", ctx);
+	assert.equal(asked.length, before);
+	assert.match(notices.at(-1), /「日常」不能直连/);
+`);
+
+deskTest("调度会话：被直连的任务，直连会话在线时消息留给它；离线时记进任务卡、送进主会话但标成直连会话负责，不指向旧负责 agent", `
+	setOn("main", true);
+	registerTask("A", "OwnerA");
+	registerTask("B", "OwnerB");
+	bindTask("solo", "A");
+	touchDirectHeartbeat("solo", "A", { busy: false });
+	await start();
+	drop("0001-slack-a-dm.json", { source: "slack", who: "Kyle", where: "DM", line: "A", text: "私下问一句" });
+	drop("0002-slack-a.json", { source: "slack", who: "Bo", where: "#proj", line: "A", text: "常规进展" });
+	drop("0003-slack-b.json", { source: "slack", who: "Ann", where: "#rel", line: "B", urgent: true, text: "@你 B 怎么样" });
+	await tick();
+	assert.deepEqual(readdirSync(INBOX_NEW).sort(), ["0001-slack-a-dm.json", "0002-slack-a.json"], "直连会话在线：A 的消息原样留给它");
+	assert.equal(sent.length, 1);
+	assert.match(sent[0].message.content, /task=B \\| owner=agent:\\/\\/OwnerB/);
+
+	clearDirectHeartbeat("solo"); // 直连会话离线，绑定还在
+	await tick();
+	assert.deepEqual(readdirSync(INBOX_NEW), []);
+	assert.deepEqual(inboxOf("A").map(r => [r.text, !!r.urgent]), [["私下问一句", true], ["常规进展", false]]);
+	assert.equal(sent.length, 2);
+	const content = sent[1].message.content;
+	assert.ok(content.includes("私下问一句") && !content.includes("常规进展"));
+	assert.match(content, /task=A \\| owner=direct session/);
+	assert.ok(!content.includes("agent://OwnerA"));
 `);
 
 // 另一个入口先拿到任务表锁并提交：本进程核对「还开着」通过后卡在锁上，拿到锁再核对一次，发现已答掉就不记账、不投递。

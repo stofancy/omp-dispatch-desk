@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openPrs, stats, unattachedPrs } from "./derive";
-import { type PrStatus, githubKey, adoKey, liveState, pendingPrs, planWatching, prBlocker, prRefs, readPrStatus, taskPrs } from "./prs";
+import { type PrStatus, githubKey, adoKey, giteaKey, liveState, pendingPrs, planWatching, prBlocker, prRefs, readPrStatus, taskPrs } from "./prs";
 import { foldEvents } from "./table";
 
 const fixture = (...events: [kind: string, line: string, fields?: Record<string, unknown>][]) => foldEvents(events.map(([kind, line, fields], n) => JSON.stringify({ ts: new Date(Date.UTC(2026, 11, 3, 12, 0, n)).toISOString(), sid: "s", kind, line, ...fields })));
@@ -15,6 +15,17 @@ test("prRefs：文字里的 GitHub 和 ADO PR 链接都认出，锚点、紧跟�
 	const refs = prRefs(`见 ${GH}#issuecomment-1；${ADO}；https://github.com/O/R/pull/7/files 和 https://github.com/o/r/issues/9`);
 	expect(refs.map(r => r.key)).toEqual([githubKey("o/r", 7), adoKey("serko", "My Proj", "repo", 77700)]);
 	expect(refs[1].key).toBe("ado:serko/my proj/repo#77700");
+});
+
+test("Gitea PR 也算任务挂着的 PR：缓存 open 且现查读不到时拦住关任务，merged 放行", async () => {
+	const GT = "https://git.weidev.cc/weiapi/service/pulls/179";
+	expect(prRefs(`见 ${GT}#issuecomment-4284 和 https://git.weidev.cc/weiapi/service/issues/5`).map(r => r.key)).toEqual([giteaKey("git.weidev.cc", "weiapi/service", 179)]);
+	const l = fixture(["task", "A", { agent: "A", done_when: "x", watch_add: [GT] }]);
+	const key = giteaKey("git.weidev.cc", "weiapi/service", 179);
+	const open = await pendingPrs(taskPrs(l, "A"), status({ [key]: { state: "open" } }), async () => undefined);
+	expect(open.map(p => [p.pr.url, p.state])).toEqual([[GT, "open"]]);
+	expect(prBlocker("A", "完成", open)).toContain(GT);
+	expect(await pendingPrs(taskPrs(l, "A"), status({ [key]: { state: "merged" } }), async () => undefined)).toEqual([]);
 });
 
 test("taskPrs：watch、产出、事项的 pr/source/产物都算；不归我们的事项不算", () => {

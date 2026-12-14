@@ -4,15 +4,18 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { PR_STATE } from "./paths";
+import { readConfig } from "./setup";
 import { type Output, type Table, isFinished, stateOf } from "./table";
 
-export interface PrRef { key: string; url: string; kind: "github" | "ado"; repo: string; number: number; org?: string; project?: string }
+export interface PrRef { key: string; url: string; kind: "github" | "ado" | "gitea"; repo: string; number: number; org?: string; project?: string; host?: string }
 export interface TaskPr extends PrRef { from: string[] } // 在哪儿挂着：事项号、watch、产出
 export type PrState = "open" | "merged" | "closed";
 // 轮询记下的：现在的状态、最后读到的时间、进入这个状态的时间、PR 最后有动静的时间（GitHub 才有）、是不是用户自己开的
 export interface PrStatus { state: PrState; url?: string; seen?: string; since?: string; updated?: string; mine?: boolean }
 
 const GITHUB = /https?:\/\/(?:www\.)?github\.com\/([^/?#\s]+)\/([^/?#\s]+)\/pull\/(\d+)/gi;
+// Gitea（及 Forgejo）的 PR 链接是 https://主机/owner/repo/pulls/n；GitHub 是 /pull/，不会混
+const GITEA = /https?:\/\/([^/?#\s]+)\/([^/?#\s]+)\/([^/?#\s]+)\/pulls\/(\d+)/gi;
 const ADO = /https?:\/\/dev\.azure\.com\/([^/?#\s]+)\/([^/?#\s]+)\/_git\/([^/?#\s]+)\/pullrequest\/(\d+)/gi;
 
 function decode(s: string): string {
@@ -25,6 +28,7 @@ function decode(s: string): string {
 
 // 键和 pr_poll.py 写 status 用的是同一种：github:owner/repo#n、ado:org/项目/仓库#n，解码后小写
 export const githubKey = (repo: string, n: number) => `github:${repo}#${n}`.toLowerCase();
+export const giteaKey = (host: string, repo: string, n: number) => `gitea:${host}/${repo}#${n}`.toLowerCase();
 export const adoKey = (org: string, project: string, repo: string, n: number) => `ado:${decode(org)}/${decode(project)}/${decode(repo)}#${n}`.toLowerCase();
 
 // 一段文字里的 PR 链接，去重；链接后面紧跟的标点、锚点、另一个链接都不影响
@@ -39,6 +43,11 @@ export function prRefs(text: string): PrRef[] {
 		const [, org, project, repo] = m, n = Number(m[4]);
 		const key = adoKey(org, project, repo, n);
 		if (!out.has(key)) out.set(key, { key, url: `https://dev.azure.com/${org}/${project}/_git/${repo}/pullrequest/${n}`, kind: "ado", repo, number: n, org, project });
+	}
+	for (const m of text.matchAll(GITEA)) {
+		const host = m[1].toLowerCase(), repo = `${m[2]}/${m[3]}`, n = Number(m[4]);
+		const key = giteaKey(host, repo, n);
+		if (!out.has(key)) out.set(key, { key, url: `https://${host}/${repo}/pulls/${n}`, kind: "gitea", repo, number: n, host });
 	}
 	return [...out.values()];
 }
@@ -106,6 +115,16 @@ export const liveState: Lookup = async p => {
 			if (r.state === "open") return "open";
 			if (r.state !== "closed") return undefined;
 			return "merged_at" in r && r.merged_at ? "merged" : "closed";
+		}
+		if (p.kind === "gitea") {
+			const cfg = readConfig().gitea;
+			if (!cfg?.url || new URL(cfg.url).host.toLowerCase() !== p.host) return undefined; // 本机没配这台 Gitea：读不到，按缓存
+			const login = cfg.login;
+			const r = await run("tea", ["api", ...(login ? ["-l", login] : []), `repos/${p.repo}/pulls/${p.number}`]);
+			if (!r || typeof r !== "object" || !("state" in r)) return undefined;
+			if (r.state === "open") return "open";
+			if (r.state !== "closed") return undefined;
+			return "merged" in r && r.merged ? "merged" : "closed";
 		}
 		const r = await run("az", ["rest", "--resource", ADO_RESOURCE, "--url", `https://dev.azure.com/${p.org}/${p.project}/_apis/git/repositories/${p.repo}/pullrequests/${p.number}?api-version=7.1`, "--query", "status", "-o", "json"]);
 		return r === "active" ? "open" : r === "completed" ? "merged" : r === "abandoned" ? "closed" : undefined;

@@ -85,6 +85,17 @@ test("哪些盯办项有接收程序在读：Slack 的链接（配了 Slack 才�
 	for (const blind of ["OPS-42", "https://acme.atlassian.net/browse/PROJ-42", "slack:D0AAAAAAAAA (和某人的私信)", "https://github.com/o/r/issues/5"]) expect(observed(blind, all)).toBe(false);
 });
 
+test("Gitea PR：配了这台 Gitea 才算有程序在读；清单拆成仓库和编号；同一个 PR 的评论链接归到登记它的任务", () => {
+	const src = { slack: false, feishu: false, gitea: "git.weidev.cc" };
+	expect(observed("https://git.weidev.cc/weiapi/service/pulls/179", src)).toBe(true);
+	expect(observed("https://git.weidev.cc/weiapi/service/pulls/179", { slack: false, feishu: false })).toBe(false);
+	expect(observed("https://other.example/weiapi/service/pulls/179", src)).toBe(false);
+	expect(observed("https://git.weidev.cc/weiapi/service/issues/179", src)).toBe(false);
+	expect(watchPlan([{ name: "A", watch: ["https://git.weidev.cc/weiapi/service/pulls/179", "https://git.weidev.cc/weiapi/service/pulls/179/files"] }], src).gitea).toEqual([{ task: "A", repo: "weiapi/service", number: 179 }]);
+	expect(one(["https://git.weidev.cc/weiapi/service/pulls/179"], "https://git.weidev.cc/weiapi/service/pulls/179#issuecomment-4284")).toBe("A");
+	expect(one(["https://git.weidev.cc/weiapi/service/pulls/179"], "https://git.weidev.cc/weiapi/service/pulls/17")).toBeUndefined();
+});
+
 test("交给接收程序的清单：频道和私信整个读，thread 带上那条消息的时间戳，PR 拆成仓库和编号；读不到的不进清单，同一项只留一条", () => {
 	const plan = watchPlan(
 		[

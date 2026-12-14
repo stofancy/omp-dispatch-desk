@@ -23,6 +23,7 @@ interface DeskConfig extends Record<string, unknown> {
 	slack?: SlackConfig;
 	triage?: { about?: string; model?: string; command?: string };
 	ado?: { org?: string };
+	gitea?: { url?: string; login?: string };
 	reminders?: { file?: string };
 }
 
@@ -49,11 +50,19 @@ export function readConfig(path = CONFIG): DeskConfig {
 
 export const hasFeishu = (cfg: DeskConfig): boolean => !!cfg.feishu?.accounts?.some(account => account.bot || account.poll);
 
+const giteaHost = (url?: string) => {
+	try {
+		return url ? new URL(url).host.toLowerCase() : undefined;
+	} catch {
+		return undefined;
+	}
+};
+
 // 本机配了哪些接收程序：判断一项盯办有没有程序在读（watch.ts 的 observed）用它
 export function sources(path = CONFIG): Sources {
 	try {
 		const cfg = readConfig(path);
-		return { slack: !!cfg.slack, feishu: hasFeishu(cfg), ado: cfg.ado?.org };
+		return { slack: !!cfg.slack, feishu: hasFeishu(cfg), ado: cfg.ado?.org, gitea: giteaHost(cfg.gitea?.url) };
 	} catch {
 		return { slack: false, feishu: false };
 	}

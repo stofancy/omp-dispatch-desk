@@ -402,7 +402,7 @@ export function createScreen(deps: ScreenDeps) {
 			const src = sources();
 			const blind = entries.filter(w => !observed(w, src));
 			if (!blind.length) return "";
-			return ` NOT observed by any source: ${blind.map(w => `"${w}"`).join(", ")}. Nobody will be told when these change; they only help route messages that arrive through other watched places. Sources read Slack message, thread, channel and DM links${src.slack ? "" : " (Slack is not configured on this machine)"}, Feishu chat and message links${src.feishu ? "" : " (Feishu is not configured on this machine)"}, GitHub PR links${src.ado ? `, and Azure DevOps PR links in ${src.ado}` : ""}. For anything else, set a chase date on an item and have the owner check it.`;
+			return ` NOT observed by any source: ${blind.map(w => `"${w}"`).join(", ")}. Nobody will be told when these change; they only help route messages that arrive through other watched places. Sources read Slack message, thread, channel and DM links${src.slack ? "" : " (Slack is not configured on this machine)"}, Feishu chat and message links${src.feishu ? "" : " (Feishu is not configured on this machine)"}, GitHub PR links${src.ado ? `, Azure DevOps PR links in ${src.ado}` : ""}${src.gitea ? `, Gitea PR links on ${src.gitea}` : ""}. For anything else, set a chase date on an item and have the owner check it.`;
 		},
 		// 给任务表摘要用：在跑的子代理，带已跑多久和在做什么
 		running(jobs: Job[]): string[] {

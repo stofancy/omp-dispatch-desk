@@ -223,7 +223,7 @@ const gitea = (rounds: string) => py(`
 import pr_poll, glob
 H = os.environ["DISPATCH_DESK_HOME"]
 URL = "https://git.example/o/r/pulls/7"
-R = {"comments": [], "reviews": [], "pr": {"state": "open", "merged": False, "mergeable": True, "draft": False, "title": "t", "html_url": URL, "user": {"login": "me"}, "head": {"sha": "abc"}}, "ci": "pending"}
+R = {"comments": [], "reviews": [], "pr": {"state": "open", "merged": False, "mergeable": True, "draft": False, "title": "t", "html_url": URL, "user": {"login": "me"}, "head": {"sha": "abc"}, "base": {"ref": "main"}}, "ci": "pending", "rule": None}
 def fake(args):
     assert args[:3] == ["tea", "api", "-i"] and args[3:5] == ["-l", "weidev"], args
     path = args[-1]
@@ -232,7 +232,10 @@ def fake(args):
     if path.startswith("repos/o/r/issues/7/comments"): return [c for c in R["comments"] if pr_poll.utc(c["created_at"]) > path.split("since=")[1].split("&")[0]]
     if path.startswith("repos/o/r/pulls/7/reviews?"): return R["reviews"]
     if path == "repos/o/r/pulls/7/reviews/9/comments": return [{"created_at": "2026-01-02T09:30:00+08:00", "user": {"login": "bob"}, "html_url": URL + "#issuecomment-91", "body": "这一行改一下"}]
-    if path == "repos/o/r/commits/abc/status": return {"state": R["ci"]}
+    if path == "repos/o/r/commits/abc/status": return {"state": R["ci"], "statuses": [{"context": "ci/woodpecker/pr/test", "status": R["ci"]}]}
+    if path == "repos/o/r/branch_protections/main":
+        if R["rule"] is None: raise RuntimeError("tea api x: HTTP 404")
+        return R["rule"]
     raise RuntimeError(path)
 pr_poll.run_json = fake
 S = {}
@@ -244,11 +247,11 @@ def notes():
 def rnd():
     pr_poll.gitea(S, CFG, PLAN, FAILED)
 def review(i, state, at, body="", n=0, who="bob"):
-    return {"id": i, "state": state, "submitted_at": at, "user": {"login": who}, "html_url": f"{URL}#issuecomment-{i}", "body": body, "comments_count": n}
+    return {"id": i, "state": state, "submitted_at": at, "user": {"login": who}, "html_url": f"{URL}#issuecomment-{i}", "body": body, "comments_count": n, "official": True, "stale": False}
 rnd()
 S["gitea"][URL]["since"] = "2026-01-01T00:00:00Z"
 ${rounds}
-print(json.dumps({"notes": notes(), "failed": FAILED, "state": S["gitea"][URL]}))`) as { notes: string[]; failed: string[]; state: { since: string; final?: boolean } };
+print(json.dumps({"notes": notes(), "failed": FAILED, "state": S["gitea"][URL], "status": S["status"]}))`) as { notes: string[]; failed: string[]; state: { since: string; merged?: boolean; closed?: boolean }; status: Record<string, { state: string }> };
 
 test("Gitea 评审：要求修改（带行内评论）推；approve 等提交检查过了才推一次「可合并」；时间换成 UTC 比较", () => {
 	const out = gitea(`
@@ -275,13 +278,14 @@ rnd()`);
 	expect(out.state.since).toBe("2026-01-02T00:05:00Z");
 });
 
-test("Gitea 合并、关闭：别人合并推一次 merged，之后不再读；关闭没合推 closed；第一次就已结束的只记终态不推", () => {
+test("Gitea 合并、关闭：别人合并推一次 merged，之后不再读、状态记进 status；关闭没合推 closed；第一次就已结束的只记终态不推", () => {
 	const merged = gitea(`
 R["pr"].update(state="closed", merged=True, merged_by={"login": "bob"})
 rnd()
 rnd()`);
 	expect(merged.notes).toEqual(["merged"]);
-	expect(merged.state.final).toBe(true);
+	expect(merged.state.merged).toBe(true);
+	expect(merged.status["gitea:git.example/o/r#7"].state).toBe("merged");
 	const closed = gitea(`
 R["pr"].update(state="closed")
 rnd()`);
@@ -292,6 +296,34 @@ R["pr"].update(state="closed", merged=True, merged_by={"login": "bob"})
 rnd()
 rnd()`);
 	expect(late.notes).toEqual([]);
+});
+
+test("Gitea 关闭后重开：关着时只记状态不重推，重开后恢复读新评论", () => {
+	const out = gitea(`
+R["pr"].update(state="closed")
+rnd()
+rnd()
+R["pr"].update(state="open")
+R["comments"] = [{"created_at": "2999-01-01T08:00:00+08:00", "user": {"login": "bob"}, "html_url": URL + "#issuecomment-5", "body": "重开了，再看看"}]
+rnd()`);
+	expect(out.notes).toEqual(["closed", "comment"]);
+	expect(out.state.closed).toBeUndefined();
+	expect(out.status["gitea:git.example/o/r#7"].state).toBe("open");
+});
+
+test("Gitea 可合并按分支保护算：要两票时一票不推；票够了但必需检查还没出现不推；都齐了推一次", () => {
+	const out = gitea(`
+R["ci"] = "success"
+R["rule"] = {"required_approvals": 2, "block_on_rejected_reviews": True, "enable_status_check": True, "status_check_contexts": ["ci/woodpecker/pr/*"]}
+R["reviews"] = [review(10, "APPROVED", "2026-01-03T09:00:00+08:00")]
+rnd()
+R["reviews"].append(review(11, "APPROVED", "2026-01-03T10:00:00+08:00", who="ann"))
+R["rule"]["status_check_contexts"] = ["ci/other"]
+rnd()
+R["rule"]["status_check_contexts"] = ["ci/woodpecker/pr/*"]
+rnd()`);
+	expect(out.failed).toEqual([]);
+	expect(out.notes).toEqual(["review APPROVED: ready to merge"]);
 });
 
 test("tea api 遇到 HTTP 4xx 仍退出 0：按 -i 打出的状态行判成错误", () => {

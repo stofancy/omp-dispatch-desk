@@ -5,13 +5,14 @@
 GitHub 走 gh CLI；Azure DevOps 走 az CLI，只有 config.json 里配了 ado.org 才查；Gitea 走 tea CLI，只有配了 gitea.url 才查，只看任务登记的 PR。
 一个 PR 第一次看到只记下当前位置。按 PR 标题开头的卡号归到一条线（config.json 的 line_pattern），没有卡号的用登记它的任务。
 """
+import fnmatch
 import json
 import re
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 import hashlib
 
@@ -322,6 +323,11 @@ def gitea_event(who, where, link, *, note=None, **kw):
     return write_event("gitea", who, where, link, note=note, key=key, **kw)
 
 
+def gitea_key(host, repo, n):
+    """和插件 src/prs.ts 的 giteaKey 同一种写法：任务结束时按它查 PR 现在的状态。"""
+    return f"gitea:{host}/{repo}#{n}".lower()
+
+
 def gitea_collect(api, repo, n, since):
     """某个 PR 在 since 之后的评论、review 和 review 里的行内评论：[(时间, 谁, 链接, 类型, 正文)]，从旧到新。"""
     hits = []
@@ -340,31 +346,50 @@ def gitea_collect(api, repo, n, since):
 
 
 def gitea_ready(api, repo, p, reviews):
-    """可合并：开着、不是草稿、没冲突、每位审查者最新的结论里没有「要求修改」、提交的检查（没有检查也算）全过。"""
+    """可合并按服务端的门槛算：开着、不是草稿、没冲突；目标分支有保护规则时，有效批准票数够、（规则要求时）没有要求修改的票、
+    必需检查都已出现且通过；没有保护规则时，提交检查（没有检查也算）不是失败或进行中。"""
     if p.get("state") != "open" or p.get("draft") or not p.get("mergeable"):
         return False
     latest = {}
     for r in sorted(reviews, key=lambda r: utc(r.get("submitted_at"))):
-        if r.get("state") in ("APPROVED", "REQUEST_CHANGES"):
-            latest[r["user"]["login"]] = r["state"]
-    if "REQUEST_CHANGES" in latest.values():
-        return False
+        if r.get("state") in ("APPROVED", "REQUEST_CHANGES") and not r.get("dismissed"):
+            latest[r["user"]["login"]] = r
+    try:
+        rule = api(f"repos/{repo}/branch_protections/{quote(p['base']['ref'], safe='')}")
+    except RuntimeError as exc:
+        if "HTTP 404" not in str(exc):
+            raise
+        rule = None
     status = api(f"repos/{repo}/commits/{p['head']['sha']}/status") or {}
-    return (status.get("state") or "success") == "success"
+    if not rule:
+        return "REQUEST_CHANGES" not in (r["state"] for r in latest.values()) and (status.get("state") or "success") == "success"
+    votes = [r for r in latest.values() if r.get("official") and not r.get("stale")]
+    if sum(r["state"] == "APPROVED" for r in votes) < (rule.get("required_approvals") or 0):
+        return False
+    if rule.get("block_on_rejected_reviews") and any(r["state"] == "REQUEST_CHANGES" for r in votes):
+        return False
+    if rule.get("enable_status_check"):
+        got = {c.get("context"): c.get("status") for c in status.get("statuses") or []}
+        for want in rule.get("status_check_contexts") or []:
+            hit = [st for ctx, st in got.items() if ctx and fnmatch.fnmatchcase(ctx, want)]
+            if not hit or any(st != "success" for st in hit):
+                return False
+    return True
 
 
 def gitea(state, cfg, watched, failed):
     login = cfg.get("login")
+    host = urlparse(cfg["url"]).netloc.lower()
     api = lambda path: run_json(["tea", "api", "-i", *(["-l", login] if login else []), path])
     me = state.get("gitea_me") or state.setdefault("gitea_me", api("user")["login"])
-    seen = state.setdefault("gitea", {})  # PR 链接 → {since: 游标, final: 合并或关闭已推过}
+    seen = state.setdefault("gitea", {})  # PR 链接 → {since: 游标, merged: 合并已推过、不再看, closed: 关闭已推过（重开后清掉）}
     waiting = state.setdefault("gitea_approved", {})
     pushed = state.setdefault("gitea_ready_pushed", {})
     for w in watched:
         repo, n = w["repo"], w["number"]
         url = f"{cfg['url'].rstrip('/')}/{repo}/pulls/{n}"
         prev = seen.get(url)
-        if prev and prev.get("final"):
+        if prev and prev.get("merged"):
             continue
         try:
             p = api(f"repos/{repo}/pulls/{n}")
@@ -374,8 +399,12 @@ def gitea(state, cfg, watched, failed):
         title = p.get("title") or ""
         where, line = f"{repo}#{n} {title[:60]}", line_of(title) or w["task"]
         is_open = p.get("state") == "open"
-        if prev is None:  # 第一次看到只记下当前位置；已经结束的直接记终态
-            seen[url] = {"since": iso_now(), **({} if is_open else {"final": True})}
+        pr_state = "open" if is_open else "merged" if p.get("merged") else "closed"
+        mark(state, gitea_key(host, repo, n), pr_state, p.get("html_url") or url, updated=utc(p.get("updated_at")), mine=(p.get("user") or {}).get("login") == me)
+        if prev is None:  # 第一次看到只记下当前位置；已经结束的只记终态不推
+            seen[url] = {"since": iso_now(), **({} if is_open else {pr_state: True})}
+            continue
+        if prev.get("closed") and not is_open:  # 关着没重开：只记状态，等它重开或合并
             continue
         since = prev["since"]
         try:
@@ -392,11 +421,11 @@ def gitea(state, cfg, watched, failed):
             failed.append(f"gitea {repo}#{n}: {exc}")
             continue
         entry = {"since": newest}
-        if not is_open:  # 合并或关闭：别人做的推一次，之后不再看
+        if not is_open:  # 合并或关闭：别人做的推一次。合并的不再看；关闭的还会查状态，重开后恢复读评论
             closer = (p.get("merged_by") or {}).get("login") if p.get("merged") else None
             if closer != me:
-                gitea_event(closer or "?", where, p.get("html_url") or url, line=line, note="merged" if p.get("merged") else "closed", wake=True)
-            entry["final"] = True
+                gitea_event(closer or "?", where, p.get("html_url") or url, line=line, note=pr_state, wake=True)
+            entry[pr_state] = True
             waiting.pop(url, None)
             pushed.pop(url, None)
         seen[url] = entry

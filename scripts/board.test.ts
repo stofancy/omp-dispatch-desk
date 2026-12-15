@@ -368,8 +368,24 @@ test("版本指纹：分拣记录、接收程序健康、接收清单、收件�
 	step(() => writeFileSync(join(root, "state/health/a.json"), "{}"));
 	step(() => writeFileSync(join(root, "state/health/a.json"), '{"ok_at":"x"}'));
 	step(() => writeFileSync(join(root, "state/watch.json"), "{}"));
+	step(() => writeFileSync(join(root, "state/pr.json"), JSON.stringify({ status: {} })));
+	step(() => writeFileSync(join(root, "state/pr.json"), JSON.stringify({ status: { a: { state: "open" } } })));
 	step(() => writeFileSync(join(root, "inbox/claimed/1.json"), "{}"));
 	step(() => writeFileSync(join(root, "tasks/events.jsonl"), "{}\n"));
 	expect(new Set(stamps).size).toBe(stamps.length);
 	expect(versionStamp(root)).toBe(stamps.at(-1) as string);
+});
+
+test("看板任务带出 taskPrs 与 PR 状态：state、updated、seen 可核对", () => {
+	const lines = [
+		ev("task", "P", { title: "发布", agent: "P", status: "进行中" }),
+		ev("item", "P", { id: "T1", title: "跟 PR", status: "等进行中", state: "等别人", waiting_on: "Bo", waiting_who: ["Bo"], chase: "2026-11-25", pr: "https://github.com/o/r/pull/7" }),
+	];
+	const prs = new Map([["github:o/r#7", { state: "open" as const, updated: "2026-11-21T01:00:00Z", seen: "2026-11-21T02:00:00Z" }]]);
+	const d = buildBoard(lines, "2026-11-21", "", prs);
+	const p = d.tasks.find(t => t.name === "P")!;
+	expect(p.prs).toEqual([{ key: "github:o/r#7", url: "https://github.com/o/r/pull/7", label: "o/r#7", from: ["T1"], state: "open", updated: "2026-11-21T01:00:00Z", seen: "2026-11-21T02:00:00Z" }]);
+	// 没读到时仍然只记录链接，不伪造状态
+	const d2 = board(lines, "2026-11-21");
+	expect(d2.tasks[0].prs[0]).toEqual({ key: "github:o/r#7", url: "https://github.com/o/r/pull/7", label: "o/r#7", from: ["T1"] });
 });

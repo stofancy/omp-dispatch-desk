@@ -11,7 +11,7 @@ import { sources } from "../src/setup";
 import { type Sources, type Target, type WatchPlan, matchTask, observed, targetOf } from "../src/watch";
 import { type ItemHold, type Kind, ballOf, holdOfItem, holdOfTask, isClosedKind, itemIdle, kindOf, lacksOutput, liveTasks, stats, taskIdle } from "../src/derive";
 import { buildCostOverview } from "../src/cost";
-import { readPrStatus } from "../src/prs";
+import { prLabel, readPrStatus, taskPrs } from "../src/prs";
 import { pendingList } from "../src/pending";
 import { statusOf } from "../src/panel";
 
@@ -159,6 +159,7 @@ interface ProcessArtifact {
 	kind: "文档与其他" | "冷读答卷" | "图" | "草稿" | "备份与补丁";
 }
 interface BoardTidy extends BoardItem { task: string; tidyKind: string; tidyLabel: string; reasons: string[]; fix: string }
+export interface BoardTaskPr { key: string; url: string; label: string; from: string[]; state?: "open" | "merged" | "closed"; updated?: string; seen?: string; since?: string }
 export interface BoardTask {
 	name: string; title: string; agent: string; goal: string; doneWhen: string; status: string; watch: string[];
 	items: BoardItem[]; counts: Record<string, number>; progress: { done: number; closed: number; total: number }; chaseDue: number; updated: string;
@@ -167,6 +168,7 @@ export interface BoardTask {
 	live: boolean; ball: "you" | "us" | "them" | "none"; mine: { asks: number[]; items: string[]; n: number }; born: string; closedAt?: string; reopens: number;
 	outputs: BoardOutput[]; lacksOutput: boolean; after: string[]; hold: string[]; idle: boolean; proc: ProcessArtifact[];
 	gate: { asks: number[]; items: string[]; outputs: number };
+	prs: BoardTaskPr[];
 }
 // 事项的产物：artifacts 字段挂的，加上旧事项 source、next 里写到的数据目录文件（兼容旧写法，和挂的合成同一份，不另开入口）。
 // path 有值 = 看板能打开的任务材料；url = 外链；都没有 = 只显示原文（文件已不在或不在任务材料里）
@@ -337,6 +339,10 @@ export function buildBoard(lines: string[], day: string = today(), outputsSince 
 		const asks = asksByTask.get(name) ?? [];
 		const files = taskFiles(name, items);
 		const mine = mines.get(name);
+		const taskPrList: BoardTaskPr[] = taskPrs(l, name).map(pr => {
+			const st = prs.get(pr.key);
+			return { key: pr.key, url: pr.url, label: prLabel(pr), from: pr.from, ...(st ? { state: st.state, ...(st.updated ? { updated: st.updated } : {}), ...(st.seen ? { seen: st.seen } : {}), ...(st.since ? { since: st.since } : {}) } : {}) };
+		});
 		const born = log.find(e => e.kind === "task")?.ts ?? log[0]?.ts ?? "";
 		tasks.push({
 			name, title: t.title, agent: t.agent, goal: t.goal, doneWhen: t.doneWhen, status: t.status || "进行中", watch: t.watch,
@@ -352,6 +358,7 @@ export function buildBoard(lines: string[], day: string = today(), outputsSince 
 			born, closedAt: t.closedAt, reopens: t.reopens ?? 0, outputs, lacksOutput: lacksOutput(t, outputsSince),
 			after: t.after, hold: holdOfTask(l, t), idle: taskIdle(l, t),
 			gate: completionGate(l, name), proc: processArtifacts(files, links, formal),
+			prs: taskPrList,
 		});
 	}
 	tasks.sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated));
@@ -637,14 +644,14 @@ function codeStamp(): string {
 }
 const LOADED_CODE = codeStamp();
 
-// 页面轮询的版本号：任务表、任务材料，加上接收程序健康、分拣记录、接收清单、收件、配置，任一变了就重画
+// 页面轮询的版本号：任务表、任务材料，加上接收程序健康、分拣记录、接收清单、收件、PR 状态、配置，任一变了就重画
 export function versionStamp(root: string = HOME): string {
 	const h = new Bun.CryptoHasher("sha1");
 	const stamp = (p: string) => {
 		const st = statSync(p, { throwIfNoEntry: false });
 		h.update(`${p}:${st ? `${st.size}:${st.mtimeMs}` : "-"}\n`);
 	};
-	for (const p of ["tasks/events.jsonl", "state/triage.jsonl", "state/watch.json", "inbox/claimed", "config.json"]) stamp(join(root, p));
+	for (const p of ["tasks/events.jsonl", "state/triage.jsonl", "state/watch.json", "state/pr.json", "inbox/claimed", "config.json"]) stamp(join(root, p));
 	try {
 		for (const n of readdirSync(join(root, "state/health")).sort()) stamp(join(root, "state/health", n));
 	} catch {}

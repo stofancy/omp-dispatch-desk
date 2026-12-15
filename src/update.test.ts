@@ -1189,6 +1189,14 @@ toolTest("闸门：调度、直连和负责 agent 里别的发消息途径被拦
 	const mcp = body => call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-1", commentBody: body }, owner);
 	assert.equal((await mcp("已修复，见 PR #8")).block, true, "正文不一致不放行");
 	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-2", commentBody: "已修复，见 PR #7" }, owner)).block, true, "目标不一致不放行");
+	// 正文里提到目标不算目标：发到别的工单不放行
+	await send({ task: "A", text: "同步到 CNP-3 的结论", to: "CNP-3", purpose: "同步结论" });
+	const k = readTable().lastAsk;
+	await on.get("input")({ text: k + " 放行" }, ctx);
+	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-4", commentBody: "同步到 CNP-3 的结论" }, owner)).block, true);
+	// 放行后冻结副本被改：许可不再认
+	writeFileSync(join(HOME, "lines/A/outbox/" + k + ".md"), "被改过的结论");
+	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-3", commentBody: "被改过的结论" }, owner)).block, true, "改过的副本不认");
 	assert.equal(await mcp("已修复，见 PR #7\\n"), undefined, "正文一致（只差行尾空白）放行一次");
 	assert.equal(readTable().permits.get(n).used, true);
 	assert.equal((await mcp("已修复，见 PR #7")).block, true, "许可只用一次");
@@ -1199,5 +1207,41 @@ toolTest("闸门：调度、直连和负责 agent 里别的发消息途径被拦
 	assert.equal(await call("bash", slackCmd), undefined, "普通会话只记不拦");
 	const gate = readFileSync(join(HOME, "state/gate.jsonl"), "utf8").trim().split("\\n").map(l => JSON.parse(l));
 	assert.ok(gate.some(g => g.enforced === "blocked") && gate.some(g => g.enforced === "permit"));
+	server.stop(true);
+`);
+
+toolTest("发送结果未知：不当成失败、不建议重发；同一处同一正文要先核对（checked_unsent）才能再登记", SEND_PRELUDE + `
+	server.stop(true);
+	const down = Bun.serve({ port: 0, fetch: () => new Response("upstream timeout", { status: 504 }) });
+	process.env.DISPATCH_DESK_SLACK_API = "http://127.0.0.1:" + down.port;
+	await send({ task: "A", text: "今晚发布", to: "C0123456789", purpose: "通知" });
+	const n = readTable().lastAsk;
+	await on.get("input")({ text: n + " 放行" }, ctx);
+	assert.equal(events("send_failed").length, 0);
+	assert.equal(events("send_unknown")[0].n, n);
+	assert.ok(notices.some(x => x.level === "warning" && x.m.includes("结果未知")));
+	await assert.rejects(send({ task: "A", text: "今晚发布", to: "C0123456789", purpose: "通知" }), /result is unknown/);
+	const r = await send({ task: "A", text: "今晚发布", to: "C0123456789", purpose: "通知", checked_unsent: n });
+	assert.match(r.content[0].text, /queued as/);
+	down.stop(true);
+`);
+
+toolTest("改稿只撤指明的那张或同一源文件的上一版；独立消息并存；改已发消息必须同频道、卡上写明、不走整类放行", SEND_PRELUDE + `
+	const cards = () => [...readTable().asks.keys()];
+	await send({ task: "A", text: "进度：完成一半", to: "C0123456789", purpose: "进度" });
+	const a = readTable().lastAsk;
+	await send({ task: "A", text: "补充材料见附件", to: "C0123456789", purpose: "补充" });
+	const b = readTable().lastAsk;
+	assert.deepEqual(cards(), [a, b], "同一处的两条独立消息各留各的卡");
+	const r = await send({ task: "A", text: "进度：完成大半", to: "C0123456789", purpose: "进度", revises: a });
+	const c = readTable().lastAsk;
+	assert.match(r.content[0].text, new RegExp("Replaced unreleased earlier version " + a));
+	assert.deepEqual(cards(), [b, c]);
+	await assert.rejects(send({ task: "A", text: "x", to: "C0123456789", purpose: "x", revises: 999 }), /not an open, unreleased outbox card/);
+	const msg = "https://acme.slack.com/archives/C0123456789/p1700000002000300";
+	await assert.rejects(send({ task: "A", text: "改", to: "C0999999999", purpose: "改", replaces: msg }), /same channel/);
+	await assert.rejects(send({ task: "A", text: "改", to: "C0123456789", purpose: "改", replaces: msg, class: "日报" }), /cannot use class/);
+	await send({ task: "A", text: "改过的", to: "C0123456789", purpose: "改措辞", replaces: msg });
+	assert.ok(readTable().asks.get(readTable().lastAsk).text.includes("改已发的消息 " + msg));
 	server.stop(true);
 `);

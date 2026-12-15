@@ -6,7 +6,6 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { HOME } from "./paths";
-import type { Ev } from "./table";
 
 // 和接收程序（sources/config.ts）同一种凭据引用：文件路径，JSON 文件再给键名
 interface Secret { file: string; json_key?: string }
@@ -57,6 +56,16 @@ export function freeze(task: string, n: number, text: string, home = HOME): stri
 	return rel;
 }
 
+// 发送出错分两种：对方明确拒了（没发出去，可以改了再登记）；结果未知（网络断、超时、对方 5xx、回复读不懂：可能已经发出去了，不能建议重发）
+export class SendError extends Error {
+	constructor(
+		message: string,
+		readonly unknown: boolean,
+	) {
+		super(message);
+	}
+}
+
 export interface Sent {
 	type: string; // 和回执记账同一套类型：slack.postMessage、slack.update、pr comment、pr review reply
 	target: string;
@@ -68,14 +77,27 @@ interface SlackConf { domain?: string; user_token?: Secret }
 const slackApi = () => process.env.DISPATCH_DESK_SLACK_API ?? "https://slack.com/api";
 
 async function slackCall(token: string, method: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
-	const res = await fetch(`${slackApi()}/${method}`, {
-		method: "POST",
-		headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
-		body: JSON.stringify(body),
-	});
-	const out = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-	if (!res.ok || out.ok !== true) throw new Error(`Slack ${method}: ${String(out.error ?? res.status)}`);
-	return out;
+	let res: Response;
+	try {
+		res = await fetch(`${slackApi()}/${method}`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
+			body: JSON.stringify(body),
+			signal: AbortSignal.timeout(30_000),
+		});
+	} catch (err) {
+		throw new SendError(`Slack ${method}: ${String((err as Error)?.message ?? err)}`, true);
+	}
+	let out: unknown;
+	try {
+		out = await res.json();
+	} catch {
+		throw new SendError(`Slack ${method}: HTTP ${res.status}, unreadable reply`, true);
+	}
+	if (field(out, "ok") === true && out && typeof out === "object") return Object.fromEntries(Object.entries(out));
+	// Slack 明确回了 ok:false 和错误码：没发出去
+	if (typeof field(out, "error") === "string") throw new SendError(`Slack ${method}: ${String(field(out, "error"))}`, false);
+	throw new SendError(`Slack ${method}: HTTP ${res.status}`, res.status >= 500 || res.status === 429);
 }
 
 export async function sendSlack(t: Extract<Target, { kind: "slack" }>, text: string, slack: SlackConf | undefined, replaces?: string): Promise<Sent> {
@@ -108,7 +130,11 @@ export function sendGithub(t: Extract<Target, { kind: "github" }>, file: string)
 	const path = t.reply ? `repos/${t.repo}/pulls/${t.number}/comments/${t.reply}/replies` : `repos/${t.repo}/issues/${t.number}/comments`;
 	const gh = process.env.DISPATCH_DESK_GH ?? "gh";
 	const r = spawnSync(gh, ["api", "-X", "POST", path, "-F", `body=@${file}`], { encoding: "utf8", timeout: 60_000 });
-	if (r.status !== 0) throw new Error(`gh api ${path}: ${(r.stderr || r.stdout || String(r.error ?? r.status)).trim().slice(0, 300)}`);
+	if (r.status !== 0) {
+		const err = (r.stderr || r.stdout || String(r.error ?? r.signal ?? r.status)).trim();
+		// GitHub 回了 4xx（gh 打印 "HTTP 4xx"）：明确没发；其余（超时、网络、5xx）结果未知
+		throw new SendError(`gh api ${path}: ${err.slice(0, 300)}`, !/\bHTTP 4\d\d\b/.test(err));
+	}
 	let url = "";
 	try {
 		url = String(field(JSON.parse(r.stdout), "html_url") ?? "");
@@ -134,21 +160,22 @@ function strings(v: unknown, out: string[] = []): string[] {
 
 export interface Permit { n: number; line: string; id: string; text: string }
 
-// 这次 MCP 调用用得上哪张许可：参数里有一段正文和冻结副本逐字一致（只忽略行尾空白和首尾空行），目标标识也出现在参数里
+// 目标标识在 MCP 参数里的样子：工单号原样；链接本身，或链接路径里的数字段（Confluence 页面 id、Azure DevOps PR 号）和工单号段（/browse/CNP-1）
+const idForms = (id: string): string[] => {
+	const forms = [id.toLowerCase()];
+	if (/^https?:\/\//i.test(id)) for (const seg of new URL(id).pathname.split("/")) if (/^\d+$|^[a-z][a-z0-9]+-\d+$/i.test(seg)) forms.push(seg.toLowerCase());
+	return forms;
+};
+
+// 这次 MCP 调用用得上哪张许可：参数里有一段正文和冻结副本逐字一致（只忽略行尾空白和首尾空行），
+// 且正文以外有一个参数的值就是目标标识（正文里提到工单号不算：不然发到别的工单也能过）
 export function permitFor(permits: Permit[], input: unknown): Permit | undefined {
 	const all = strings(input);
-	const blob = all.join("\n").toLowerCase();
-	return permits.find(p => blob.includes(p.id.toLowerCase()) && all.some(s => norm(s) === norm(p.text)));
+	return permits.find(p => {
+		const body = norm(p.text);
+		if (!all.some(s => norm(s) === body)) return false;
+		const forms = idForms(p.id);
+		return all.some(s => norm(s) !== body && forms.includes(s.trim().replace(/\/+$/, "").replace(/[?#].*$/, "").toLowerCase()));
+	});
 }
 
-// 任务表里还没用掉的许可
-export function openPermits(events: Ev[], read: (path: string) => string | undefined): Permit[] {
-	const used = new Set(events.filter(e => e.kind === "send_permit_used").map(e => Number(e.n)));
-	const out: Permit[] = [];
-	for (const e of events) {
-		if (e.kind !== "send_permit" || used.has(Number(e.n))) continue;
-		const text = read(String(e.path));
-		if (text !== undefined) out.push({ n: Number(e.n), line: String(e.line ?? ""), id: String(e.id), text });
-	}
-	return out;
-}

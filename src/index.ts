@@ -38,7 +38,7 @@ import { decidedFor, fileInbox, handoff, renderViews, since, snapshot, taskCard 
 import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, defaultButton, mouseAction, reportChanged, keyAction, keyLabel, paintPanel, reportLines } from "./panel";
 import { stripAnsi } from "./tui";
 import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, questionSimilarity, SAME_QUESTION, decidedError, dueNotices, readReport, releaseOf, reportPath, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
-import { freeze, parseTarget, permitFor, sendGithub, sendSlack } from "./outbox";
+import { freeze, parseTarget, permitFor, SendError, sendGithub, sendSlack } from "./outbox";
 import { BRIEF_HINT, briefMissing, briefsOf } from "./brief";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
@@ -78,7 +78,7 @@ interface Ctx extends HarnessHost {
 }
 interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[]; ack_decisions?: string[] }
 interface AskParams { action: "open" | "close" | "decide" | "move"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string; report?: string }
-interface SendParams { task?: string; item?: string; to: string; text?: string; file?: string; purpose: string; class?: string; replaces?: string }
+interface SendParams { task?: string; item?: string; to: string; text?: string; file?: string; purpose: string; class?: string; replaces?: string; revises?: number; checked_unsent?: number }
 // 登记提问缺了结构化字段：返回拒收原因（给模型看，英文），齐了返回 undefined
 export function askMissing(p: { text?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }): string | undefined {
 	const gaps: string[] = [];
@@ -915,7 +915,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		}
 		const target = parseTarget(x.send.to);
 		if (target.kind === "permit") {
-			record({ sid, kind: "send_permit", line: x.line, n, id: target.id, path: x.send.path });
+			record({ sid, kind: "send_permit", line: x.line, n, id: target.id, path: x.send.path, hash: x.send.hash });
 			return {
 				done: false,
 				note: `Send permit #${n}: post the frozen file ${reportPath(x.send.path)} to ${target.label} once with the MCP tool, body exactly as frozen. The gate lets through one call whose body equals that file and whose arguments name ${target.id}.`,
@@ -929,10 +929,16 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			return { done: true, note: ` 已发出 ${sent.link || target.label}` };
 		} catch (err) {
 			const error = String((err as Error)?.message ?? err).slice(0, 300);
+			logError(`发件 #${n} 发送出错`, err);
+			// 结果未知（网络断、超时、对方 5xx）：可能已经到了。不建议重发，先去目标端核对
+			if (err instanceof SendError && err.unknown) {
+				record({ sid, kind: "send_unknown", line: x.line, n, error });
+				ctx.ui.notify(`#${n} 发送结果未知（${error}），可能已经发出。先到 ${target.label} 核对；没到再让负责人重新登记，不要直接重发`, "warning");
+				return { done: true, note: `（发送结果未知：${error}；先到 ${target.label} 核对是否已到）` };
+			}
 			record({ sid, kind: "send_failed", line: x.line, n, error });
-			logError(`发件 #${n} 发送失败`, err);
-			ctx.ui.notify(`#${n} 发送失败：${error}。没有重试；要再发请重新登记`, "error");
-			return { done: true, note: `（发送失败：${error}）` };
+			ctx.ui.notify(`#${n} 没发出去：${error}。没有重试；改好后重新登记`, "error");
+			return { done: true, note: `（没发出去：${error}）` };
 		}
 	};
 	const verifiedOf = (p: Pending): VerifiedVersion | undefined => (p.path && p.blockHash && p.bodyHash ? { report: p.path, blockHash: p.blockHash, bodyHash: p.bodyHash } : undefined);
@@ -1429,23 +1435,24 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			let enforced: "blocked" | "permit" | undefined;
 			let permitted: number | undefined;
 			if (message && setting === "enforce" && (mode === "dispatch" || mode === "direct" || mode === "owner")) {
-				const mcp = e.toolName !== "bash";
-				const permits = mcp
-					? [...l.permits].filter(([, p]) => !p.used).flatMap(([n, p]) => {
-							const text = readReport(p.path)?.text;
-							return text === undefined ? [] : [{ n, line: p.line, id: p.id, text }];
-						})
-					: [];
-				permitted = mcp ? permitFor(permits, e.input)?.n : undefined;
+				// 许可：查找和用掉放在同一把任务表锁里，两个进程不会用掉同一张；冻结副本和放行时的哈希对不上的不算
+				if (e.toolName !== "bash")
+					permitted = withTableLock(() => {
+						const now = readTable();
+						const permits = [...now.permits].flatMap(([n, p]) => {
+							const frozen = p.used ? undefined : readReport(p.path);
+							return frozen && frozen.hash === p.hash ? [{ n, line: p.line, id: p.id, text: frozen.text }] : [];
+						});
+						const hit = permitFor(permits, e.input);
+						if (hit) append({ sid, kind: "send_permit_used", line: hit.line, n: hit.n });
+						return hit?.n;
+					});
 				enforced = permitted === undefined ? "blocked" : "permit";
 			}
 			const ts = new Date().toISOString();
 			for (const h of hits)
 				logGate(GATE_LOG, { ts, sid, by: main ? (direct ? "direct" : "main") : agentId, mode, line: direct ?? owned?.name, tool: e.toolName, ...h, target: safeTarget(h.target), verdict: verdictOf(h), ...(h === message && enforced ? { enforced } : {}), ...(e.toolCallId ? { call: e.toolCallId } : {}), ...(e.parentToolCallId ? { parent: e.parentToolCallId } : {}) });
-			if (permitted !== undefined) {
-				append({ sid, kind: "send_permit_used", line: l.permits.get(permitted)?.line, n: permitted });
-				return undefined;
-			}
+			if (permitted !== undefined) return undefined;
 			if (enforced === "blocked")
 				return {
 					block: true,
@@ -1708,16 +1715,18 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		name: "desk_send",
 		label: "Send to others",
 		description:
-			"The only way to send a message to other people: Slack messages and thread replies, DMs, GitHub PR/issue comments and review-comment replies, Jira/Confluence/Azure DevOps comments. Give the final text; the program freezes it and shows it to the operator as a card. After the operator releases it, the program itself sends exactly that text to Slack or GitHub and records the link in the task; you do not send it, and posting any other way is blocked. For Jira, Confluence and Azure DevOps the release comes back to you as a one-time permit: post the frozen file once with the MCP tool, body unchanged. Before drafting, know who it is for, what you want them to do and what it rests on, and verify every number, date, status and quote. Do not speak for anyone: quote others only from their own words with a source, write our approach as the operator's proposal, ask named people for what you need. Open with the conclusion or the request so a reader who has not seen this conversation can act on it.",
+			"The only way to message other people (Slack, DMs, GitHub PR/issue comments and review replies, Jira/Confluence/Azure DevOps comments); other ways are blocked. The program freezes your final text and shows it to the operator; after release it sends exactly that text to Slack or GitHub itself. For Jira, Confluence and Azure DevOps you get a one-time permit: post the frozen file once with the MCP tool, unchanged. Know who it is for, what you want from them and what it rests on; verify every number, date, status and quote. Do not speak for anyone: quote others only from their words with a source, write our approach as the operator's proposal, ask named people. Open with the conclusion or request, readable without this conversation.",
 		parameters: z.object({
 			task: z.string().optional().describe(`Task name; defaults to the bound task, else ${GENERAL}.`),
 			item: z.string().optional().describe("Id of the item in the task this message belongs to."),
-			to: z.string().describe("Where it goes: Slack message/thread/channel link, Slack channel or user id (user id = DM), GitHub PR/issue URL (with #discussion_r<id> to reply to a review comment), Jira key, or page/Azure DevOps URL."),
-			text: z.string().optional().describe("The final text, exactly as it should arrive."),
-			file: z.string().optional().describe("Or a file holding the final text."),
-			purpose: z.string().describe("For the operator's card, in their language: who it is for and what you want from them."),
-			class: z.string().optional().describe("A recurring kind of message (e.g. daily summary) the operator may release as a whole class."),
-			replaces: z.string().optional().describe("Slack only: link of an already sent message to edit instead of posting a new one."),
+			to: z.string().describe("Slack message/thread/channel link, channel or user id (user = DM), GitHub PR/issue URL (#discussion_r<id> replies to that review comment), Jira key, or page/Azure DevOps URL."),
+			text: z.string().optional().describe("The final text."),
+			file: z.string().optional().describe("Or a file with the final text."),
+			purpose: z.string().describe("For the operator's card, in their language: who it is for, what you want from them."),
+			class: z.string().optional().describe("Recurring kind (e.g. daily summary) the operator may release as a class."),
+			replaces: z.string().optional().describe("Slack: link of a sent message in the same channel to edit."),
+			revises: z.number().optional().describe("Your unreleased card number this version replaces; omit for a separate message."),
+			checked_unsent: z.number().optional().describe("After an unknown-result send: its number, once you checked it did not arrive."),
 		}),
 		async execute(_id: string, p: SendParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);
@@ -1729,25 +1738,45 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const purpose = p.purpose?.trim();
 			if (!purpose) throw new Error("purpose is required: who it is for and what you want from them");
 			const target = parseTarget(p.to);
-			if (p.replaces && target.kind !== "slack") throw new Error("replaces only works for Slack messages");
+			const replaces = p.replaces?.trim() || undefined;
+			// 改已发消息：卡上写明改的是哪一条，改的那条必须在 to 指的同一个频道里；改动不走整类放行
+			if (replaces) {
+				const old = parseTarget(replaces);
+				if (target.kind !== "slack" || old.kind !== "slack" || !old.thread) throw new Error("replaces only works for a Slack message link, with to in the same channel");
+				if (old.channel !== target.channel) throw new Error(`replaces points at a message in ${old.channel}, but to is ${target.label}; they must be the same channel`);
+				if (p.class?.trim()) throw new Error("an edit of a sent message cannot use class; each edit is released on its own");
+			}
+			const source = p.file?.trim() ? reportPath(p.file.trim()) : undefined;
 			const result = withTableLock((): { n: number; note: string; cls?: string } => {
 				const before = readTable();
 				const blocker = askBlocker(before, line);
 				if (blocker) throw new Error(blocker);
 				const to = p.to.trim();
-				// 同一处同一份正文还开着：不重复登记
-				for (const [n, x] of before.sends) if (before.asks.has(n) && x.send.to === to && readReport(x.send.path)?.text === text) return { n, note: `already in the outbox as ${n}` };
+				// 同一处、同一操作、同一份正文还开着：不重复登记
+				for (const [n, x] of before.sends) if (before.asks.has(n) && x.send.to === to && x.send.replaces === replaces && readReport(x.send.path)?.text === text) return { n, note: `already in the outbox as ${n}` };
+				// 发到同一处、同一份正文的上一次结果未知：可能已经到了，先去目标端核对，确认没到才登记（checked_unsent 写那个编号）
+				for (const n of before.sendUnknown) {
+					const x = before.sends.get(n);
+					if (x && x.send.to === to && readReport(x.send.path)?.text === text && p.checked_unsent !== n)
+						throw new Error(`#${n} sent the same text to ${target.label} and its result is unknown; it may have arrived. Check the target first; only if it did not arrive, call again with checked_unsent=${n}.`);
+				}
+				// 改稿只撤明确指出的那一张（revises），或同一个源文件发到同一处的上一版；独立的两条消息各留各的卡
+				if (p.revises !== undefined) {
+					const old = before.sends.get(p.revises);
+					if (!old || old.line !== line || !before.asks.has(p.revises) || before.releases.has(p.revises)) throw new Error(`revises=${p.revises} is not an open, unreleased outbox card of ${line}`);
+				}
 				const n = before.lastAsk + 1;
 				const path = freeze(line, n, text);
 				const hash = readReport(path)?.hash ?? "";
-				const send = { to, as: "本人", path, hash, ...(p.class?.trim() ? { class: p.class.trim() } : {}), ...(p.replaces?.trim() ? { replaces: p.replaces.trim() } : {}) };
+				const send = { to, as: "本人", path, hash, ...(p.class?.trim() ? { class: p.class.trim() } : {}), ...(replaces ? { replaces } : {}), ...(source ? { source } : {}) };
 				const replaced: number[] = [];
-				for (const [old, x] of before.sends) if (before.asks.has(old) && x.line === line && x.send.to === to && !before.releases.has(old)) {
-					record({ sid: s, kind: "ask_close", line, n: old, outcome: `改稿，换成 ${n}`, by: "model" }, ctx);
-					replaced.push(old);
-				}
+				for (const [old, x] of before.sends)
+					if (before.asks.has(old) && x.line === line && !before.releases.has(old) && (old === p.revises || (source && x.send.source === source && x.send.to === to))) {
+						record({ sid: s, kind: "ask_close", line, n: old, outcome: `改稿，换成 ${n}`, by: "model" }, ctx);
+						replaced.push(old);
+					}
 				const note = replaced.length ? ` Replaced unreleased earlier version ${replaced.join(", ")}.` : "";
-				const card = `${purpose}（发到 ${target.label}）`;
+				const card = replaces ? `${purpose}（改已发的消息 ${replaces}）` : `${purpose}（发到 ${target.label}）`;
 				// 用户整类放行过这一类、发给同一处：不出卡，按这一版放行
 				const cls = send.class ? before.classReleases.get(`${line}\0${send.class}`) : undefined;
 				if (cls && cls.to === to) {

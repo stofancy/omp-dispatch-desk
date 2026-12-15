@@ -376,3 +376,58 @@ test("待发送托盘记住复制过的回复，待办离开后自动清理", ()
 	expect(out.left).toBe(0);
 	expect(out.stored).toBeNull();
 });
+
+test("两条复制路径都失败时不亮「已复制」、不进待发送托盘，并展示可手动选中的完整回复", async () => {
+	const els = new Map<string, any>();
+	const el = (id: string): any => {
+		if (!els.has(id)) {
+			const cls = new Set<string>();
+			els.set(id, { hidden: true, innerHTML: "", value: "", textContent: "", style: {}, dataset: {}, classList: { add: (c: string) => cls.add(c), remove: (c: string) => cls.delete(c), contains: (c: string) => cls.has(c), has: (c: string) => cls.has(c) }, focus() {}, select() {}, setSelectionRange() {}, addEventListener() {}, closest: () => null, setAttribute() {}, append() {}, remove() {} });
+		}
+		return els.get(id);
+	};
+	let clickHandler: (e: unknown) => Promise<unknown> = async () => {};
+	const makeDoc = (execResult: boolean) => ({
+		addEventListener: (type: string, fn: any) => { if (type === "click") clickHandler = fn; },
+		querySelector: (s: string) => el(s),
+		querySelectorAll: () => [],
+		getElementById: (id: string) => el(`#${id}`),
+		createElement: () => ({ ...el("textarea"), style: {}, remove() {} }),
+		execCommand: () => execResult,
+		body: el("body"),
+		activeElement: null,
+	});
+	const reply = "101 明早，并附上较长的补充说明，确保弹层里是完整回复而不是被截断的提示";
+	const run = async (execResult: boolean, clipboard: unknown) => {
+		els.clear();
+		const tray = loadApp(`(() => {
+			replyTray = [];
+			data = { stats: { you: { tasks: [] } }, tasks: [] };
+			tasks = new Map();
+			return () => replyTray.map(e => e.key);
+		})()`, { document: makeDoc(execResult), navigator: { clipboard }, clearTimeout, setTimeout });
+		const btn = el("#btn");
+		btn.dataset = { copy: reply, trayKey: "ask:A:101", trayTask: "A", trayName: "任务 A", trayNo: "101", trayTitle: "选哪个？" };
+		btn.closest = (s: string) => (s.includes("[data-copy]") ? btn : null);
+		const ev = { target: { id: "btn", closest: btn.closest } };
+		await clickHandler(ev);
+		return { btn, pop: el("#pop"), toast: el("#toast"), tray: tray() };
+	};
+	// 非安全上下文：没有 navigator.clipboard，execCommand 也返回 false
+	const failed = await run(false, undefined);
+	expect(failed.btn.classList.contains("copied")).toBe(false);
+	expect(failed.toast.textContent).toBe("复制失败：请手动复制");
+	expect(failed.pop.hidden).toBe(false);
+	expect(failed.pop.innerHTML).toContain(reply);
+	expect(failed.tray).toEqual([]);
+	// 剪贴板 API 拒绝，execCommand 也失败：同样不算复制成功
+	const rejected = await run(false, { writeText: async () => { throw new Error("denied"); } });
+	expect(rejected.btn.classList.contains("copied")).toBe(false);
+	expect(rejected.toast.textContent).toBe("复制失败：请手动复制");
+	expect(rejected.tray).toEqual([]);
+	// 降级路径成功：亮起成功态
+	const fallback = await run(true, undefined);
+	expect(fallback.btn.classList.contains("copied")).toBe(true);
+	expect(fallback.toast.textContent).toContain("已复制");
+	expect(fallback.tray).toEqual(["ask:A:101"]);
+});

@@ -27,10 +27,10 @@ type RoleName = "dispatch" | "owner" | "direct" | "helper" | "direct-helper";
 // 直连会话的规则里有任务名占位符，测试里的任务名固定为 A，所以数字稳定；真实任务名更长，实际会多几个字符。
 // 占位符 {{language}} 等按默认参数展开（数据目录没有 config.json），比模板文件的 wc -m 少几十个字符。
 const BUDGET: Record<RoleName, { rules: number; chars: number; toolChars: number }> = {
-	dispatch: { rules: 77, chars: 8186, toolChars: 9631 },
-	owner: { rules: 39, chars: 3838, toolChars: 9631 },
-	direct: { rules: 13, chars: 1686, toolChars: 9149 },
-	helper: { rules: 6, chars: 824, toolChars: 9631 },
+	dispatch: { rules: 77, chars: 8186, toolChars: 9381 },
+	owner: { rules: 39, chars: 3838, toolChars: 9381 },
+	direct: { rules: 13, chars: 1686, toolChars: 8899 },
+	helper: { rules: 6, chars: 824, toolChars: 9381 },
 	"direct-helper": { rules: 6, chars: 824, toolChars: 0 },
 };
 // 设为 essential 的插件工具（说明+参数说明）在每个角色里的字符上限

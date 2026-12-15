@@ -15,6 +15,9 @@ if (args[0] === "session") {
 	process.exit(0);
 }
 appendFileSync(home + "/argv.log", JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
+const { rmSync } = await import("node:fs");
+// fail-once：还没就绪就退出（只这一次）；die-mid：收下叫醒消息、说一句过程话后进程退出
+if (existsSync(home + "/fail-once")) { rmSync(home + "/fail-once"); process.exit(1); }
 const out = o => process.stdout.write(JSON.stringify(o) + "\\n");
 out({ type: "ready" });
 for await (const line of console) {
@@ -22,6 +25,10 @@ for await (const line of console) {
 	if (f.type !== "prompt") continue;
 	appendFileSync(home + "/prompts.log", f.message + "\\n=====\\n");
 	out({ type: "response", id: f.id, command: "prompt", success: true, data: { agentInvoked: true } });
+	if (existsSync(home + "/die-mid")) {
+		out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "我先检查一下" }], usage: { cost: { total: 0.05 } } } });
+		process.exit(1);
+	}
 	out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "中间一句" }], usage: { cost: { total: 0.1 } } } });
 	out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "已按决定写好文件。" }], usage: { cost: { total: 0.15 } } } });
 	out({ type: "prompt_result", id: f.id, status: "completed", agentInvoked: true, sessionSettled: false });
@@ -138,5 +145,40 @@ test("等别人的事项到了催办日期叫醒一次，同一日期不再叫",
 	runner.tick();
 	await runner.idle();
 	assert.equal(prompts(), 1);
+	`);
+});
+
+test("叫醒消息没送进去：不算叫醒过，原因留着，退避期内不再试，过了再叫同一个决定；送进去后中途退出：不记成汇报、不重跑、健康文件报出", () => {
+	run(`
+	writeFileSync(HOME + "/fail-once", "");
+	decide(1);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 0);
+	assert.equal(events("background_turn")[0].status, "not_started");
+	let reg = bg.registrationOf("A");
+	assert.equal(reg.lastWake, undefined);
+	assert.equal(reg.failures, 1);
+	assert.ok(Date.parse(reg.retryAt) > Date.now());
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /没能续上会话/);
+	runner.tick();
+	await runner.idle();
+	assert.equal(events("background_turn").length, 1, "退避期内不试");
+	bg.writeRegistration({ ...reg, retryAt: new Date(Date.now() - 1000).toISOString() });
+	writeFileSync(HOME + "/die-mid", "");
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1);
+	assert.match(readFileSync(HOME + "/prompts.log", "utf8"), /用户的决定 #1/);
+	const turn = events("background_turn").at(-1);
+	assert.notEqual(turn.status, "completed");
+	assert.equal(readTable().tasks.get("A").report, undefined, "过程话不记成汇报");
+	reg = bg.registrationOf("A");
+	assert.ok(reg.lastWake);
+	assert.equal(reg.failures, undefined);
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /没有正常结束.*不会自动重跑/);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1, "送进去过的不重跑");
 	`);
 });

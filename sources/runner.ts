@@ -25,10 +25,19 @@ export const idle = () => Promise.all(running.values()).then(() => undefined);
 
 export interface TurnResult {
 	status: string; // completed / aborted / error / timeout / exited
+	admitted: boolean; // omp 收下了叫醒消息：之后的结果不论好坏都不重放，没收下的下一拍退避后再叫
 	usd: number;
-	reply: string;
+	reply: string; // 最后一条 assistant 消息的文字（以工具调用结尾的就是空的）
 	error?: string;
 }
+// 没能把叫醒消息送进去（omp 起不来、ready 前退出、prompt 被拒）：退避后再叫，原因留着。5 分钟起翻倍，最多一小时
+const RETRY_MS = (failures: number) => Math.min(5 * 60_000 * 2 ** Math.max(0, failures - 1), 60 * 60_000);
+const failed = new Map<string, string>(); // 任务 → 上一轮出的问题；下一轮正常完成前一直报在健康文件里
+let tickProblems: string[] = []; // 上一拍发现的问题（花费到顶、会话文件不在）
+const health = () => {
+	const all = [...tickProblems, ...failed.values()];
+	writeHealth("background", "后台任务", TICK_S * 4, all.length ? all.join("；") : undefined);
+};
 
 // 用户 omp -r 开着这个会话，或者别的进程在写它：omp 的租约查得到。查不了按占着处理，宁可晚叫
 export function leaseHeld(session: string): boolean {
@@ -88,6 +97,7 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 	let status = "exited";
 	let error: string | undefined;
 	let yielded = false;
+	let admitted = false;
 	const close = () => child.stdin.end();
 	const timer = setTimeout(() => {
 		status = "timeout";
@@ -108,10 +118,11 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 			const m = field(f, "message");
 			const cost = Number(field(field(field(m, "usage"), "cost"), "total") ?? 0);
 			if (Number.isFinite(cost)) usd += cost;
-			const text = textOf(m);
-			if (text) reply = text;
-		} else if (type === "prompt_result" && field(f, "id") === "wake") {
+			reply = textOf(m);
+		} else if (type === "response" && field(f, "id") === "wake" && field(f, "success") === true) admitted = true;
+		else if (type === "prompt_result" && field(f, "id") === "wake") {
 			yielded = true;
+			admitted = true;
 			if (status !== "timeout") status = String(field(f, "status") ?? "completed");
 			const e = field(f, "error");
 			if (e) error = String(field(e, "message") ?? e).slice(0, 300);
@@ -129,8 +140,8 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 	});
 	child.on("close", code => {
 		clearTimeout(timer);
-		if (!yielded && status === "exited" && code) error ??= `omp exited ${code}`;
-		resolve({ status, usd, reply, ...(error ? { error } : {}) });
+		if (!yielded && status === "exited") error ??= `omp exited ${code}${admitted ? "" : " before taking the wake message"}`;
+		resolve({ status, admitted, usd, reply, ...(error ? { error } : {}) });
 	});
 	return promise;
 }
@@ -139,12 +150,28 @@ const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, "").re
 
 async function wake(r: Registration, reasons: string[], chased: Record<string, string>): Promise<void> {
 	const started = Date.now();
-	writeRegistration({ ...r, lastWake: new Date(started).toISOString(), chased });
 	const sid = basename(r.session, ".jsonl");
 	const message = `[调度台] 后台叫醒（${new Date(started).toLocaleString("sv-SE").slice(0, 16)}）。原因：\n${reasons.map(x => `- ${x}`).join("\n")}`;
 	append({ sid, kind: "background_wake", line: r.task, reasons });
 	const res = await runTurn(r, message);
 	recordCost(r.task, res.usd);
+	if (!res.admitted) {
+		// 叫醒消息没送进去：原因都还没处理，lastWake 不动，退避后再叫
+		const failures = (r.failures ?? 0) + 1;
+		writeRegistration({ ...r, failures, retryAt: new Date(Date.now() + RETRY_MS(failures)).toISOString() });
+		failed.set(r.task, `${r.task}：后台没能续上会话（${res.error ?? res.status}），${Math.round(RETRY_MS(failures) / 60_000)} 分钟后再试`);
+		append({ sid, kind: "background_turn", line: r.task, status: "not_started", usd: 0, ...(res.error ? { error: res.error } : {}) });
+		return;
+	}
+	// 送进去了：这些原因算交给了这一轮。结果不明（超时、中途退出、出错）也不重放，可能已经做了外部动作，报出来让人核对
+	const { failures: _f, retryAt: _r, ...rest } = r;
+	writeRegistration({ ...rest, lastWake: new Date(started).toISOString(), chased });
+	if (res.status !== "completed") {
+		failed.set(r.task, `${r.task}：后台一轮没有正常结束（${res.status}${res.error ? `：${res.error}` : ""}），不会自动重跑；先看会话 omp -r ${sessionIdOf(r.session)} 再决定`);
+		append({ sid, kind: "background_turn", line: r.task, status: res.status, usd: Math.round(res.usd * 10000) / 10000, ...(res.error ? { error: res.error } : {}) });
+		return;
+	}
+	failed.delete(r.task);
 	if (res.reply) {
 		const rel = join("lines", r.task.replace(/[\\/:*?"<>|\s]+/g, "_"), "reports", `background-${stamp(started)}.md`);
 		mkdirSync(join(HOME, rel, ".."), { recursive: true });
@@ -162,6 +189,7 @@ export function tick(): void {
 	if (capped) problems.push(`今天后台已花 $${spent.toFixed(2)}，到了上限 $${cfg.daily_usd}，不再叫醒（config.json 的 background.daily_usd）`);
 	let l = readTable();
 	for (const r of readRegistrations()) {
+		if (running.has(r.task)) continue; // 正在跑：结束时 wake 自己写回登记
 		const t = l.tasks.get(r.task);
 		const sid = basename(r.session, ".jsonl");
 		if (!t || isDone(t.status)) {
@@ -175,7 +203,7 @@ export function tick(): void {
 			problems.push(`${r.task}：会话文件不在了（${r.session}）`);
 			continue;
 		}
-		if (running.has(r.task) || leaseHeld(r.session)) continue;
+		if ((r.retryAt && Date.parse(r.retryAt) > Date.now()) || leaseHeld(r.session)) continue;
 		claimInbox(r.task, sid);
 		l = readTable();
 		const w = wakeReasons(l, r);
@@ -184,10 +212,14 @@ export function tick(): void {
 			r.task,
 			wake(r, w.reasons, w.chased)
 				.catch(err => logError(`background ${r.task}`, err))
-				.finally(() => running.delete(r.task)),
+				.finally(() => {
+					running.delete(r.task);
+					health();
+				}),
 		);
 	}
-	writeHealth("background", "后台任务", TICK_S * 4, problems.length ? problems.join("；") : undefined);
+	tickProblems = problems;
+	health();
 }
 
 export function runBackground(): void {

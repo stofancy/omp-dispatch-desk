@@ -13,10 +13,12 @@ export interface Registration {
 	since: string;
 	lastWake?: string; // 上次叫醒的开始时间：这之后到的决定和消息才算新的
 	chased?: Record<string, string>; // 事项 → 已为哪个催办日期叫醒过，同一日期只叫醒一次
+	failures?: number; // 连续几次没能把叫醒消息送进去
+	retryAt?: string; // 送不进去后，这个时间之前不再试
 }
 
 export interface BackgroundConfig {
-	daily_usd: number; // 一天（本地日期）后台轮次花费的上限，到了就不再叫醒
+	daily_usd: number; // 一天（本地日期）已结算的后台花费到了这个数就不再开新轮；在跑的轮次结束才入账，可能超出，不是硬预算
 	max_running: number; // 同一时刻最多跑几个后台轮次
 }
 export const BACKGROUND_DEFAULTS: BackgroundConfig = { daily_usd: 30, max_running: 2 };

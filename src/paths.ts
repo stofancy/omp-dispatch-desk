@@ -32,4 +32,5 @@ export const HEADS = join(HOME, "state/heads"); // 每个会话一个文件：�
 export const HELD = join(HOME, "state/held"); // 每个主会话一个目录：子代理写好了、omp 还压着没送的交回
 export const HANDOFF = join(HOME, "state/handoff"); // 每个主会话一个文件：新派来接手有历史任务、还没成功记过账的负责 agent（主会话写，子代理读、记账成功后删）
 export const TRIAGE_LOG = join(HOME, "state/triage.jsonl"); // 接收程序分拣过的消息：拦下的只记在这里，不进收件箱
+export const GATE_LOG = join(HOME, "state/gate.jsonl"); // 远端写入闸门：每次认出的远端写入一行（影子模式只记不拦）
 export const SERVICE_STATE = join(HOME, "state/service.json"); // 常驻服务写的实际端口和 pid：状态栏和看板链接用它

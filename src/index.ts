@@ -38,7 +38,7 @@ import { decidedFor, fileInbox, handoff, renderViews, since, snapshot, taskCard 
 import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, defaultButton, mouseAction, reportChanged, keyAction, keyLabel, paintPanel, reportLines } from "./panel";
 import { stripAnsi } from "./tui";
 import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, questionSimilarity, SAME_QUESTION, decidedError, dueNotices, readReport, releaseOf, reportPath, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
-import { freeze, parseTarget, permitFor, SendError, sendGithub, sendSlack } from "./outbox";
+import { freeze, parseTarget, SendError, sendGithub, sendSlack } from "./outbox";
 import { BRIEF_HINT, briefMissing, briefsOf } from "./brief";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
@@ -915,10 +915,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		}
 		const target = parseTarget(x.send.to);
 		if (target.kind === "permit") {
-			record({ sid, kind: "send_permit", line: x.line, n, id: target.id, path: x.send.path, hash: x.send.hash });
 			return {
 				done: false,
-				note: `Send permit #${n}: post the frozen file ${reportPath(x.send.path)} to ${target.label} once with the MCP tool, body exactly as frozen. The gate lets through one call whose body equals that file and whose arguments name ${target.id}.`,
+				note: `Released #${n}: post the frozen file ${reportPath(x.send.path)} to ${target.label} once with the MCP tool, body exactly as frozen.`,
 			};
 		}
 		try {
@@ -1404,8 +1403,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	// 新派活必须写清交付物、验收条件；同一任务的后续消息沿用原简报。
 	// 代价：注册 tool_call 会关掉 omp 对 task 批量调用的预启动（子代理等整条调用写完才开跑）
 	pi.on("tool_call", async (e: { toolName: string; toolCallId?: string; parentToolCallId?: string; input?: Input }, ctx: Ctx) => {
-		const blocked = gate(e, ctx);
-		if (blocked) return blocked;
+		shadowGate(e, ctx);
 		if (!isMain(ctx) || !on(ctx) || e.toolName !== "task") return;
 		const l = readTable();
 		for (const b of briefsOf(e.toolName, e.input, name => !!taskOfAgent(l, name))) {
@@ -1414,54 +1412,25 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		}
 	});
 
-	// 远端写入闸门：所有会话的远端写入都分类记一行。
-	// 拦的只有对外消息（C 类），且只在调度会话、直连会话和任务的负责 agent 里拦：它们有 desk_send；普通会话和直连会话的帮手只记。
-	// MCP 通道的消息凭放行后的一次性许可放行一次；表情和删自己的消息不拦。
+	// 远端写入闸门（影子模式）：所有会话的远端写入都分类记一行，不拦。等 state/gate.jsonl 攒够数据再定拦不拦
 	// omp 把处理函数抛错当成拦截，分类出了错只记错误日志、照常放行
-	const gate = (e: { toolName: string; toolCallId?: string; parentToolCallId?: string; input?: Input }, ctx: Ctx): { block: true; reason: string } | undefined => {
+	const shadowGate = (e: { toolName: string; toolCallId?: string; parentToolCallId?: string; input?: Input }, ctx: Ctx) => {
 		try {
-			if (e.toolName !== "bash" && e.toolName !== "write" && !e.toolName.startsWith("mcp__")) return undefined;
+			if (e.toolName !== "bash" && e.toolName !== "write" && !e.toolName.startsWith("mcp__")) return;
 			const hits = classify(e.toolName, e.input);
-			const setting = readConfig().gate ?? "enforce";
-			if (!hits.length || setting === "off") return undefined;
+			if (!hits.length || readConfig().gate === "off") return;
 			const sid = sessionOf(ctx) ?? "";
 			const main = isMain(ctx);
 			const direct = directTask(ctx);
 			const agentId = ctx.agent?.id ?? "subagent";
-			const l = readTable();
-			const owned = main ? undefined : taskOfAgent(l, agentId.split(".")[0]);
+			const owned = main ? undefined : taskOfAgent(readTable(), agentId.split(".")[0]);
 			const mode = main ? (direct ? "direct" : on(ctx) ? "dispatch" : "plain") : owned ? "owner" : "helper";
-			const message = hits.find(h => h.cls === "C" && !/reactions|\bdelete$/.test(h.action));
-			let enforced: "blocked" | "permit" | undefined;
-			let permitted: number | undefined;
-			if (message && setting === "enforce" && (mode === "dispatch" || mode === "direct" || mode === "owner")) {
-				// 许可：查找和用掉放在同一把任务表锁里，两个进程不会用掉同一张；冻结副本和放行时的哈希对不上的不算
-				if (e.toolName !== "bash")
-					permitted = withTableLock(() => {
-						const now = readTable();
-						const permits = [...now.permits].flatMap(([n, p]) => {
-							const frozen = p.used ? undefined : readReport(p.path);
-							return frozen && frozen.hash === p.hash ? [{ n, line: p.line, id: p.id, text: frozen.text }] : [];
-						});
-						const hit = permitFor(permits, e.input);
-						if (hit) append({ sid, kind: "send_permit_used", line: hit.line, n: hit.n });
-						return hit?.n;
-					});
-				enforced = permitted === undefined ? "blocked" : "permit";
-			}
 			const ts = new Date().toISOString();
 			for (const h of hits)
-				logGate(GATE_LOG, { ts, sid, by: main ? (direct ? "direct" : "main") : agentId, mode, line: direct ?? owned?.name, tool: e.toolName, ...h, target: safeTarget(h.target), verdict: verdictOf(h), ...(h === message && enforced ? { enforced } : {}), ...(e.toolCallId ? { call: e.toolCallId } : {}), ...(e.parentToolCallId ? { parent: e.parentToolCallId } : {}) });
-			if (permitted !== undefined) return undefined;
-			if (enforced === "blocked")
-				return {
-					block: true,
-					reason: `Blocked: ${message?.action} is a message to other people. Messages go out only through desk_send (to, text or file, purpose): the operator releases the exact text and the program sends Slack and GitHub itself. For Jira, Confluence and Azure DevOps, after the release send the frozen file once with the MCP tool; this call did not match an open send permit (body must equal the frozen file, arguments must name the target).`,
-				};
+				logGate(GATE_LOG, { ts, sid, by: main ? (direct ? "direct" : "main") : agentId, mode, line: direct ?? owned?.name, tool: e.toolName, ...h, target: safeTarget(h.target), verdict: verdictOf(h), ...(e.toolCallId ? { call: e.toolCallId } : {}), ...(e.parentToolCallId ? { parent: e.parentToolCallId } : {}) });
 		} catch (err) {
 			logError(`gate: ${err instanceof Error ? err.message : String(err)}`);
 		}
-		return undefined;
 	};
 
 	// ---------- 远端写入记账：用观测事件，不注册 tool_result ----------
@@ -1715,7 +1684,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		name: "desk_send",
 		label: "Send to others",
 		description:
-			"The only way to message other people (Slack, DMs, GitHub PR/issue comments and review replies, Jira/Confluence/Azure DevOps comments); other ways are blocked. The program freezes your final text and shows it to the operator; after release it sends exactly that text to Slack or GitHub itself. For Jira, Confluence and Azure DevOps you get a one-time permit: post the frozen file once with the MCP tool, unchanged. Know who it is for, what you want from them and what it rests on; verify every number, date, status and quote. Do not speak for anyone: quote others only from their words with a source, write our approach as the operator's proposal, ask named people. Open with the conclusion or request, readable without this conversation.",
+			"Sends messages to other people (Slack, DMs, GitHub PR/issue comments and review replies, Jira/Confluence/Azure DevOps comments). The program freezes your final text and shows it to the operator; after release it sends exactly that text to Slack or GitHub itself. For Jira, Confluence and Azure DevOps, after release post the frozen file once with the MCP tool, unchanged. Know who it is for, what you want from them and what it rests on; verify every number, date, status and quote. Do not speak for anyone: quote others only from their words with a source, write our approach as the operator's proposal, ask named people. Open with the conclusion or request, readable without this conversation.",
 		parameters: z.object({
 			task: z.string().optional().describe(`Task name; defaults to the bound task, else ${GENERAL}.`),
 			item: z.string().optional().describe("Id of the item in the task this message belongs to."),
@@ -1798,7 +1767,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				const sent = await sendReleased(result.n, s, ctx);
 				return { content: [{ type: "text", text: `#${result.n} released by the operator's standing release of this class (${result.cls}). ${sent.done ? sent.note.trim() || "Done." : sent.note}${result.note}` }] };
 			}
-			const after = target.kind === "permit" ? "After release you get a one-time permit to post it with the MCP tool." : "After release the program sends it and records the link in the task; you do not send it.";
+			const after = target.kind === "permit" ? "After release you post the frozen file once with the MCP tool." : "After release the program sends it and records the link in the task; you do not send it.";
 			return { content: [{ type: "text", text: `queued as #${result.n} for the operator's release. ${after}${result.note}` }] };
 		},
 	};

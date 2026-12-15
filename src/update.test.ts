@@ -1172,41 +1172,21 @@ toolTest("用户 id 发私信、replaces 改已发消息、GitHub 评审评论�
 	server.stop(true);
 `);
 
-toolTest("闸门：调度、直连和负责 agent 里别的发消息途径被拦；MCP 通道凭一次性许可、正文一致才放行一次；普通会话和 warn 只记", SEND_PRELUDE + `
+toolTest("闸门只记不拦：调度会话和负责 agent 里的对外消息照常放行、记进 state/gate.jsonl；off 不记", SEND_PRELUDE + `
 	const call = (toolName, input, c = ctx) => on.get("tool_call")({ toolName, input }, c);
 	const slackCmd = { command: "slack-api.sh chat.postMessage channel=C0123456789 text=hi" };
-	const blocked = await call("bash", slackCmd);
-	assert.equal(blocked.block, true);
-	assert.match(blocked.reason, /desk_send/);
-	assert.equal(await call("bash", { command: "slack-api.sh reactions.add channel=C0123456789 name=eyes timestamp=1.2" }), undefined, "表情不拦");
+	assert.equal(await call("bash", slackCmd), undefined);
 	const owner = { ...ctx, agent: { kind: "sub", id: "TaskA" }, sessionManager: { getSessionFile: () => "main/TaskA.jsonl" } };
-	assert.equal((await call("bash", { command: "gh pr comment 7 --body hi" }, owner)).block, true);
-	// Jira：放行后给许可，负责 agent 用 MCP 发一次
-	await send({ task: "A", text: "已修复，见 PR #7", to: "CNP-1", purpose: "回复工单" });
-	const n = readTable().lastAsk;
-	await on.get("input")({ text: n + " 放行" }, ctx);
-	assert.equal(readTable().permits.get(n).used, false);
-	const mcp = body => call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-1", commentBody: body }, owner);
-	assert.equal((await mcp("已修复，见 PR #8")).block, true, "正文不一致不放行");
-	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-2", commentBody: "已修复，见 PR #7" }, owner)).block, true, "目标不一致不放行");
-	// 正文里提到目标不算目标：发到别的工单不放行
-	await send({ task: "A", text: "同步到 CNP-3 的结论", to: "CNP-3", purpose: "同步结论" });
-	const k = readTable().lastAsk;
-	await on.get("input")({ text: k + " 放行" }, ctx);
-	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-4", commentBody: "同步到 CNP-3 的结论" }, owner)).block, true);
-	// 放行后冻结副本被改：许可不再认
-	writeFileSync(join(HOME, "lines/A/outbox/" + k + ".md"), "被改过的结论");
-	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-3", commentBody: "被改过的结论" }, owner)).block, true, "改过的副本不认");
-	assert.equal(await mcp("已修复，见 PR #7\\n"), undefined, "正文一致（只差行尾空白）放行一次");
-	assert.equal(readTable().permits.get(n).used, true);
-	assert.equal((await mcp("已修复，见 PR #7")).block, true, "许可只用一次");
-	writeFileSync(join(HOME, "config.json"), JSON.stringify({ gate: "warn" }));
-	assert.equal(await call("bash", slackCmd), undefined, "warn 只记不拦");
+	assert.equal(await call("bash", { command: "gh pr comment 7 --body hi" }, owner), undefined);
+	assert.equal(await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-1", commentBody: "hi" }, owner), undefined);
+	const gate = () => readFileSync(join(HOME, "state/gate.jsonl"), "utf8").trim().split("\\n").map(l => JSON.parse(l));
+	const logged = gate();
+	assert.ok(logged.some(g => g.cls === "C" && g.mode === "dispatch") && logged.some(g => g.cls === "C" && g.mode === "owner"), JSON.stringify(logged));
+	assert.ok(logged.every(g => !("enforced" in g)));
+	writeFileSync(join(HOME, "config.json"), JSON.stringify({ gate: "off" }));
+	await call("bash", slackCmd);
+	assert.equal(gate().length, logged.length, "off 不记");
 	writeFileSync(join(HOME, "config.json"), "{}");
-	setOn("main", false);
-	assert.equal(await call("bash", slackCmd), undefined, "普通会话只记不拦");
-	const gate = readFileSync(join(HOME, "state/gate.jsonl"), "utf8").trim().split("\\n").map(l => JSON.parse(l));
-	assert.ok(gate.some(g => g.enforced === "blocked") && gate.some(g => g.enforced === "permit"));
 	server.stop(true);
 `);
 

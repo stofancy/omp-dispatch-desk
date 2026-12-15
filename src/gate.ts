@@ -259,7 +259,6 @@ export interface GateRecord extends GateHit {
 	line?: string;
 	tool: string;
 	verdict: GateVerdict;
-	enforced?: "blocked" | "permit"; // 真拦了，或凭发送许可放行了一次
 	call?: string; // 工具调用 id
 	parent?: string;
 }

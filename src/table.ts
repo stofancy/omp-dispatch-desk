@@ -58,7 +58,6 @@ export interface Table {
 	notified: Map<string, string>; // 待定或汇报的键 → 程序在会话里报过一行时的内容哈希：同一版只报一次
 	sends: Map<number, { line: string; send: Send }>; // 发件箱登记过的每一件（提问关了也留着：放行绑的那一版终稿）
 	sent: Map<number, string>; // 发件箱编号 → 程序发出后的链接：同一编号只发一次
-	permits: Map<number, { line: string; id: string; path: string; hash: string; used: boolean }>; // 发件箱编号 → 放行后给 MCP 通道的一次性发送许可（绑放行时的正文哈希）
 	sendUnknown: Set<number>; // 程序代发结果未知的编号（可能已到）：同一处同一正文重新登记前要先核对
 	noticeFrom?: string; // 程序从这时起在会话里报新汇报；之前登记的汇报不补报
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
@@ -155,7 +154,7 @@ export const EVENTS = join(TASKS, "events.jsonl");
 let cache: { key: string; table: Table } | undefined;
 
 export function foldEvents(rawLines: Iterable<string>): Table {
-	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sends: new Map(), sent: new Map(), permits: new Map(), sendUnknown: new Set(), unrecorded: new Map(), undelivered: new Map() };
+	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sends: new Map(), sent: new Map(), sendUnknown: new Set(), unrecorded: new Map(), undelivered: new Map() };
 	for (const raw of rawLines) {
 		if (!raw.trim()) continue;
 		try {
@@ -349,17 +348,9 @@ function fold(l: Table, ev: Ev): void {
 			l.asks.delete(n);
 			break;
 		}
-		case "send_permit":
-			if (typeof ev.n === "number") l.permits.set(ev.n, { line, id: String(ev.id ?? ""), path: String(ev.path ?? ""), hash: String(ev.hash ?? ""), used: false });
-			break;
 		case "send_unknown":
 			if (typeof ev.n === "number") l.sendUnknown.add(ev.n);
 			break;
-		case "send_permit_used": {
-			const p = l.permits.get(Number(ev.n));
-			if (p) p.used = true;
-			break;
-		}
 		case "decision":
 			l.decisions.push(ev);
 			if (typeof ev.block_hash === "string") l.decidedBlocks.set(ev.block_hash, { ts: ev.ts, ...(typeof ev.n === "number" ? { n: ev.n } : {}), text: String(ev.text ?? "") });

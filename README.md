@@ -232,7 +232,7 @@ Slack 需要一个开了 Socket Mode 的 Slack App：app-level token（`connecti
 
 私信、@你、任务登记的频道和 thread 一样要过分拣，不按「紧急」直送。频道里点名你又带问号的，模型判丢也改成叫醒。Slack 消息另补对话上下文给模型：你在这段对话里最后说的话、隔了几分钟。纯致谢不问模型直接丢。模型调用失败时这一批全部叫醒，并在「分拣」的健康状态里留一条错。
 
-到期提醒和 PR 的「可合并」「要求修改」「已合并」「检查没过」跳过模型分拣，直接进入 `inbox/new/`。「检查没过」按 PR 的当前提交算：GitHub 看 statusCheckRollup，Azure DevOps 看构建策略，Gitea 看提交状态；同一次提交只推一次，推了新提交重新算；某一家第一次启用时只记下现状，不补推已有的失败。到期提醒带紧急标记；这三类 PR 事件在插件认领时，归到任务的静默收入任务收件箱，归不到任务的送进主会话。GitHub 用 reviewDecision 和 mergeStateStatus 判断可合并，Azure DevOps 检查阻断策略，Gitea 看 mergeable、没人要求修改、提交检查全过。Gitea PR 被别人关闭（没合并）也推一次。单张 approve 票只更新 PR 状态，带正文时正文按评论处理。
+到期提醒和 PR 的「可合并」「要求修改」「已合并」「检查没过」跳过模型分拣，直接进入 `inbox/new/`。「检查没过」按 PR 的当前提交算：GitHub 看 statusCheckRollup，Azure DevOps 看构建策略，Gitea 看提交状态；同一次提交只推一次，推了新提交重新算；还没出现任何检查不算跑完，新提交头 30 分钟每轮查，已跑完的提交每小时复查一次以覆盖同一提交上的重跑；事件写进收件箱之后才记已推，写失败的下一轮重试；某一家第一次启用时只记下现状，不补推已有的失败。到期提醒带紧急标记；这三类 PR 事件在插件认领时，归到任务的静默收入任务收件箱，归不到任务的送进主会话。GitHub 用 reviewDecision 和 mergeStateStatus 判断可合并，Azure DevOps 检查阻断策略，Gitea 看 mergeable、没人要求修改、提交检查全过。Gitea PR 被别人关闭（没合并）也推一次。单张 approve 票只更新 PR 状态，带正文时正文按评论处理。
 
 任务里的事项关了，只挂在它身上的盯办（pr、source、artifacts 里的链接）跟着撤，接收程序不再读那里。
 

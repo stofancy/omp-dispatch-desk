@@ -84,11 +84,21 @@ def gh_event(who, where, link, *, note=None, **kw):
 # 每个打开的 PR 记下当前提交（head sha）的检查跑完没有、推过没有：同一次提交只推一次「检查没过」，推了新提交重新算。
 # 推的事件和「要求修改」同一级（wake=True，不过模型分拣）：归到任务的静默记进任务收件箱，归不到的叫醒主会话。
 # 某家第一次跑（state 里还没有它的 *_ci）只记下现状不推，免得上线时把所有 PR 早就挂着的失败一次全推出来。
+# 查不到任何检查（CI 还没登记）不算跑完：提交刚出现的前 CI_YOUNG 秒每轮都查；已经跑完（或始终没有检查）的提交每 CI_RECHECK 秒再查一次，覆盖同一提交上的重跑。
+# 「已推过」只在事件写进收件箱（或同键已在）之后才记；写失败时保持待推，下一轮不管游标变没变都重试。
+CI_YOUNG = 1800
+CI_RECHECK = 3600
+
+
+def now():
+    return time.time()
+
+
 GH_CI_FAILED = ("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ERROR")  # CheckRun.conclusion / StatusContext.state；CANCELLED、SKIPPED、NEUTRAL 不算没过
 
 
 def gh_checks(rollup):
-    """gh pr view --json statusCheckRollup → (全部跑完了没有, 没过的检查名)。"""
+    """gh pr view --json statusCheckRollup → (有没有观测到检查, 全部跑完了没有, 没过的检查名)。空结果是还没观测到，不算跑完。"""
     done, bad = True, []
     for c in rollup or []:
         if c.get("__typename") == "StatusContext":
@@ -99,39 +109,67 @@ def gh_checks(rollup):
             done = done and st is not None
         if st in GH_CI_FAILED:
             bad.append(name or "?")
-    return done, bad
+    observed = bool(rollup)
+    return observed, observed and done, bad
 
 
-def ci_seen(ci, key, sha, done, bad, quiet):
-    """记下这个 PR 当前提交的检查结论，返回要不要推「检查没过」。quiet：这一家第一次跑，只记不推。"""
+def ci_seen(ci, key, sha, observed, done, bad, quiet):
+    """记下这个 PR 当前提交的检查结论，返回要不要推「检查没过」。quiet：这一家第一次跑，只记不推（直接记成已推）。
+    推送成功后由调用方用 ci_sent 记已推；这里不记，写收件箱失败时才不会丢。"""
     prev = ci.get(key) or {}
-    reported = prev.get("sha") == sha and prev.get("reported", False)
-    ci[key] = {**prev, "sha": sha, "done": done, "reported": reported or bool(bad)}
-    return bool(bad) and not reported and not quiet
+    same = prev.get("sha") == sha
+    t = now()
+    reported = (same and prev.get("reported", False)) or (quiet and bool(bad))
+    ci[key] = {**prev, "sha": sha, "seen": observed, "done": done, "bad": bool(bad), "reported": reported,
+               "at": prev.get("at", t) if same else t, "checked": t}
+    return bool(bad) and not reported
+
+
+def ci_sent(ci, key):
+    ci[key]["reported"] = True
+
+
+def ci_due(prev, same):
+    """这个 PR 的检查这一轮要不要查。same：提交没变（GitHub 看 PR 的 updatedAt，另两家看 head sha）。"""
+    if not prev or not same:
+        return True
+    if prev.get("reported"):  # 这次提交已经推过：再查也不会再推
+        return False
+    if prev.get("bad"):  # 失败还没推出去（收件箱写失败）：每轮重试
+        return True
+    t = now()
+    if not prev.get("seen"):  # 还没登记任何检查：新提交头一阵子每轮查，之后按低频
+        if t - prev.get("at", 0) < CI_YOUNG:
+            return True
+    elif not prev.get("done"):  # 在跑
+        return True
+    return t - prev.get("checked", 0) >= CI_RECHECK
 
 
 def ado_checks(evaluations):
-    """ADO 策略评估里的构建策略（Build）→ (全部跑完了没有, 没过的构建名)。rejected 算没过；queued、running 算没跑完。"""
-    done, bad = True, []
+    """ADO 策略评估里的构建策略（Build）→ (有没有观测到构建, 全部跑完了没有, 没过的构建名)。rejected 算没过；queued、running 算没跑完。"""
+    done, bad, observed = True, [], False
     for e in evaluations:
         cfg = e.get("configuration") or {}
         if ((cfg.get("type") or {}).get("displayName")) != "Build" or not cfg.get("isEnabled", True):
             continue
+        observed = True
         done = done and e.get("status") not in ("queued", "running")
         if e.get("status") == "rejected":
             bad.append((e.get("context") or {}).get("buildDefinitionName") or "Build")
-    return done, bad
+    return observed, done and observed, bad
 
 
 def gitea_checks(status):
-    """Gitea 提交状态 → (全部跑完了没有, 没过的检查名)。failure、error 算没过；pending 算没跑完。"""
+    """Gitea 提交状态 → (有没有观测到检查, 全部跑完了没有, 没过的检查名)。failure、error 算没过；pending 算没跑完。"""
     done, bad = True, []
+    observed = bool(status.get("statuses"))
     for s in status.get("statuses") or []:
         st = s.get("status")
         done = done and st != "pending"
         if st in ("failure", "error"):
             bad.append(s.get("context") or "?")
-    return done, bad
+    return observed, done and observed, bad
 
 
 def ci_event(source, where, link, sha, bad, line):
@@ -248,12 +286,13 @@ def github(state, watched, failed):
         repo, n = pr["repository"]["nameWithOwner"], pr["number"]
         where = f"{repo}#{n} {pr['title'][:60]}"
         prev_ci = ci.get(url) or {}
-        if not (prev_ci.get("done") and prev_ci.get("updated") == pr["updatedAt"]):  # 检查都跑完、PR 之后没动过（推新提交会动）就不再查
+        if ci_due(prev_ci, prev_ci.get("updated") == pr["updatedAt"]):  # PR 没动过（推新提交会动）且检查已结束，就只低频复查
             try:
                 v = run_json(["gh", "pr", "view", str(n), "-R", repo, "--json", "headRefOid,statusCheckRollup"])
-                done, bad = gh_checks(v.get("statusCheckRollup"))
-                if ci_seen(ci, url, v.get("headRefOid"), done, bad, quiet):
+                observed, done, bad = gh_checks(v.get("statusCheckRollup"))
+                if ci_seen(ci, url, v.get("headRefOid"), observed, done, bad, quiet):
                     ci_event("github", where, f"{url}/checks", v.get("headRefOid"), bad, line)
+                    ci_sent(ci, url)
                 ci[url]["updated"] = pr["updatedAt"]
             except Exception as exc:  # 读不了下一轮再查，不影响评论和别的 PR
                 failed.append(f"github {repo}#{n} checks: {exc}")
@@ -342,11 +381,12 @@ def ado(state, org, watched, failed):
         votes = {r["displayName"]: r.get("vote", 0) for r in pr.get("reviewers", []) if r.get("id") != me}
         sha = (pr.get("lastMergeSourceCommit") or {}).get("commitId")
         prev_ci = ci.get(link) or {}
-        if not (prev_ci.get("done") and prev_ci.get("sha") == sha):  # 构建都跑完、没推新提交就不再查
+        if ci_due(prev_ci, prev_ci.get("sha") == sha):  # 没推新提交且构建已结束，就只低频复查
             try:
-                done, bad = ado_checks(run_json([*rest, f"{base}/{repo['project']['id']}/_apis/policy/evaluations?artifactId=vstfs:///CodeReview/CodeReviewId/{repo['project']['id']}/{pid}&api-version=7.1-preview.1"])["value"])
-                if ci_seen(ci, link, sha, done, bad, quiet):
+                observed, done, bad = ado_checks(run_json([*rest, f"{base}/{repo['project']['id']}/_apis/policy/evaluations?artifactId=vstfs:///CodeReview/CodeReviewId/{repo['project']['id']}/{pid}&api-version=7.1-preview.1"])["value"])
+                if ci_seen(ci, link, sha, observed, done, bad, quiet):
                     ci_event("ado", where, link, sha, bad, line)
+                    ci_sent(ci, link)
             except Exception as exc:
                 failed.append(f"ado {repo['name']}!{pid} checks: {exc}")
         prev = seen.get(key)
@@ -492,11 +532,12 @@ def gitea(state, cfg, watched, failed):
         prev_ci = ci.get(url) or {}
         if not is_open:
             ci.pop(url, None)
-        elif sha and not (prev_ci.get("done") and prev_ci.get("sha") == sha):
+        elif sha and ci_due(prev_ci, prev_ci.get("sha") == sha):
             try:
-                done, bad = gitea_checks(api(f"repos/{repo}/commits/{sha}/status") or {})
-                if ci_seen(ci, url, sha, done, bad, quiet):
+                observed, done, bad = gitea_checks(api(f"repos/{repo}/commits/{sha}/status") or {})
+                if ci_seen(ci, url, sha, observed, done, bad, quiet):
                     ci_event("gitea", where, p.get("html_url") or url, sha, bad, line)
+                    ci_sent(ci, url)
             except Exception as exc:
                 failed.append(f"gitea {repo}#{n} checks: {exc}")
         if prev is None:  # 第一次看到只记下当前位置；已经结束的只记终态不推

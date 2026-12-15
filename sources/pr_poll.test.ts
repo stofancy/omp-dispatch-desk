@@ -327,11 +327,11 @@ rnd()`);
 	expect(out.notes).toEqual(["review APPROVED: ready to merge"]);
 });
 
-test("gh_checks: 跑完才算 done；FAILURE、TIMED_OUT、状态 ERROR 算没过，CANCELLED、SKIPPED 不算", () => {
+test("gh_checks: 跑完才算 done，空结果是还没观测到；FAILURE、TIMED_OUT、状态 ERROR 算没过，CANCELLED、SKIPPED 不算", () => {
 	expect(py(`run = lambda n, s, c=None: {"__typename": "CheckRun", "name": n, "status": s, "conclusion": c}
 ctx = lambda n, s: {"__typename": "StatusContext", "context": n, "state": s}
 print(json.dumps([gh_checks([run("a", "COMPLETED", "SUCCESS"), run("b", "IN_PROGRESS")]), gh_checks([run("a", "COMPLETED", "FAILURE"), run("b", "COMPLETED", "CANCELLED"), run("c", "COMPLETED", "TIMED_OUT"), ctx("d", "ERROR"), ctx("e", "PENDING")]), gh_checks(None)]))`))
-		.toEqual([[false, []], [false, ["a", "c", "d"]], [true, []]]);
+		.toEqual([[true, false, []], [true, false, ["a", "c", "d"]], [false, false, []]]);
 });
 
 test("GitHub 检查没过：首次启用只记不推；同一次提交只推一次、叫醒级；推新提交再挂再推；没过的检查名写进正文", () => {
@@ -365,12 +365,108 @@ print(json.dumps(out))`) as Array<Array<[string, string, string]>>;
 	expect(out).toEqual([[], [], [failed("没过的检查：test")], [failed("没过的检查：test")], [failed("没过的检查：test"), failed("没过的检查：test")]]);
 });
 
-test("ado_checks、gitea_checks: 只看构建策略和提交状态；没跑完不算 done，rejected、failure、error 算没过", () => {
+// 假 gh + 假时钟：同一个 PR（别人开的、任务登记的），检查结果、updatedAt、时间由测试给；事件读收件箱文件
+const ciSim = (rounds: string) => py(`
+import pr_poll, glob
+H = os.environ["DISPATCH_DESK_HOME"]
+URL = "https://github.com/o/r/pull/7"
+R = {"sha": "s1", "roll": [], "t": 1}
+CLOCK = [1_000_000.0]
+pr_poll.now = lambda: CLOCK[0]
+CALLS = [0]
+run = lambda n, c: {"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": c}
+def fake(args):
+    a = " ".join(args)
+    if "search prs" in a: return []
+    if args[:2] == ["gh", "api"] and args[2].endswith("/pulls/7"): return {"state": "open", "html_url": URL, "number": 7, "title": "t", "updated_at": f"2026-01-0{R['t']}T00:00:00Z"}
+    if args[:3] == ["gh", "pr", "view"]:
+        CALLS[0] += 1
+        return {"headRefOid": R["sha"], "statusCheckRollup": R["roll"]}
+    return []
+pr_poll.run_json = fake
+S = {"gh_me": "me", "gh": {}}
+PLAN = [{"repo": "o/r", "number": 7, "task": "T"}]
+FAILED = []
+def rnd(roll, t=1, sha="s1", minutes=0):
+    CLOCK[0] += minutes * 60
+    R.update(t=t, sha=sha, roll=roll)
+    pr_poll.github(S, PLAN, FAILED)
+def notes():
+    return [json.load(open(p))["note"] for p in glob.glob(H + "/inbox/*/*.json")]
+${rounds}
+print(json.dumps({"notes": notes(), "failed": FAILED, "calls": CALLS[0]}))`) as { notes: string[]; failed: string[]; calls: number };
+
+test("GitHub 检查：刚提交时空结果不算跑完，PR 的 updatedAt 没变、之后才出现的失败照样入箱，只推一次", () => {
+	const out = ciSim(`
+rnd([])
+rnd([], minutes=5)
+rnd([run("build", "FAILURE")], minutes=5)
+rnd([run("build", "FAILURE")], minutes=5)`);
+	expect(out).toMatchObject({ notes: ["checks failed"], failed: [], calls: 3 });
+});
+
+test("GitHub 检查：已跑完（或始终没有检查）的提交低频复查，同一提交上重跑失败也会入箱；推过的提交不再查", () => {
+	const out = ciSim(`
+rnd([run("build", "SUCCESS")])
+rnd([run("build", "SUCCESS")], minutes=10)
+rnd([run("build", "SUCCESS")], minutes=40)
+rnd([run("build", "FAILURE")], minutes=20)
+rnd([run("build", "FAILURE")], minutes=120)`);
+	// 第 1 轮首次启用只记基线；第 2、3 轮在复查间隔内不查；第 4 轮（>1 小时）复查到失败入箱；第 5 轮已推过不再查
+	expect(out).toMatchObject({ notes: ["checks failed"], failed: [], calls: 2 });
+});
+
+test("GitHub 检查：收件箱写失败时不记已推，恢复后（PR 没动过）补推且只推一次", () => {
+	const out = ciSim(`
+real = pr_poll.write_event
+BROKEN = [True]
+def flaky(*a, **k):
+    if BROKEN[0]: raise OSError("disk full")
+    return real(*a, **k)
+pr_poll.write_event = flaky
+rnd([])
+rnd([run("build", "FAILURE")], minutes=5)
+BROKEN[0] = False
+rnd([run("build", "FAILURE")], minutes=5)
+rnd([run("build", "FAILURE")], minutes=5)`);
+	expect(out.notes).toEqual(["checks failed"]);
+	expect(out.failed).toHaveLength(1);
+});
+
+test("Gitea 检查：提交状态为空时不算跑完，之后同一 sha 出现失败照样入箱", () => {
+	const out = py(`
+import pr_poll, glob
+H = os.environ["DISPATCH_DESK_HOME"]
+URL = "https://git.example/o/r/pulls/7"
+CLOCK = [1_000_000.0]
+pr_poll.now = lambda: CLOCK[0]
+R = {"statuses": []}
+def fake(args):
+    path = args[-1]
+    if path == "user": return {"login": "me"}
+    if path == "repos/o/r/pulls/7": return {"state": "open", "merged": False, "title": "t", "html_url": URL, "user": {"login": "bob"}, "head": {"sha": "abc"}, "base": {"ref": "main"}}
+    if path == "repos/o/r/commits/abc/status": return {"statuses": R["statuses"]}
+    return []
+pr_poll.run_json = fake
+S = {}
+CFG = {"url": "https://git.example/"}
+PLAN = [{"repo": "o/r", "number": 7, "task": "T"}]
+FAILED = []
+pr_poll.gitea(S, CFG, PLAN, FAILED)
+CLOCK[0] += 300
+R["statuses"] = [{"context": "ci/test", "status": "failure"}]
+pr_poll.gitea(S, CFG, PLAN, FAILED)
+pr_poll.gitea(S, CFG, PLAN, FAILED)
+print(json.dumps([[json.load(open(p))["note"] for p in glob.glob(H + "/inbox/*/*.json")], FAILED]))`);
+	expect(out).toEqual([["checks failed"], []]);
+});
+
+test("ado_checks、gitea_checks: 只看构建策略和提交状态；没观测到检查或没跑完都不算 done，rejected、failure、error 算没过", () => {
 	expect(py(`ev = lambda t, s, name=None: {"status": s, "configuration": {"type": {"displayName": t}, "isBlocking": True}, "context": {"buildDefinitionName": name} if name else None}
 st = lambda c, s: {"context": c, "status": s}
-print(json.dumps([ado_checks([ev("Required reviewers", "rejected"), ev("Build", "approved", "CI")]), ado_checks([ev("Build", "rejected", "SOL-CI"), ev("Build", "queued", "Other")]),
+print(json.dumps([ado_checks([ev("Required reviewers", "rejected"), ev("Build", "approved", "CI")]), ado_checks([ev("Build", "rejected", "SOL-CI"), ev("Build", "queued", "Other")]), ado_checks([ev("Required reviewers", "approved")]),
   gitea_checks({"statuses": [st("a", "success"), st("b", "failure"), st("c", "error")]}), gitea_checks({"statuses": [st("a", "pending")]}), gitea_checks({})]))`))
-		.toEqual([[true, []], [false, ["SOL-CI"]], [true, ["b", "c"]], [false, []], [true, []]]);
+		.toEqual([[true, true, []], [true, false, ["SOL-CI"]], [false, false, []], [true, true, ["b", "c"]], [true, false, []], [false, false, []]]);
 });
 
 test("tea api 遇到 HTTP 4xx 仍退出 0：按 -i 打出的状态行判成错误", () => {

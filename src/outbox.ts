@@ -114,12 +114,8 @@ export async function sendSlack(t: Extract<Target, { kind: "slack" }>, text: str
 		await slackCall(token, "chat.update", { channel: old.channel, ts: msgTs, text });
 		return { type: "slack.update", target: old.channel, link: link(old.channel, msgTs, old.thread) };
 	}
-	let channel = t.channel;
-	if (!channel && t.user) {
-		const opened = await slackCall(token, "conversations.open", { users: t.user });
-		channel = String(field(opened.channel, "id") ?? "");
-		if (!channel) throw new Error(`Slack conversations.open returned no channel for ${t.user}`);
-	}
+	// 用户 id 直接当 channel 发私信：只要 chat:write；conversations.open 要 im:write，用户的 token 没有
+	const channel = t.channel ?? t.user;
 	const out = await slackCall(token, "chat.postMessage", { channel, text, ...(t.thread ? { thread_ts: t.thread } : {}) });
 	const ts = String(out.ts ?? "");
 	return { type: "slack.postMessage", target: String(out.channel ?? channel), link: ts ? link(String(out.channel ?? channel), ts, t.thread) : "" };

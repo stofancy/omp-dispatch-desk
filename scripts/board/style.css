@@ -657,6 +657,136 @@ pre#share{white-space:pre-wrap; font:12.5px/1.7 var(--font-mono); background:var
 .legend{display:flex; gap:5px 14px; flex-wrap:wrap; font-size:12.5px; color:var(--text-2)}
 .legend small{font:11.5px var(--font-mono); color:var(--muted)}
 
+/* ---------- 离开后的变化回顾 ---------- */
+.recap{display:flex; align-items:flex-start; gap:11px; margin-bottom:16px; padding:12px 14px; border:1px solid var(--accent-line); border-radius:14px; background:linear-gradient(135deg,var(--accent-soft),color-mix(in srgb,var(--surface) 72%,transparent)); box-shadow:var(--shadow-sm)}
+.recap-spark{flex:none; width:28px; height:28px; border-radius:9px; display:grid; place-items:center; background:var(--accent); color:var(--accent-ink)}
+.recap-main{flex:1; min-width:0}
+.recap-title{font:600 12.5px var(--font-sans); color:var(--text); margin-bottom:6px; line-height:1.5}
+.recap-chips{display:flex; flex-wrap:wrap; gap:5px 6px}
+.rc-chip{display:inline-flex; align-items:center; gap:2px; padding:2px 9px; border:1px solid var(--border); border-radius:var(--radius-pill); background:var(--surface); color:var(--text-2); font-size:12px; line-height:1.6; white-space:nowrap; transition:border-color .15s, transform .15s}
+.rc-chip b{font:600 12px var(--font-mono); margin-right:3px}
+.rc-chip.warm{color:var(--accent); border-color:var(--accent-line); background:color-mix(in srgb,var(--accent) 9%,var(--surface))}
+.rc-chip.green{color:var(--done); border-color:color-mix(in srgb,var(--done) 40%,var(--border)); background:color-mix(in srgb,var(--done) 7%,var(--surface))}
+.rc-chip.red{color:var(--danger); border-color:color-mix(in srgb,var(--danger) 40%,var(--border)); background:color-mix(in srgb,var(--danger) 7%,var(--surface))}
+.rc-chip.muted{color:var(--muted)}
+button.rc-chip:hover, a.rc-chip:hover{border-color:var(--border-strong); transform:translateY(-1px)}
+.recap-ok{flex:none; font:11.5px var(--font-mono); color:var(--muted); padding:4px 6px; border-radius:7px; white-space:nowrap}
+.recap-ok:hover{color:var(--text); background:var(--surface-2)}
+.focus-enter{gap:7px}
+.focus-enter b{font:600 12px var(--font-mono); padding:1px 7px; border-radius:var(--radius-pill); background:rgba(0,0,0,.14)}
+html[data-theme="light"] .focus-enter b{background:rgba(255,255,255,.22)}
+
+/* ---------- 专注队列：一次只看一件非你不可的事 ---------- */
+#focus{position:fixed; inset:0; z-index:60; overflow-y:auto; outline:none; color:var(--text); background:radial-gradient(900px 520px at 50% -12%,var(--accent-soft),transparent 65%),radial-gradient(760px 520px at 92% 112%,var(--glow),transparent 66%),color-mix(in srgb,var(--bg) 86%,transparent); backdrop-filter:blur(20px) saturate(120%)}
+body.focus-open{overflow:hidden}
+body.focus-open #tray{display:none}
+.focus-shell{width:100%; max-width:1240px; min-height:100%; margin:0 auto; padding:18px clamp(16px,3vw,36px) 24px; display:flex; flex-direction:column}
+.focus-bar{display:flex; align-items:center; gap:18px; flex-wrap:wrap; padding:4px 2px 18px}
+.focus-brand{display:flex; align-items:center; gap:10px; flex:none}
+.focus-mark{width:36px; height:36px; display:grid; place-items:center; border-radius:11px; background:var(--accent-soft); border:1px solid var(--accent-line); color:var(--accent)}
+.focus-brand b{display:block; font:600 14px var(--font-sans); color:var(--hi); letter-spacing:.02em}
+.focus-brand small{display:block; font:10.5px var(--font-mono); color:var(--muted); letter-spacing:.04em; margin-top:2px}
+.focus-progress-wrap{flex:1; min-width:150px; display:flex; align-items:center; justify-content:center; gap:12px}
+.focus-count{font:11.5px var(--font-mono); color:var(--muted); white-space:nowrap}
+.focus-count b{font-weight:600; font-size:14px; color:var(--hi)}
+.focus-progress{display:flex; align-items:center; gap:4px}
+.focus-progress i{display:block; width:24px; height:4px; border-radius:3px; background:var(--surface-3); transition:background .2s,width .2s}
+.focus-progress i.seen{background:color-mix(in srgb,var(--accent) 45%,var(--surface-3))}
+.focus-progress i.cur{width:42px; background:var(--accent); box-shadow:0 0 12px var(--accent-soft)}
+.focus-progress i.copied{background:var(--done)}
+.focus-actions{display:flex; align-items:center; gap:8px; flex:none}
+.tray-open-btn{gap:6px}
+.tray-open-btn b{font:600 11.5px var(--font-mono); color:var(--accent)}
+.tray-open-btn:disabled{opacity:.45}
+.focus-stage{flex:1; position:relative; display:flex; align-items:center; justify-content:center; padding:10px 0 22px; perspective:1200px}
+.focus-stack{position:absolute; left:50%; top:50%; width:min(760px,100%); height:380px; transform:translate(-50%,-50%); pointer-events:none}
+.focus-stack i{position:absolute; left:50%; top:0; width:100%; height:100%; border-radius:26px; background:var(--surface); border:1px solid var(--border); transform-origin:center top}
+.focus-stack i:nth-child(1){transform:translateX(-50%) translateY(20px) scale(.94); opacity:.48}
+.focus-stack i:nth-child(2){transform:translateX(-50%) translateY(10px) scale(.97); opacity:.74}
+.focus-stack i:nth-child(3){display:none}
+.focus-card{position:relative; z-index:1; width:min(760px,100%); background:var(--surface); border:1px solid var(--accent-line); border-radius:26px; padding:clamp(22px,3.2vw,36px); box-shadow:0 30px 90px rgba(0,0,0,.42), inset 0 1px 0 rgba(255,255,255,.04); animation:focusCardIn .28s cubic-bezier(.2,.8,.2,1)}
+@keyframes focusCardIn{from{opacity:0; transform:translateY(10px) scale(.985)}to{opacity:1; transform:none}}
+.focus-item{border-color:color-mix(in srgb,var(--cold) 45%,var(--border))}
+.focus-meta{display:flex; flex-wrap:wrap; align-items:center; gap:7px 10px; margin-bottom:14px; font:11.5px var(--font-mono); color:var(--muted)}
+.focus-meta .tk-kind{flex:none}
+.tk-kind.cold{background:color-mix(in srgb,var(--cold) 15%,var(--surface)); border:1px solid color-mix(in srgb,var(--cold) 40%,transparent); color:var(--cold)}
+html[data-theme="light"] .tk-kind.cold{color:#055e7a; background:color-mix(in srgb,var(--cold) 12%,var(--surface)); border-color:color-mix(in srgb,var(--cold) 42%,transparent)}
+.focus-wait{white-space:nowrap}
+.focus-copied-badge{display:inline-flex; align-items:center; gap:4px; padding:1px 8px; border-radius:var(--radius-pill); border:1px solid color-mix(in srgb,var(--done) 40%,transparent); background:color-mix(in srgb,var(--done) 12%,transparent); color:var(--done); font:600 11px var(--font-mono)}
+.focus-q{font:600 clamp(22px,2.5vw,30px)/1.35 var(--font-display); color:var(--hi); letter-spacing:-.01em; margin:0 0 10px}
+.focus-evidence{display:flex; flex-wrap:wrap; align-items:center; gap:7px; margin-top:6px; font-size:12.5px}
+.focus-bg{margin:10px 0 0; color:var(--text-2); font-size:14px; line-height:1.75; max-width:68ch}
+.focus-context{display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; margin-top:14px; font-size:13px; color:var(--muted)}
+.focus-about{display:inline-flex; align-items:center; gap:7px; padding:6px 10px; border:1px solid var(--border); border-radius:9px; background:var(--surface-2); color:var(--text-2); font-size:12.5px; transition:border-color .15s,color .15s}
+.focus-about:hover{border-color:var(--border-strong); color:var(--text)}
+.focus-about span:first-child{font:11px var(--font-mono); color:var(--muted)}
+.focus-about b{font-weight:500; color:var(--text)}
+.focus-about i{font-style:normal; color:var(--accent)}
+.focus-read{display:inline-flex; flex-wrap:wrap; align-items:center; gap:5px 9px}
+.focus-read>span:first-child{font:11px var(--font-mono); color:var(--muted); letter-spacing:.04em}
+.focus-opts{display:grid; gap:9px; margin-top:18px}
+.fopt{display:flex; align-items:flex-start; gap:12px; width:100%; padding:13px 14px; border:1px solid var(--border); border-radius:14px; background:color-mix(in srgb,var(--surface-2) 55%,transparent); color:var(--text-2); text-align:left; transition:border-color .15s, background .15s, transform .15s, box-shadow .15s}
+.fopt:hover,.fopt:focus-visible{border-color:var(--border-strong); background:var(--surface-2); transform:translateY(-1px); box-shadow:var(--shadow-sm)}
+.fopt.rec{border-color:var(--accent-line); background:color-mix(in srgb,var(--accent) 9%,var(--surface)); box-shadow:inset 3px 0 0 var(--accent)}
+.fopt-key{width:28px; height:28px; flex:none; display:grid; place-items:center; border-radius:9px; background:var(--surface-3); border:1px solid var(--border); font:600 12px var(--font-mono); color:var(--text-2)}
+.fopt.rec .fopt-key{background:var(--accent); color:var(--accent-ink); border-color:transparent}
+html[data-theme="light"] .fopt.rec .fopt-key{color:#fffaf2}
+.fopt-body{flex:1; min-width:0; display:flex; flex-direction:column; gap:3px}
+.fopt-title{display:flex; flex-wrap:wrap; align-items:center; gap:5px 8px}
+.fopt-title b{font:600 15px var(--font-sans); color:var(--text)}
+.fopt-desc{font-size:13px; color:var(--text-2); line-height:1.6}
+.fopt-go{flex:none; display:inline-flex; align-items:center; gap:5px; font:11.5px var(--font-mono); color:var(--muted); margin-top:5px; white-space:nowrap}
+.fopt:hover .fopt-go{color:var(--accent)}
+.fopt.copied{border-color:var(--done)!important; background:color-mix(in srgb,var(--done) 10%,var(--surface))!important}
+.fopt.copied .fopt-title b{color:var(--done)}
+.focus-why{display:flex; gap:10px; align-items:flex-start; margin-top:14px; padding:11px 13px; border-left:2px solid var(--accent-line); border-radius:0 10px 10px 0; background:var(--accent-soft); font-size:13px; color:var(--text-2); line-height:1.65}
+.focus-why b{flex:none; padding-top:2px; font:600 11px var(--font-mono); letter-spacing:.04em; color:var(--accent)}
+.focus-next{display:flex; flex-wrap:wrap; gap:8px 12px; align-items:baseline; margin-top:16px; padding:12px 14px; border:1px solid var(--border); border-radius:12px; background:var(--surface-2); font-size:14px}
+.focus-next span{font:11px var(--font-mono); color:var(--muted); letter-spacing:.05em}
+.focus-next b{font-weight:500; color:var(--text); line-height:1.65}
+.focus-foot{display:flex; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; gap:14px; margin-top:22px; padding-top:18px; border-top:1px solid var(--border)}
+.focus-primary-wrap{flex:1 1 260px; min-width:0; display:flex; flex-direction:column; gap:6px}
+.focus-copy{align-self:flex-start; gap:10px; padding:10px 16px; border-radius:11px; font-size:13.5px}
+.focus-copy kbd{background:rgba(0,0,0,.14); border-color:rgba(0,0,0,.18); color:inherit}
+html[data-theme="light"] .focus-copy kbd{background:rgba(255,255,255,.22); border-color:rgba(255,255,255,.28)}
+.focus-hint{font-size:11.5px; color:var(--muted); line-height:1.55}
+.focus-nav{display:flex; gap:8px; flex:none}
+.focus-footnote{padding:6px 0 0; text-align:center; font:11.5px var(--font-mono); color:var(--muted); line-height:1.6}
+.focus-complete{max-width:580px; margin:0 auto; text-align:center; border-color:var(--accent-line)}
+.focus-complete-icon{width:64px; height:64px; margin:0 auto 18px; display:grid; place-items:center; border-radius:50%; border:1px solid var(--accent-line); background:var(--accent-soft); color:var(--accent)}
+.focus-eyebrow{font:600 11px var(--font-mono); letter-spacing:.12em; color:var(--accent); margin-bottom:8px}
+.focus-complete h2{font:600 26px/1.35 var(--font-display); color:var(--hi); margin:0 0 10px; display:block; letter-spacing:0}
+.focus-complete p{color:var(--text-2); margin:0 auto 20px; max-width:46ch; line-height:1.75; font-size:14px}
+.focus-complete-actions{display:flex; flex-wrap:wrap; justify-content:center; gap:8px}
+.focus-complete-note{margin-top:16px; font-size:12px; color:var(--muted)}
+
+/* ---------- 待发送回复托盘 ---------- */
+#tray{position:fixed; right:22px; bottom:22px; z-index:68}
+.tray-fab{display:flex; align-items:center; gap:7px; padding:10px 14px; border-radius:var(--radius-pill); background:var(--accent); color:var(--accent-ink); box-shadow:0 14px 34px rgba(0,0,0,.36), inset 0 1px 0 rgba(255,255,255,.16); font:600 12.5px var(--font-sans); transition:transform .15s, background .15s}
+html[data-theme="light"] .tray-fab{color:#fffaf2}
+.tray-fab:hover{transform:translateY(-1px); background:var(--accent-strong)}
+.tray-fab-ico{display:inline-flex}
+.tray-fab b{min-width:20px; height:20px; display:grid; place-items:center; border-radius:50%; background:rgba(0,0,0,.15); font:600 11px var(--font-mono)}
+html[data-theme="light"] .tray-fab b{background:rgba(255,255,255,.25)}
+#tray-panel{position:fixed; right:22px; bottom:82px; z-index:80; width:min(390px,calc(100vw - 24px)); max-height:min(72vh,580px)}
+body.focus-open #tray-panel{top:86px; bottom:auto; right:26px}
+.tray-box{display:flex; flex-direction:column; max-height:min(72vh,580px); border:1px solid var(--border-strong); border-radius:18px; overflow:hidden; background:var(--surface); box-shadow:var(--shadow-lg); animation:trayIn .18s ease}
+@keyframes trayIn{from{opacity:0; transform:translateY(6px) scale(.985)}to{opacity:1; transform:none}}
+.tray-head{display:flex; justify-content:space-between; align-items:flex-start; gap:10px; padding:14px 16px 12px; border-bottom:1px solid var(--border); background:var(--surface-2)}
+.tray-head b{display:block; font:600 14px var(--font-sans); color:var(--hi)}
+.tray-head span{display:block; margin-top:2px; font-size:11.5px; color:var(--muted)}
+.tray-list{display:flex; flex-direction:column; gap:9px; padding:10px 12px; overflow-y:auto}
+.tray-item{padding:10px 11px; border:1px solid var(--border); border-radius:12px; background:color-mix(in srgb,var(--surface-2) 55%,transparent)}
+.tray-item-head{display:flex; align-items:center; gap:6px}
+.tray-task{font:600 12.5px var(--font-sans); color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.tray-no{font:11px var(--font-mono); color:var(--muted); flex:none}
+.tray-x{margin-left:auto; width:22px; height:22px; flex:none; display:grid; place-items:center; border-radius:6px; color:var(--muted); font-size:16px; line-height:1}
+.tray-x:hover{background:var(--surface-3); color:var(--text)}
+.tray-q{margin:4px 0 8px; font-size:12.5px; color:var(--text-2); line-height:1.55}
+.tray-reply{display:flex; align-items:center; justify-content:space-between; gap:10px}
+.tray-reply code{flex:1; min-width:0; padding:5px 8px; border:1px solid var(--accent-line); border-radius:8px; background:var(--accent-soft); color:var(--accent); font:600 12.5px var(--font-mono); overflow-wrap:anywhere}
+.tray-foot{padding:10px 16px 12px; border-top:1px solid var(--border); font-size:11.5px; color:var(--muted); line-height:1.55}
+
 /* ---------- 响应式 ---------- */
 @media (max-width:1220px){
   .now-page{display:flex; flex-direction:column; align-items:stretch}
@@ -791,4 +921,52 @@ pre#share{white-space:pre-wrap; font:12.5px/1.7 var(--font-mono); background:var
 }
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.001ms!important; animation-iteration-count:1!important; transition-duration:.001ms!important; scroll-behavior:auto!important}
+}
+@media (max-width:900px){
+  .recap{flex-wrap:wrap; padding:11px 12px}
+  .recap-ok{margin-left:auto}
+  #focus .focus-shell{padding:12px 14px 18px}
+  .focus-bar{gap:8px 10px; padding-bottom:12px}
+  .focus-brand small{display:none}
+  .focus-progress-wrap{order:3; flex-basis:100%; justify-content:flex-start}
+  .focus-actions{margin-left:auto}
+  .focus-stage{align-items:flex-start; padding-top:8px}
+  .focus-stack{display:none}
+  .focus-card{border-radius:20px; padding:20px 18px}
+  .focus-q{font-size:22px}
+  .focus-foot{flex-direction:column; align-items:stretch; gap:12px}
+  .focus-primary-wrap{flex:auto}
+  .focus-copy{width:100%; justify-content:center}
+  .focus-nav{justify-content:space-between}
+  .focus-nav .btn{flex:1}
+  .fopt-go{display:none}
+  .focus-footnote{font-size:10.5px}
+  #tray{right:14px; bottom:calc(78px + env(safe-area-inset-bottom))}
+  #tray-panel{right:12px; bottom:calc(136px + env(safe-area-inset-bottom)); width:calc(100vw - 24px); max-height:min(62vh,520px)}
+  .tray-box{max-height:min(62vh,520px)}
+  body.focus-open #tray-panel{top:auto; bottom:24px; right:12px}
+  #toast{bottom:86px}
+  body.focus-open #toast{bottom:22px}
+}
+@media (max-width:520px){
+  .focus-shell{padding:10px 10px 14px !important}
+  .focus-bar{padding:2px 4px 10px}
+  .focus-mark{width:32px; height:32px; border-radius:9px}
+  .focus-actions .btn small kbd{display:none}
+  .focus-card{padding:17px 15px !important; border-radius:18px}
+  .focus-q{font-size:19.5px; line-height:1.4}
+  .focus-bg{font-size:13px; line-height:1.7}
+  .focus-progress i{width:18px} .focus-progress i.cur{width:30px}
+  .fopt{padding:11px 11px; gap:9px; border-radius:12px}
+  .fopt-key{width:24px; height:24px; border-radius:8px}
+  .fopt-title b{font-size:14px}
+  .fopt-desc{font-size:12.5px}
+  .focus-why{flex-direction:column; gap:4px; padding:9px 11px}
+  .focus-foot{margin-top:16px; padding-top:14px}
+  .focus-complete h2{font-size:22px}
+  .focus-complete-actions{flex-direction:column}
+  .focus-complete-actions .btn{width:100%}
+  .recap-title{font-size:12px}
+  .recap-spark{width:24px; height:24px; border-radius:8px}
+  .recap-ok{font-size:11px; padding:3px 4px}
 }

@@ -5,6 +5,11 @@
 "use strict";
 
 let data, costData, costLoading = false, costError = "", costFetchedAt = 0, rt, tasks, q = "", sel = null, flt = null, nextFlt = null, shelf = "all";
+// 注意力工具状态：专注队列、待发送回复托盘、离开后的变化回顾。都只在浏览器本地，不改任务表。
+let focusOpen = false, focusKey = null, focusLast = 0, focusDone = false;
+let replyTray = [], trayOpen = false;
+let recap = null, recapSeen = false;
+const TRAY_KEY = "dispatch-desk-replies-v1", RECAP_KEY = "dispatch-desk-seen-v1";
 const folds = new Map();
 const STALE = "看板服务在跑旧程序，重启常驻服务后生效";
 const $ = (s, r = document) => r.querySelector(s);
@@ -54,7 +59,8 @@ const bar = t => (t.items.length
   : `<span class="bar" title="还没有事项"></span>`);
 const tstat = t => (t.closed || t.daily || !t.items.length ? "" : `<div class="tstat">${bar(t)}<span>${SEG.filter(k => kn(t, k)).map(k => `${g(k)} ${L[k]} ${kn(t, k)}`).join("　")}　<span class="dim">已关 ${shutN(t)}/${t.items.length}</span></span></div>`);
 const reply = a => `${a.n} ${a.recommend ?? a.options?.[0]?.option ?? ""}`.trim();
-const copyBtn = a => `<div class="act"><button class="btn primary" data-copy="${esc(reply(a))}">复制回复「${esc(reply(a))}」</button><span class="dim" style="font-size:12px">到会话里粘贴发出</span></div>`;
+const trayAttrs = (t, a) => ` data-tray-key="ask:${esc(t.name)}:${a.n}" data-tray-task="${esc(t.name)}" data-tray-name="${esc(labelOf(t))}" data-tray-no="${a.n}" data-tray-title="${esc(cut(a.pend?.title ?? a.text, 140))}"`;
+const copyBtn = (a, t) => `<div class="act"><button class="btn primary" data-copy="${esc(reply(a))}"${t ? trayAttrs(t, a) : ""}>复制回复「${esc(reply(a))}」</button><span class="dim" style="font-size:12px">到会话里粘贴发出</span></div>`;
 
 // ---------- 图标：随仓库内联，离线可用；只用线条，不依赖字体或外部 CDN ----------
 const ICON_PATHS = {
@@ -67,6 +73,8 @@ const ICON_PATHS = {
   arrow: `<path d="M5 12h14m-5-5 5 5-5 5"/>`,
   check: `<path d="m5 12.5 4.5 4.5L19 7.5"/>`,
   clock: `<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>`,
+  focus: `<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><path d="M12 1.5v3M12 19.5v3M1.5 12h3M19.5 12h3"/>`,
+  spark: `<path d="M12 2.8l1.9 5.8 5.8 1.9-5.8 1.9L12 18.2l-1.9-5.8L4.3 10.5l5.8-1.9L12 2.8z"/><path d="M19 16.5l.7 2.1 2.1.7-2.1.7-.7 2.1-.7-2.1-2.1-.7 2.1-.7.7-2.1z" fill="currentColor" stroke="none"/>`,
 };
 const ic = (name, size = 18) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name] ?? ICON_PATHS.home}</svg>`;
 
@@ -151,11 +159,12 @@ const pendLine = p => p?.path ? `<div class="ln"><i>汇报</i> ${fileLink({ path
 function askTicket(t, a) {
   const it = a.item && t.items.find(i => i.id === a.item);
   const read = it ? it.artifacts.filter(x => x.path || x.url).slice(0, 3) : [];
+  const ta = trayAttrs(t, a);
   const opts = (a.options ?? []).map((o, idx) => {
     const cmd = `${a.n} ${o.option}`.trim();
     const rec = o.option === a.recommend;
     const key = String.fromCharCode(65 + idx);
-    return `<li class="${rec ? "rec" : ""}"><button class="optb" data-copy="${esc(cmd)}" title="点击复制「${esc(cmd)}」"><span class="opt-key">${key}</span><span class="opt-body"><span class="opt-head"><b>${esc(o.option)}</b>${rec ? `<span class="opt-badge">推荐</span>` : ""}</span><span class="opt-desc">${esc(o.consequence)}</span></span><span class="opt-copy">${rec ? "复制推荐回复" : "复制这一项"} ↗</span></button></li>`;
+    return `<li class="${rec ? "rec" : ""}"><button class="optb" data-copy="${esc(cmd)}"${ta} title="点击复制「${esc(cmd)}」"><span class="opt-key">${key}</span><span class="opt-body"><span class="opt-head"><b>${esc(o.option)}</b>${rec ? `<span class="opt-badge">推荐</span>` : ""}</span><span class="opt-desc">${esc(o.consequence)}</span></span><span class="opt-copy">${rec ? "复制推荐回复" : "复制这一项"} ↗</span></button></li>`;
   }).join("");
   const text = reply(a);
   return `<article class="tk" data-scroll-ask="${a.n}">
@@ -166,7 +175,7 @@ function askTicket(t, a) {
     ${a.background ? `<div class="ln"><i>背景</i> ${esc(a.background)}</div>` : ""}
     ${opts ? `<ul class="opts">${opts}</ul>` : ""}
     ${a.recommend && a.why ? `<div class="tk-why"><b>推荐理由</b> ${esc(a.why)}</div>` : ""}
-    <div class="tk-foot"><div class="act"><button class="btn primary" data-copy="${esc(text)}">复制回复「${esc(text)}」</button><span class="hint">${opts ? "点选项可直接复制；" : ""}到会话粘贴发出</span></div></div>
+    <div class="tk-foot"><div class="act"><button class="btn primary" data-copy="${esc(text)}"${ta}>复制回复「${esc(text)}」</button><span class="hint">${opts ? "点选项可直接复制；" : ""}到会话粘贴发出</span></div></div>
   </article>`;
 }
 function itemTicket(t, i) {
@@ -252,13 +261,10 @@ function moreOn(t) {
   for (const { task, id } of chase) if (task === t.name && t.items.find(i => i.id === id)?.kind !== "you") refs.add(id);
   return [...t.items.filter(i => refs.has(i.id)), ...chase.filter(r => r.task === t.name && r.url).map(r => ({ id: r.id, title: "PR 没有事项在追", kind: "waiting", url: r.url }))];
 }
-function pageNow() {
-  const st = data.stats, { n, asks: na, items: ni, oldest } = st.you;
-  const { balls } = st;
-  const filtered = st[flt];
-  const hit = t => !flt || flt === t.ball || (Array.isArray(filtered) && filtered.some(ref => ref.task === t.name));
-  const groups = st.you.tasks.map(m => ({ t: T(m.task), ids: m })).filter(({ t }) => hit(t));
-  // 先拍板、后动手：拍板在等一个人回话，会挡住负责 agent；动手是用户自己的事，可以在同一屏稍后处理。
+// ---------- 专注队列：一次只处理一件非你不可的事 ----------
+function orderedYouGroups(st = data.stats) {
+  const groups = (st?.you?.tasks ?? []).map(m => ({ t: T(m.task), ids: m })).filter(({ t }) => t);
+  // 先拍板、后动手：拍板在等一个人回话，会挡住负责 agent；动手是用户自己的事。
   const ticketOrder = ({ t, ids }) => {
     const ask = ids.asks.map(n => t.askLog.find(a => a.n === n && a.state === "open")).filter(Boolean).sort((a, b) => String(a.opened ?? "").localeCompare(String(b.opened ?? "")))[0];
     if (ask) return [0, String(ask.opened ?? "")];
@@ -266,6 +272,205 @@ function pageNow() {
     return [1, String(it?.updated ?? "")];
   };
   groups.sort((a, b) => { const [ra, ta] = ticketOrder(a), [rb, tb] = ticketOrder(b); return ra - rb || String(ta).localeCompare(String(tb)); });
+  return groups;
+}
+function pendingTickets() {
+  const st = data?.stats;
+  if (!st?.you) return [];
+  const out = [];
+  for (const { t, ids } of orderedYouGroups(st)) {
+    const asks = ids.asks.map(n => t.askLog.find(a => a.n === n && a.state === "open")).filter(Boolean).sort((a, b) => String(a.opened ?? "").localeCompare(String(b.opened ?? "")));
+    const items = ids.items.map(id => t.items.find(i => i.id === id)).filter(Boolean).sort((a, b) => String(a.updated ?? "").localeCompare(String(b.updated ?? "")));
+    for (const a of asks) out.push({ type: "ask", t, a, key: `ask:${t.name}:${a.n}` });
+    for (const i of items) out.push({ type: "item", t, i, key: `item:${t.name}:${i.id}` });
+  }
+  return out;
+}
+
+// ---------- 待发送回复托盘：复制过但还没粘贴到会话的回复，先替用户记住 ----------
+function safeGet(key) { try { return typeof localStorage === "undefined" ? null : localStorage.getItem(key); } catch { return null; } }
+function safeSet(key, value) { try { if (typeof localStorage === "undefined") return; if (value === null) localStorage.removeItem(key); else localStorage.setItem(key, value); } catch {} }
+function loadTray() {
+  try {
+    const raw = safeGet(TRAY_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    replyTray = Array.isArray(parsed) ? parsed.filter(e => e && typeof e.key === "string" && typeof e.reply === "string") : [];
+  } catch { replyTray = []; }
+}
+function saveTray() { safeSet(TRAY_KEY, replyTray.length ? JSON.stringify(replyTray) : null); }
+function reconcileTray() {
+  if (!replyTray.length || !data?.stats) return;
+  const keys = new Set(pendingTickets().map(x => x.key));
+  const next = replyTray.filter(e => keys.has(e.key));
+  if (next.length !== replyTray.length) { replyTray = next; saveTray(); }
+}
+function addReply(key, task, name, no, title, replyText) {
+  if (!key || !replyText) return;
+  const entry = { key, task, name, no: Number(no) || 0, title, reply: replyText, ts: new Date().toISOString() };
+  replyTray = [entry, ...replyTray.filter(e => e.key !== key)];
+  saveTray(); renderTray();
+}
+function removeReply(key) {
+  replyTray = replyTray.filter(e => e.key !== key);
+  if (!replyTray.length) trayOpen = false;
+  saveTray(); renderTray();
+  if (focusOpen) renderFocus();
+}
+function renderTray() {
+  const fab = $("#tray");
+  if (!fab) return;
+  fab.hidden = !replyTray.length;
+  if (!replyTray.length) setMarkup(fab, "");
+  else setMarkup(fab, `<button class="tray-fab${trayOpen ? " on" : ""}" data-act="tray-toggle" aria-expanded="${trayOpen}" title="已复制、还没粘贴到会话的回复"><span class="tray-fab-ico">${ic("copy", 16)}</span><span>待发送</span><b>${replyTray.length}</b></button>`);
+  const panel = $("#tray-panel");
+  if (!panel) return;
+  const open = trayOpen && replyTray.length > 0;
+  panel.hidden = !open;
+  if (!open) { setMarkup(panel, ""); return; }
+  setMarkup(panel, `<aside class="tray-box" role="dialog" aria-label="待发送回复"><header class="tray-head"><div><b>待发送回复</b><span>${replyTray.length} 件 · 复制后到会话粘贴</span></div><button class="ghost" data-act="tray-close" aria-label="关闭回复托盘">×</button></header><div class="tray-list">${replyTray.map(e => `<article class="tray-item"><div class="tray-item-head"><span class="tray-task">${esc(e.name || e.task)}</span><span class="tray-no">#${esc(e.no)}</span><button class="tray-x" data-tray-remove="${esc(e.key)}" title="从托盘移除" aria-label="从托盘移除">×</button></div><p class="tray-q">${esc(e.title)}</p><div class="tray-reply"><code>${esc(e.reply)}</code><button class="btn small primary" data-copy="${esc(e.reply)}">复制</button></div></article>`).join("")}</div><footer class="tray-foot">看板只读：去会话粘贴发出；答复落账后，这里会自动消失。</footer></aside>`);
+}
+
+// ---------- 专注队列渲染与键盘操作 ----------
+function focusModel() {
+  const list = pendingTickets();
+  if (!list.length) return { list, idx: -1, cur: null };
+  let idx = list.findIndex(x => x.key === focusKey);
+  if (idx < 0) idx = Math.min(Math.max(focusLast, 0), list.length - 1);
+  return { list, idx, cur: list[idx] };
+}
+function focusBar(list, idx) {
+  const dots = list.map((x, i) => `<i class="${replyTray.some(e => e.key === x.key) ? "copied" : i === idx ? "cur" : i < idx ? "seen" : ""}"></i>`).join("");
+  return `<header class="focus-bar"><div class="focus-brand"><span class="focus-mark">${ic("focus", 19)}</span><div><b>专注队列</b><small>只看现在非你不可的</small></div></div><div class="focus-progress-wrap"><span class="focus-count">${list.length ? `<b>${idx + 1}</b> / ${list.length}` : "已清空"}</span><div class="focus-progress" aria-hidden="true">${dots}</div></div><div class="focus-actions"><button class="btn small tray-open-btn" data-act="tray-toggle"${replyTray.length ? "" : " disabled"}>${ic("copy", 13)} 待发送 <b>${replyTray.length}</b></button><button class="btn small" data-act="focus-close">退出 <kbd>Esc</kbd></button></div></header>`;
+}
+function focusHtml() {
+  const m = focusModel(), list = m.list, idx = m.idx, cur = m.cur;
+  if (!list.length) return `<div class="focus-shell">${focusBar(list, -1)}<main class="focus-stage"><article class="focus-card focus-complete"><div class="focus-complete-icon">${ic("check", 30)}</div><div class="focus-eyebrow">队列已清空</div><h2>现在没有需要你处理的事</h2><p>新的决定出现时，这里会自动出现；你可以先回到总览看看谁在推进。</p><div class="focus-complete-actions"><button class="btn primary" data-act="focus-close">回到总览</button></div></article></main></div>`;
+  if (focusDone) return `<div class="focus-shell">${focusBar(list, idx)}<main class="focus-stage"><article class="focus-card focus-complete"><div class="focus-complete-icon">${ic("check", 30)}</div><div class="focus-eyebrow">这一轮全部复制</div><h2>${replyTray.length} 条回复在待发送托盘里</h2><p>看板只读，还没有替你发出去。到会话逐个粘贴发送；答复落账后，它们会自动从待办和托盘里消失。</p><div class="focus-complete-actions"><button class="btn primary" data-act="tray-toggle">打开回复托盘 →</button><button class="btn" data-act="focus-reset">还有 ${list.length} 件待办，继续看</button><button class="btn" data-act="focus-close">回到总览</button></div><div class="focus-complete-note">小提示：在托盘里点任意一条可以再次复制。</div></article></main></div>`;
+  const copied = replyTray.some(e => e.key === cur.key);
+  let card;
+  if (cur.type === "ask") {
+    const { t, a } = cur;
+    const it = a.item && t.items.find(i => i.id === a.item);
+    const read = it ? it.artifacts.filter(x => x.path || x.url).slice(0, 4) : [];
+    const text = reply(a);
+    const opts = (a.options ?? []).map((o, oi) => {
+      const cmd = `${a.n} ${o.option}`.trim();
+      const rec = o.option === a.recommend;
+      return `<button class="fopt${rec ? " rec" : ""}" data-focus-copy="${esc(cmd)}" data-focus-advance="1"><span class="fopt-key">${oi + 1}</span><span class="fopt-body"><span class="fopt-title"><b>${esc(o.option)}</b>${rec ? `<span class="opt-badge">推荐</span>` : ""}</span><span class="fopt-desc">${esc(o.consequence)}</span></span><span class="fopt-go">复制并下一件 <kbd>${oi + 1}</kbd></span></button>`;
+    }).join("");
+    card = `<article class="focus-card focus-ask${copied ? " copied-card" : ""}"><div class="focus-meta"><span class="tk-kind">${a.send ? "待你放行" : "需要你拍板"}</span><span>#${a.n} · ${esc(labelOf(t))}</span><span class="focus-wait">等了 ${ago(a.opened).replace("前", "")}</span>${copied ? `<span class="focus-copied-badge">${ic("check", 12)} 已复制待发送</span>` : ""}</div><h2 class="focus-q">${esc(a.pend?.title ?? a.text)}</h2>${a.pend?.path ? `<div class="focus-evidence">${fileLink({ path: a.pend.path, name: "打开汇报原文" })}${a.pend.status ? `<span class="tagl">${esc(a.pend.status)}</span>` : ""}</div>` : ""}${a.background ? `<p class="focus-bg">${esc(a.background)}</p>` : ""}${it || read.length ? `<div class="focus-context">${it ? `<button class="focus-about" data-focus-open="${keyOf(t.name, it.id)}"><span>关于</span><b>${esc(it.id)} ${esc(it.title)}</b><i>→</i></button>` : ""}${read.length ? `<span class="focus-read"><span>先看</span>${read.map(x => fileLink(x)).join("")}</span>` : ""}</div>` : ""}${opts ? `<div class="focus-opts">${opts}</div>` : ""}${a.recommend && a.why ? `<div class="focus-why"><b>推荐理由</b><span>${esc(a.why)}</span></div>` : ""}<footer class="focus-foot"><div class="focus-primary-wrap"><button class="btn primary focus-copy" data-focus-copy="${esc(text)}" data-focus-advance="1">${copied ? "再次复制" : "复制推荐回复"}「${esc(text)}」<kbd>Enter</kbd></button><span class="focus-hint">复制不会提交；到会话粘贴发出后，这里会自动更新。</span></div><div class="focus-nav"><button class="btn" data-focus-prev title="上一件（←）">← 上一件</button><button class="btn" data-focus-next title="下一件（→）">下一件 →</button></div></footer></article>`;
+  } else {
+    const { t, i } = cur;
+    const read = (i.artifacts ?? []).filter(x => x.path || x.url).slice(0, 4);
+    card = `<article class="focus-card focus-item"><div class="focus-meta"><span class="tk-kind cold">需要你动手</span><span>${esc(i.id)} · ${esc(labelOf(t))}</span><span class="focus-wait">${ago(i.updated)}</span></div><h2 class="focus-q">${esc(i.pend?.title ?? i.title)}</h2>${i.next ? `<div class="focus-next"><span>要你做</span><b>${esc(i.next)}</b></div>` : ""}${read.length ? `<div class="focus-context"><span class="focus-read"><span>先看</span>${read.map(x => fileLink(x)).join("")}</span></div>` : ""}<footer class="focus-foot"><div class="focus-primary-wrap"><button class="btn primary focus-copy" data-focus-open="${keyOf(t.name, i.id)}">打开事项详情 →</button><span class="focus-hint">这一步需要你本人完成；完成后让负责 agent 更新任务表。</span></div><div class="focus-nav"><button class="btn" data-focus-prev title="上一件（←）">← 上一件</button><button class="btn" data-focus-next title="下一件（→）">下一件 →</button></div></footer></article>`;
+  }
+  return `<div class="focus-shell">${focusBar(list, idx)}<main class="focus-stage"><div class="focus-stack" aria-hidden="true"><i></i><i></i><i></i></div>${card}</main><footer class="focus-footnote">按数字键复制对应选项并自动进入下一件 · ← → 切换 · 复制不会提交，先放在待发送托盘</footer></div>`;
+}
+function renderFocus() {
+  const el = $("#focus");
+  if (!el) return;
+  el.hidden = !focusOpen;
+  if (document.body) document.body.classList.toggle("focus-open", focusOpen);
+  if (!focusOpen) { setMarkup(el, ""); return; }
+  const m = focusModel();
+  if (m.cur) { focusKey = m.cur.key; focusLast = m.idx; }
+  setMarkup(el, focusHtml());
+  const ae = document.activeElement;
+  if (focusOpen && el.focus && (!ae || ae === document.body || (ae.closest && !ae.closest("#focus, #tray-panel")))) el.focus({ preventScroll: true });
+}
+function openFocus() {
+  const list = pendingTickets();
+  if (!list.length) return;
+  focusOpen = true; focusDone = false; focusLast = 0; focusKey = list[0].key; trayOpen = false;
+  renderTray(); renderFocus();
+  const el = $("#focus");
+  if (el && el.focus) el.focus({ preventScroll: true });
+}
+function closeFocus() { focusOpen = false; focusDone = false; renderFocus(); }
+function moveFocus(delta) {
+  if (!focusOpen) return;
+  const m = focusModel();
+  if (!m.list.length) return;
+  focusDone = false;
+  const ni = (m.idx + delta + m.list.length) % m.list.length;
+  focusKey = m.list[ni].key; focusLast = ni; renderFocus();
+}
+function advanceAfterCopy(fromKey) {
+  if (!focusOpen || focusDone) return;
+  const list = pendingTickets();
+  if (!list.length) { focusDone = true; renderFocus(); return; }
+  const copied = new Set(replyTray.map(e => e.key));
+  let start = list.findIndex(x => x.key === fromKey);
+  if (start < 0) start = 0;
+  for (let step = 1; step <= list.length; step++) {
+    const at = (start + step) % list.length, cand = list[at];
+    if (!copied.has(cand.key)) { focusDone = false; focusKey = cand.key; focusLast = at; renderFocus(); return; }
+  }
+  focusDone = true; renderFocus();
+}
+function handleFocusCopy(text, el, advance) {
+  const cur = focusModel().cur;
+  if (!cur) return;
+  void copy(text, el);
+  if (cur.type === "ask") addReply(cur.key, cur.t.name, labelOf(cur.t), cur.a.n, cut(cur.a.pend?.title ?? cur.a.text, 140), text);
+  if (advance) setTimeout(() => advanceAfterCopy(cur.key), 300);
+  else setTimeout(() => { if (focusOpen) renderFocus(); }, 700);
+}
+
+// ---------- 离开后的变化回顾：只在浏览器本地记住上次离开时的状态 ----------
+function deskSnapshot() {
+  return {
+    ts: Date.now(),
+    pending: pendingTickets().map(x => x.key).sort(),
+    closed: (data?.tasks ?? []).filter(t => t.closed && !t.daily).map(t => t.name).sort(),
+    blocked: (data?.stats?.blocked ?? []).map(r => `${r.task}/${r.id}`).sort(),
+  };
+}
+function recapDiff(prev, now) {
+  const prevPending = new Set(prev?.pending ?? []), nowPending = new Set(now?.pending ?? []);
+  const prevClosed = new Set(prev?.closed ?? []), prevBlocked = new Set(prev?.blocked ?? []);
+  return {
+    gapMs: Math.max(0, (now?.ts ?? 0) - (prev?.ts ?? 0)),
+    newPending: (now?.pending ?? []).filter(k => !prevPending.has(k)).length,
+    cleared: (prev?.pending ?? []).filter(k => !nowPending.has(k)).length,
+    newClosed: (now?.closed ?? []).filter(n => !prevClosed.has(n)).length,
+    newBlocked: (now?.blocked ?? []).filter(n => !prevBlocked.has(n)).length,
+  };
+}
+function readRecap(now) {
+  const raw = safeGet(RECAP_KEY);
+  let prev = null;
+  try { prev = raw ? JSON.parse(raw) : null; } catch {}
+  if (!prev || typeof prev !== "object") { safeSet(RECAP_KEY, JSON.stringify(now)); return null; }
+  const diff = recapDiff(prev, now);
+  if (!diff.newPending && !diff.cleared && !diff.newClosed && !diff.newBlocked) return null;
+  return diff;
+}
+function saveSeen() { if (data?.stats) safeSet(RECAP_KEY, JSON.stringify(deskSnapshot())); }
+function recapGap(ms) {
+  if (ms < 60e3) return "一小会儿";
+  if (ms < 3600e3) return `${Math.max(1, Math.round(ms / 60e3))} 分钟`;
+  if (ms < 86400e3) return `${Math.max(1, Math.round(ms / 3600e3))} 小时`;
+  return `${Math.max(1, Math.round(ms / 86400e3))} 天`;
+}
+function recapBanner() {
+  if (!recap) return "";
+  const gap = recapGap(recap.gapMs);
+  const chips = [
+    recap.newPending ? `<button class="rc-chip warm" data-flt="you" title="只看需要你的事"><b>+${recap.newPending}</b> 件新待办</button>` : "",
+    recap.cleared ? `<span class="rc-chip muted"><b>−${recap.cleared}</b> 件离开待办</span>` : "",
+    recap.newClosed ? `<a class="rc-chip green" href="#/done"><b>+${recap.newClosed}</b> 个交付</a>` : "",
+    recap.newBlocked ? `<button class="rc-chip red" data-flt="blocked" title="只看有卡住事项的任务"><b>+${recap.newBlocked}</b> 处新卡住</button>` : "",
+  ].filter(Boolean).join("");
+  return `<div class="recap" role="status"><span class="recap-spark">${ic("spark", 17)}</span><div class="recap-main"><div class="recap-title">${gap === "一小会儿" ? "刚刚这一小会儿，调度台有新变化" : `你离开的 ${gap}里，调度台有新变化`}</div><div class="recap-chips">${chips}</div></div><button class="recap-ok" data-act="recap-ok" title="收起这次回顾">知道了</button></div>`;
+}
+
+function pageNow() {
+  const st = data.stats, { n, asks: na, items: ni, oldest } = st.you;
+  const { balls } = st;
+  const filtered = st[flt];
+  const hit = t => !flt || flt === t.ball || (Array.isArray(filtered) && filtered.some(ref => ref.task === t.name));
+  const groups = orderedYouGroups(st).filter(({ t }) => hit(t));
   const by = k => balls[k].map(T).filter(hit).sort((a, b) => b.updated.localeCompare(a.updated));
   const us = by("us"), them = by("them"), none = by("none");
   const td = !flt || flt === "today" ? st.today.map(T) : [];
@@ -297,9 +502,9 @@ function pageNow() {
     : n
       ? `最久等了 <b>${ago(oldest).replace("前", "")}</b>。${st.chase.length ? `另有 <b>${st.chase.length}</b> 项催办到期，归主会话跟进。` : ""}`
       : `${calm ? `${calm}。` : "没有未关闭的任务。"}${st.chase.length ? `另有 <b>${st.chase.length}</b> 项催办到期，归主会话跟进。` : ""}`;
-  const overviewCopy = `<div class="overview-copy"><div class="eye">${esc(data.today)} · 总览 · 数据截至 ${hm(data.generated)}</div>
+  const overviewCopy = `<div class="overview-copy">${recapBanner()}<div class="eye">${esc(data.today)} · 总览 · 数据截至 ${hm(data.generated)}</div>
       <h1>${esc(headline)}</h1><p class="lede">${lede}</p>
-      ${!flt && n ? `<div class="overview-actions"><button class="btn primary" data-flt="you">只看需要你的 <b>${n}</b> →</button><span class="pill-note">${ni ? `${ni} 件要你动手` : "全部是拍板"}${na && ni ? ` · ${na} 件要你拍板` : ""}</span></div>` : ""}
+      ${!flt && n ? `<div class="overview-actions"><button class="btn primary focus-enter" data-act="focus-open">${ic("focus", 14)} 进入专注队列 <b>${n}</b></button><button class="btn" data-flt="you">只看需要你的</button><span class="pill-note">${ni ? `${ni} 件要你动手` : "全部是拍板"}${na && ni ? ` · ${na} 件要你拍板` : ""}</span></div>` : ""}
     </div>`;
   const control = `<div class="control-bar">${dist}${flt ? "" : holdChips(true)}</div>`;
   const ticketBand = `${groups.length ? band("you", flt && flt !== "you" ? "相关待办" : "需要你处理", gn, "件", `${groups.length} 个任务`, groups.map(({ t, ids }) => { const m = mineOf(t, ids), more = moreOn(t); return `<div class="grp" id="g-${enc(t.name)}"><div class="gh"><a href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${codeOf(t) ? `<span class="code">${esc(codeOf(t))}</span>` : ""}${t.closed ? "<span>任务已关闭</span>" : ""}</div>${more.length ? `<div class="tk-more"><span>这个任务另有：</span>${more.map(i => `${i.url ? `<a class="lk" href="${esc(i.url)}" target="_blank" rel="noopener">${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</a>` : `<button class="lk" data-item="${enc(t.name)}/${enc(i.id)}">${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</button>`}<span class="tagl">${i.kind === "blocked" ? "卡住" : "催办日已到"}</span>`).join("")}</div>` : ""}${m.asks.map(a => askTicket(t, a)).join("")}${m.items.map(i => itemTicket(t, i)).join("")}</div>`; }).join("")) : ""}`;
@@ -467,7 +672,7 @@ function gate(t) {
     ${c(outputs, `正式产出 ${outputs} 份`, "缺正式产出")}</div>`;
 }
 
-const askLine = a => `<div data-scroll-ask="${a.n}" class="ask${a.state === "open" ? " open" : ""}"><b>${esc(a.text)}</b><span class="m">#${a.n}${a.item ? ` · ${esc(a.item)}` : ""} · ${a.state === "open" ? ago(a.opened) : hm(a.closed)}</span>${a.outcome ? `<div class="a">→ ${esc(a.outcome)}</div>` : ""}${a.state === "open" ? copyBtn(a) : ""}</div>`;
+const askLine = (a, t) => `<div data-scroll-ask="${a.n}" class="ask${a.state === "open" ? " open" : ""}"><b>${esc(a.text)}</b><span class="m">#${a.n}${a.item ? ` · ${esc(a.item)}` : ""} · ${a.state === "open" ? ago(a.opened) : hm(a.closed)}</span>${a.outcome ? `<div class="a">→ ${esc(a.outcome)}</div>` : ""}${a.state === "open" ? copyBtn(a, t) : ""}</div>`;
 
 function pageTask(name, tab) {
   const t = T(name);
@@ -489,7 +694,8 @@ function pageTask(name, tab) {
       + (shutI.length ? `<button class="foldb" data-fold="shutI" aria-expanded="${so}">${so ? "▾" : "▸"} 已关闭 ${shutI.length} 项</button>${so ? shutI.map(irow).join("") : ""}` : "");
   } else if (tab === "asks") {
     const grp = (title, l, f) => (l.length ? `<h2>${title}<small>${l.length}</small></h2>${l.map(f).join("")}` : "");
-    body = grp("等你定", t.askLog.filter(a => a.state === "open"), askLine) + grp("你答的", t.askLog.filter(a => a.state !== "open" && a.by === "operator"), askLine) + grp("主会话关的（撤回，或代你记下答复）", t.askLog.filter(a => a.state !== "open" && a.by !== "operator"), askLine)
+    const ask = a => askLine(a, t);
+    body = grp("等你定", t.askLog.filter(a => a.state === "open"), ask) + grp("你答的", t.askLog.filter(a => a.state !== "open" && a.by === "operator"), ask) + grp("主会话关的（撤回，或代你记下答复）", t.askLog.filter(a => a.state !== "open" && a.by !== "operator"), ask)
       || `<p class="quiet" style="margin-top:12px">这个任务没有提过问题。</p>`;
   } else if (tab === "proc") {
     const by = new Map();
@@ -572,7 +778,7 @@ function drawer() {
     <dl class="kv">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
     ${i.next ? `<h4>下一步 / 现状</h4><div>${pathLinks(i.next)}</div>` : ""}
     <h4>挂在这个事项上的文件 · ${i.artifacts.length}</h4>${i.artifacts.map(a => { const f = t.proc.find(p => sameFile(a, p)); const also = (a.output ? t.items.filter(other => other.artifacts.some(x => sameFile(a, x))).map(x => x.id) : f?.items ?? []).filter(x => x !== i.id); return `<div class="prow"><span>${fileLink(a)}</span><span class="on">${[a.output && "正式产出", also.length && `也挂在 ${esc(also.join("、"))}`].filter(Boolean).join(" · ")}</span></div>`; }).join("") || `<div class="dim">（无）</div>`}
-    ${asks.length ? `<h4>关于这个事项的提问 · ${asks.length}</h4>${asks.map(askLine).join("")}` : ""}
+    ${asks.length ? `<h4>关于这个事项的提问 · ${asks.length}</h4>${asks.map(a => askLine(a, t)).join("")}` : ""}
     <h4>修改历史 · ${hist.length}</h4><ul class="tl" style="margin:0">${hist.map(h => `<li><span class="w">${hm(h.ts)}</span><span>${esc(evText(h))}</span></li>`).join("")}</ul></div>`;
   if (setMarkup(el, html)) el.scrollTop = y;
 }
@@ -925,6 +1131,7 @@ function paint(keep) {
     const dback = $("#drawer-backdrop");
     if (dback) dback.hidden = true;
     setMarkup(main, `<div class="body"><p class="err">${STALE}</p></div>`);
+    focusOpen = false; trayOpen = false; renderFocus(); renderTray();
     return;
   }
   chrome(rt);
@@ -946,6 +1153,8 @@ function paint(keep) {
     if (map && mx) map.scrollLeft = mx;
   }
   drawer();
+  renderTray();
+  renderFocus();
   restoreFocus?.();
 }
 
@@ -974,6 +1183,8 @@ async function load(keep) {
     return false;
   }
   tasks = new Map(data.tasks.map(t => [t.name, t]));
+  reconcileTray();
+  if (!recapSeen) { recap = readRecap(deskSnapshot()); recapSeen = true; }
   if (sel) {
     const [name, id] = sel.split("/").map(dec);
     if (!T(name)?.items.some(i => i.id === id)) sel = null;
@@ -998,7 +1209,7 @@ async function copy(text, el) {
   toast(`已复制：${cut(text, 28)}`);
 }
 function pop(html) { const p = $("#pop"); p.hidden = !html; p.innerHTML = html ? `<div class="in">${html}</div>` : ""; }
-const help = () => `<h3>快捷键与说明</h3><dl><dt><kbd>/</kbd> 或 <kbd>⌘K</kbd></dt><dd>搜索任务、正式产出、事项、提问、过程产物</dd><dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>总览 / 进度图 / 交付 / 开销</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在行之间下移 / 上移</dd><dt><kbd>Enter</kbd></dt><dd>打开选中的行</dd><dt><kbd>Esc</kbd></dt><dd>关浮层 / 抽屉 / 侧栏，或清搜索、筛选</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl><p class="note" style="margin-top:12px">看板只读：点击提问票上的任意选项或「复制回复」，到会话粘贴发出即可。看板自动刷新，不需要手动重载。记完成四条件：提问已关、事项已关（含搁置）、至少一份正式产出、挂着的 PR 已合并或关闭。审查结论只显示，不是条件。</p>`;
+const help = () => `<h3>快捷键与说明</h3><dl><dt><kbd>/</kbd> 或 <kbd>⌘K</kbd></dt><dd>搜索任务、正式产出、事项、提问、过程产物</dd><dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>总览 / 进度图 / 交付 / 开销</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在行之间下移 / 上移</dd><dt><kbd>Enter</kbd></dt><dd>打开选中的行</dd><dt>专注队列</dt><dd>在有「进入专注队列」按钮时打开：数字键复制对应选项并自动进入下一件，<kbd>Enter</kbd> 复制推荐，<kbd>←</kbd> <kbd>→</kbd> 切换，<kbd>Esc</kbd> 退出</dd><dt><kbd>Esc</kbd></dt><dd>关浮层 / 抽屉 / 侧栏，或清搜索、筛选</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl><p class="note" style="margin-top:12px">看板只读：点击提问票上的任意选项或「复制回复」，到会话粘贴发出即可。复制过的回复会暂存在「待发送」托盘里，答复落账后自动消失。看板自动刷新，不需要手动重载。记完成四条件：提问已关、事项已关（含搁置）、至少一份正式产出、挂着的 PR 已合并或关闭。审查结论只显示，不是条件。</p>`;
 
 function clearSearch() { q = ""; $("#q").value = ""; }
 function go(hash) {
@@ -1021,6 +1232,7 @@ function activate(el) {
 
 window.addEventListener("hashchange", () => {
   setSide(false);
+  if (focusOpen) closeFocus();
   const was = rt;
   rt = parseRoute();
   if (was?.page !== rt.page || was?.task !== rt.task) {
@@ -1039,9 +1251,11 @@ document.addEventListener("toggle", e => {
 document.addEventListener("click", e => {
   if (e.target.id === "pop") return pop("");
   if (!$("#pop").hidden) return;
+  if (trayOpen && !e.target.closest("#tray-panel,[data-act='tray-toggle']")) { trayOpen = false; renderTray(); }
   const a = e.target.closest("a[href]");
   if (a) {
     if (a.closest("#sidebar, #mobile-nav")) setSide(false);
+    if (a.closest("#focus") && (a.getAttribute("href") || "").startsWith("#")) closeFocus();
     if (a.getAttribute("href") === (location.hash || "#/") && (q || flt || hold)) {
       clearSearch();
       flt = hold = null;
@@ -1049,15 +1263,26 @@ document.addEventListener("click", e => {
     }
     return;
   }
-  const x = e.target.closest("[data-item],[data-copy],[data-share],[data-act],[data-filter],[data-flt],[data-fltgo],[data-jump],[data-hold],[data-holdgo],[data-mapopt],button[data-fold],[data-go],[data-tcat]");
+  const x = e.target.closest("[data-item],[data-copy],[data-share],[data-act],[data-filter],[data-flt],[data-fltgo],[data-jump],[data-hold],[data-holdgo],[data-mapopt],button[data-fold],[data-go],[data-tcat],[data-focus-copy],[data-focus-next],[data-focus-prev],[data-focus-open],[data-tray-remove]");
   if (!x) return;
   const d = x.dataset;
   if (d.act === "help") return pop(help());
   if (d.act === "theme") return setTheme(theme() === "light" ? "dark" : "light");
   if (d.act === "side-open") return setSide(true);
   if (d.act === "side-close") return setSide(false);
+  if (d.act === "focus-close") return closeFocus();
+  if (d.act === "tray-toggle") { trayOpen = replyTray.length ? !trayOpen : false; renderTray(); return; }
+  if (d.act === "tray-close") { trayOpen = false; renderTray(); return; }
   if (!data?.stats) return;
   if (d.act === "close") return setSel(null);
+  if (d.act === "focus-open") return openFocus();
+  if (d.act === "focus-reset") { focusDone = false; const list = pendingTickets(); focusKey = list[0]?.key ?? null; focusLast = 0; renderFocus(); return; }
+  if (d.act === "recap-ok") { recap = null; saveSeen(); return paint(true); }
+  if (d.trayRemove !== undefined) return removeReply(d.trayRemove);
+  if (d.focusCopy !== undefined) return handleFocusCopy(d.focusCopy, x, d.focusAdvance === "1");
+  if (d.focusNext !== undefined) return moveFocus(1);
+  if (d.focusPrev !== undefined) return moveFocus(-1);
+  if (d.focusOpen) { const target = d.focusOpen; closeFocus(); return setSel(target); }
   if (d.act === "clearq") { clearSearch(); return paint(true); }
   if (d.act === "tmore") return loadMoreTriage();
   if (d.act === "retrycost") return loadCost(true);
@@ -1077,7 +1302,10 @@ document.addEventListener("click", e => {
     nextFlt = d.fltgo;
     return go("#/");
   }
-  if (d.copy !== undefined) return copy(d.copy, x);
+  if (d.copy !== undefined) {
+    if (d.trayKey) addReply(d.trayKey, d.trayTask, d.trayName, d.trayNo, d.trayTitle, d.copy);
+    return copy(d.copy, x);
+  }
   if (d.share !== undefined) return copy(shareText(T(d.share), data.today), x);
   if (d.filter) { shelf = d.filter; return paint(true); }
   if (d.fold) { folds.set(d.fold, !(folds.get(d.fold) ?? x.getAttribute("aria-expanded") === "true")); return paint(true); }
@@ -1085,11 +1313,38 @@ document.addEventListener("click", e => {
 });
 $("#q").addEventListener("input", e => { q = e.target.value.trim(); paint(false); });
 document.addEventListener("keydown", e => {
+  if (focusOpen) {
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (trayOpen) { trayOpen = false; renderTray(); return; }
+      return closeFocus();
+    }
+    if (typing) return;
+    if (e.key === "ArrowRight") { e.preventDefault(); return moveFocus(1); }
+    if (e.key === "ArrowLeft") { e.preventDefault(); return moveFocus(-1); }
+    if (e.key === "Enter" && !(e.target.closest && e.target.closest("button, a, input, select, textarea"))) {
+      e.preventDefault();
+      const cur = focusModel().cur;
+      if (cur?.type === "ask") void handleFocusCopy(reply(cur.a), null, true);
+      else if (cur?.type === "item") { const target = keyOf(cur.t.name, cur.i.id); closeFocus(); setSel(target); }
+      return;
+    }
+    if (/^[1-9]$/.test(e.key)) {
+      const cur = focusModel().cur, opt = cur?.type === "ask" ? cur.a.options?.[Number(e.key) - 1] : null;
+      if (opt) { e.preventDefault(); void handleFocusCopy(`${cur.a.n} ${opt.option}`.trim(), null, true); }
+      return;
+    }
+    if (e.key === "Tab" || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "/" || e.key === "?" || ["j", "k"].includes(e.key)) e.preventDefault();
+    return;
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#q").focus(); $("#q").select(); return; }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable;
   if (e.key === "Escape") {
     if (!$("#pop").hidden) return pop("");
+    if (trayOpen) { trayOpen = false; renderTray(); return; }
     if (document.body.classList.contains("side-open")) return setSide(false);
     if (q) { clearSearch(); $("#q").blur(); return paint(false); }
     if (typing) { e.target.blur(); return; }
@@ -1144,5 +1399,8 @@ setInterval(async () => {
     if (data?.stats && rt.page !== "f" && Date.now() - costFetchedAt >= 30_000) void loadCost(true);
   } catch {} finally { polling = false; }
 }, 5000);
+window.addEventListener("pagehide", saveSeen);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveSeen(); });
+loadTray();
 rt = parseRoute();
 load(false);

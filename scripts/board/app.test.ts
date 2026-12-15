@@ -3,12 +3,13 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
 const script = readFileSync(new URL("./app.js", import.meta.url), "utf8");
-const loadApp = (entry: string) => runInNewContext(`${script}\n;${entry}`, {
+const loadApp = (entry: string, extra: Record<string, unknown> = {}) => runInNewContext(`${script}\n;${entry}`, {
 	document: { addEventListener() {}, querySelector: () => ({ addEventListener() {} }) },
 	window: { addEventListener() {} },
 	location: { hash: "#/" },
 	setInterval() {},
 	fetch: () => new Promise(() => {}),
+	...extra,
 });
 const captureScroll = loadApp("captureScroll");
 const renderTaskCost = loadApp(`tc => {
@@ -193,7 +194,63 @@ test("总览先拍板后动手，推荐选项有明确标记，且不显示无�
 	expect(html).toContain('class="tk-kind">需要你拍板</span>');
 	expect(html).toContain('class="opt-badge">推荐</span>');
 	expect(html).toContain('data-copy="101 明早"');
+	expect(html).toContain('data-act="focus-open"');
+	expect(html).toContain('data-tray-key="ask:Release:101"');
 	expect(html).toContain('tk-kind">需要你动手</span>');
 	expect(html).not.toContain("没有汇报文件");
 	expect(html).not.toMatch(/等了 \d+ (分钟|小时|天)前/);
+});
+
+test("专注队列按拍板先于动手排列，展示选项与只读边界提示", () => {
+	const render = loadApp(`(snapshot) => {
+		data = snapshot;
+		tasks = new Map(snapshot.tasks.map(t => [t.name, t]));
+		const list = pendingTickets().map(x => [x.type, x.key]);
+		const first = focusHtml();
+		focusKey = "item:Renew:T2";
+		return { list, first, second: focusHtml() };
+	}`);
+	const opened = "2026-12-14T10:00:00Z", updated = "2026-12-14T12:00:00Z";
+	const askTask = { name: "Release", title: "生产切换", ball: "you", updated, askLog: [{ n: 101, text: "灰度窗口选哪个？", opened, item: "T1", options: [{ option: "今晚", consequence: "按时上线" }, { option: "明早", consequence: "顺延 12 小时" }], recommend: "明早", why: "不增加风险", state: "open" }], items: [{ id: "T1", title: "确认灰度窗口", status: "等你", kind: "you", artifacts: [], updated }], mine: { n: 1, asks: [101], items: [] } };
+	const itemTask = { name: "Renew", title: "域名续费", ball: "you", updated, askLog: [], items: [{ id: "T2", title: "核对续费清单", status: "等你", kind: "you", artifacts: [], next: "核对后付款", updated }], mine: { n: 1, asks: [], items: ["T2"] } };
+	const snapshot = { today: "2026-12-15", generated: "2026-12-15T01:00:00Z", tasks: [askTask, itemTask], stats: { you: { n: 2, asks: 1, items: 1, oldest: opened, tasks: [{ task: "Renew", asks: [], items: ["T2"] }, { task: "Release", asks: [101], items: [] }] } } };
+	const out = render(snapshot);
+	expect(out.list).toEqual([["ask", "ask:Release:101"], ["item", "item:Renew:T2"]]);
+	expect(out.first).toContain("灰度窗口选哪个？");
+	expect(out.first).toContain("data-focus-copy=\"101 明早\"");
+	expect(out.first).toContain("data-focus-advance=\"1\"");
+	expect(out.first).toContain("推荐");
+	expect(out.first).toContain("复制不会提交");
+	expect(out.second).toContain("需要你动手");
+	expect(out.second).toContain("data-focus-open=\"Renew/T2\"");
+	expect(out.second).toContain("核对后付款");
+});
+
+test("离开后的回顾只统计真实变化", () => {
+	const diff = loadApp("recapDiff");
+	const prev = { ts: 1000, pending: ["ask:A:1", "item:A:T1"], closed: ["Old"], blocked: [] };
+	const now = { ts: 1000 + 6 * 3600e3, pending: ["ask:A:1", "ask:B:2"], closed: ["Old", "New"], blocked: ["C/T1"] };
+	expect(diff(prev, now)).toEqual({ gapMs: 6 * 3600e3, newPending: 1, cleared: 1, newClosed: 1, newBlocked: 1 });
+	expect(diff(prev, { ...prev, ts: now.ts })).toEqual({ gapMs: 6 * 3600e3, newPending: 0, cleared: 0, newClosed: 0, newBlocked: 0 });
+});
+
+test("待发送托盘记住复制过的回复，待办离开后自动清理", () => {
+	const store = new Map<string, string>();
+	const localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, String(v)), removeItem: (k: string) => store.delete(k) };
+	const run = loadApp(`(withAsk) => {
+		const task = { name: "A", title: "任务 A", ball: "you", updated: "2026-12-14T12:00:00Z", askLog: [{ n: 101, text: "选哪个？", opened: "2026-12-14T10:00:00Z", state: "open", options: [{ option: "明早", consequence: "顺延" }, { option: "今晚", consequence: "按时" }], recommend: "明早" }], items: [], mine: { n: 1, asks: [101], items: [] } };
+		const snap = (open) => ({ today: "2026-12-15", generated: "2026-12-15T01:00:00Z", tasks: [{ ...task, askLog: open ? task.askLog : [] }], stats: { you: { n: open ? 1 : 0, asks: open ? 1 : 0, items: 0, tasks: open ? [{ task: "A", asks: [101], items: [] }] : [] } } });
+		replyTray = [];
+		data = snap(true); tasks = new Map(data.tasks.map(t => [t.name, t]));
+		addReply("ask:A:101", "A", "任务 A", 101, "选哪个？", "101 明早");
+		const added = JSON.parse(localStorage.getItem(TRAY_KEY) || "[]");
+		data = snap(false); tasks = new Map(data.tasks.map(t => [t.name, t]));
+		reconcileTray();
+		return { added, left: replyTray.length, stored: localStorage.getItem(TRAY_KEY), saved: added.length === 1 && added[0].reply === "101 明早" && added[0].no === 101 };
+	}`, { localStorage });
+	const out = run(true);
+	expect(out.saved).toBe(true);
+	expect(out.added[0].key).toBe("ask:A:101");
+	expect(out.left).toBe(0);
+	expect(out.stored).toBeNull();
 });

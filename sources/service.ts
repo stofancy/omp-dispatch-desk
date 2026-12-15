@@ -78,6 +78,13 @@ async function start(): Promise<void> {
 	process.on("SIGTERM", stop);
 	process.on("SIGINT", stop);
 	runFeishuSocket().catch(err => log(`飞书推送退出：${err}`));
+	// 后台任务：交给后台的直连会话有事时续上跑一轮（src/background.ts、sources/runner.ts）。没有登记时每拍只读一个空目录
+	import("./runner")
+		.then(m => m.runBackground())
+		.catch(err => {
+			log(`后台任务起不来：${err}`);
+			writeHealth("background", "后台任务", 120, String(err));
+		});
 }
 
 if (import.meta.main) await start();

@@ -32,7 +32,7 @@ import { createScreen, messageRow } from "./screen";
 import { hasFeishu, readConfig, runSetup } from "./setup";
 import { OFF_MESSAGE, isOn, setOn } from "./switch";
 import { type Ask, type AskOption, type Ev, GENERAL, askItems, taskAsks, OUTPUT_KINDS, changedOutputs, type Output, STATES, type Table, afterError, afterHint, agentTaken, append, askBlocker, checkItemState, closeBlocker, doneBlocker, isDone, logError, isFinished, openTasks, readTable, squash, stateOf, takeover, taskOfAgent, today, withTableLock, writeAtomic } from "./table";
-import { type Tier, due, isDmPlace, tierOf } from "./tiers";
+import { type Tier, due, tierOf } from "./tiers";
 import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, fileInbox, handoff, renderViews, since, snapshot, taskCard } from "./views";
 import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, defaultButton, mouseAction, reportChanged, keyAction, keyLabel, paintPanel, reportLines } from "./panel";
@@ -40,7 +40,9 @@ import { stripAnsi } from "./tui";
 import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, questionSimilarity, SAME_QUESTION, decidedError, dueNotices, readReport, releaseOf, reportPath, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
 import { freeze, parseTarget, SendError, sendGithub, sendSlack } from "./outbox";
 import { BRIEF_HINT, briefMissing, briefsOf } from "./brief";
-import { isChannelWatch, matchTask } from "./watch";
+import { isChannelWatch } from "./watch";
+import { interrupts, taskOfEvent } from "./routing";
+import { registrationOf, removeRegistration, sessionIdOf, writeRegistration } from "./background";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
 import { drift, hasLocalModelChange, spawnedModel } from "./revive";
 
@@ -58,6 +60,7 @@ interface Job { id: string; label?: string; type?: string; agentId?: string; sta
 interface Ctx extends HarnessHost {
 	agent?: { kind?: string; id?: string };
 	cwd: string;
+	hasUI?: boolean;
 	isIdle(): boolean;
 	sessionManager?: { getSessionFile?(): string | undefined; getEntries?(): Array<{ type?: string; resolvedModel?: unknown }>; getBranch?(): Array<{ type?: string; role?: unknown }> };
 	models?: { current?(): { provider?: string; id?: string } | undefined };
@@ -96,6 +99,9 @@ export function askMissing(p: { text?: string; background?: string; options?: As
 // 不是用户发话引起的回合附在末尾：要用户定的事由程序画成卡片，模型不用在回复里复述
 export const WAKE_NOTE =
 	"<dispatch-desk-turn>本回合不是用户发话引起的：只记账、只输出一行。This turn was not started by the operator. Record what changed in the task table (open questions with tasktable_ask; they appear as cards above the operator's input box) and reply with a single line. Do not restate open questions or progress the operator is not waiting for.</dispatch-desk-turn>";
+// 后台续上的直连会话（没有界面）每次请求带上的处境说明：只陈述事实，不规定做法
+export const BACKGROUND_FACT =
+	"<dispatch-desk-background>This session is running in the background: the resident service resumed it for this turn (the latest message says why) and closes it when the turn ends. Nobody reads this conversation live. Your final reply of the turn is filed as the task's report and shown to the operator on the board and in their sessions. Questions registered with tasktable_ask appear as cards for the operator; an answer resumes this session again.</dispatch-desk-background>\n";
 interface TaskParams { task: string; agent?: string; title?: string; goal?: string; done_when?: string; report?: string; watch_add?: string[]; watch_remove?: string[]; output_add?: Output[]; output_remove?: string[]; after_add?: string[]; after_remove?: string[]; status?: string; ack_decisions?: string[] }
 type Input = Record<string, unknown>;
 
@@ -145,10 +151,9 @@ const clock = (ms: number) => new Date(ms).toLocaleTimeString("sv-SE").slice(0, 
 // 外部消息归到哪个任务：先按任务登记的「要盯的外部输入」；没命中再用消息源自带的归属（频道配置、PR 标题里的卡号），但只认任务表里未完成的任务
 // 任务绑着直连会话时，它是唯一的负责方：direct 标出来，调度会话不再把消息交给登记的负责 agent
 function route(l: Table, ev: InboxFile): { task?: string; direct?: boolean; tag: string } {
-	const open = openTasks(l);
-	const m = matchTask(ev, open.map(t => ({ name: t.name, watch: t.watch })));
+	const m = taskOfEvent(l, ev);
 	if (m.candidates.length) return { tag: `task=? (candidates: ${m.candidates.join(", ")})` };
-	const name = m.task ?? (open.some(t => t.name === ev.line) ? ev.line : undefined);
+	const name = m.task;
 	if (!name) return { tag: "task=?" };
 	if (directOwnerOf(name)) return { task: name, direct: true, tag: `task=${name} | owner=direct session (the operator works this task in its own /任务 session; already filed in its task card; never write agent:// for it)` };
 	const agent = l.tasks.get(name)?.agent;
@@ -163,9 +168,6 @@ function directAgentName(l: Table, task: string): string {
 	for (let i = 2; agentTaken(l, name, task); i++) name = `${base}${i}`;
 	return name;
 }
-// 要马上有人看的外部消息：私信、@你、到期提醒（消息源标 urgent），和分拣判了「叫醒」的。
-// 分拣只给叫醒的那一档写 triage（一句理由，见 sources/inbox.py 的 drain），所以带这个字段就是判了叫醒
-const interrupts = (ev: InboxFile) => !!ev.urgent || !!ev.triage || isDmPlace(ev.where);
 
 export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	const naming = pi as unknown as { getSessionName?(): string | undefined; setSessionName?(name: string): Promise<void> | void };
@@ -640,7 +642,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 
 	// 直连任务：本会话绕过主会话，直接当一个任务的负责人。绑定跟着会话走（binding.ts）；和调度器模式不叠加
 	const taskCommand = {
-		description: "直连一个任务：/任务 <任务名>；/任务 off 解除；不带参数看当前绑定和开放任务",
+		description: "直连一个任务：/任务 <任务名>；/任务 后台 交给常驻服务在后台推进；/任务 off 解除；不带参数看当前绑定和开放任务",
 		handler: async (args: string, ctx: Ctx) => {
 			if (!isMain(ctx)) return;
 			const name = args.trim();
@@ -657,10 +659,30 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				ctx.ui.notify(current ? `本会话已直连任务 ${current}${isOn(session) ? "（调度器模式开着，直连暂不生效）" : ""}；/任务 off 解除。${list}` : `本会话没有直连任务。${list}；用 /任务 <任务名> 直连`, "info");
 				return;
 			}
+			if (/^(后台|bg|background)$/i.test(name)) {
+				const file = ctx.sessionManager?.getSessionFile?.();
+				if (!session || !current || !file || isOn(session)) {
+					ctx.ui.notify("先在这个会话里 /任务 <任务名> 直连一个任务，再交给后台", "warning");
+					return;
+				}
+				writeRegistration({ task: current, session: file, cwd: ctx.cwd, since: new Date().toISOString() });
+				record({ sid: session, kind: "background_on", line: current });
+				showStatus(ctx);
+				ctx.ui.notify(
+					`任务 ${current} 已交给后台：你退出本会话后，有新决定、要马上看的消息或到期催办时，常驻服务在后台续上这个会话跑一轮，每轮最后的回复记成任务汇报。` +
+						`接手：omp -r ${sessionIdOf(file)}（打开期间后台不叫醒）；/任务 off 解除。`,
+					"info",
+				);
+				return;
+			}
 			if (/^(off|关|关闭)$/i.test(name)) {
 				if (session && current) {
 					unbindTask(session);
 					record({ sid: session, kind: "direct_unbind", line: current });
+					if (registrationOf(current)?.session === ctx.sessionManager?.getSessionFile?.()) {
+						removeRegistration(current);
+						record({ sid: session, kind: "background_off", line: current });
+					}
 				}
 				await syncTools().catch(err => logError("tools", err));
 				showStatus(ctx);
@@ -710,7 +732,13 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				return;
 			}
 			// 绑定和解绑都记进任务表：本会话的 ID 从此在账上，只聊天不记账的直连会话也算得到花费（见 cost.ts）
-			if (current && current !== name) record({ sid, kind: "direct_unbind", line: current });
+			if (current && current !== name) {
+				record({ sid, kind: "direct_unbind", line: current });
+				if (registrationOf(current)?.session === ctx.sessionManager?.getSessionFile?.()) {
+					removeRegistration(current);
+					record({ sid, kind: "background_off", line: current });
+				}
+			}
 			record({ sid, kind: "direct_bind", line: name });
 			await syncTools().catch(err => logError("tools", err));
 			refreshDirectHeartbeat(ctx, false);
@@ -1210,7 +1238,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				const l = readTable();
 				const t = l.tasks.get(bound);
 				const stable = directRules(bound);
-				return inject(`${preface}${inSystemPrompt(ctx, stable) ? "" : stable}${t ? taskCard(t, l) : ""}`);
+				// 没有界面就是常驻服务在后台续上的这一轮：说清处境，怎么做由模型判断
+				const background = ctx.hasUI === false ? BACKGROUND_FACT : "";
+				return inject(`${preface}${inSystemPrompt(ctx, stable) ? "" : stable}${background}${t ? taskCard(t, l) : ""}`);
 			}
 			if (bound) return inject(preface + orders); // 直连会话派出的帮手：只收常设约束
 			// 刚关掉或刚解绑、用户还没再发话：上一次发话时接进系统提示词的规则还在，告诉模型不用管

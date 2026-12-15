@@ -25,5 +25,6 @@
   "triage": { "about": "Your Name (as shown in chat), and what your team works on", "model": "pi/smol" },
   "ado": { "org": "your-ado-org" },
   "gitea": { "url": "https://gitea.example.com", "login": "tea-login-name" },
-  "reminders": { "file": "~/.config/reminders.json", "line": "日常" }
+  "reminders": { "file": "~/.config/reminders.json", "line": "日常" },
+  "background": { "daily_usd": 30, "max_running": 2 }
 }

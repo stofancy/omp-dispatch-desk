@@ -26,6 +26,7 @@ interface DeskConfig extends Record<string, unknown> {
 	gitea?: { url?: string; login?: string };
 	reminders?: { file?: string };
 	gate?: "off" | "warn"; // 远端写入闸门；缺省 warn：只记进 state/gate.jsonl，不拦
+	background?: { daily_usd?: number; max_running?: number }; // 后台任务：当天已结算花费到了多少美元就不再开新轮（在跑的可能超出）、同时最多跑几轮，见 src/background.ts
 }
 
 interface SetupIO {

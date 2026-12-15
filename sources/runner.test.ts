@@ -1,0 +1,184 @@
+// 后台叫醒：用假 omp（RPC 协议的最小子集 + session lease）跑 tick，看叫不叫、叫醒后记了什么。每个用例一个独立数据目录
+import { expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// 假 omp：session lease 看数据目录里有没有 held 文件；RPC 模式收到 prompt 就回一条带花费的回复，再报让出、空闲。收到的消息记进 prompts.log
+const FAKE = `#!/usr/bin/env bun
+import { appendFileSync, existsSync } from "node:fs";
+const home = process.env.DISPATCH_DESK_HOME;
+const args = process.argv.slice(2);
+if (args[0] === "session") {
+	const id = args.at(-1);
+	console.log(JSON.stringify({ held: existsSync(home + "/held") ? [id] : [], unknown: [] }));
+	process.exit(0);
+}
+appendFileSync(home + "/argv.log", JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
+const { rmSync } = await import("node:fs");
+// fail-once：还没就绪就退出（只这一次）；die-mid：收下叫醒消息、说一句过程话后进程退出
+if (existsSync(home + "/fail-once")) { rmSync(home + "/fail-once"); process.exit(1); }
+const out = o => process.stdout.write(JSON.stringify(o) + "\\n");
+out({ type: "ready" });
+for await (const line of console) {
+	const f = JSON.parse(line);
+	if (f.type !== "prompt") continue;
+	appendFileSync(home + "/prompts.log", f.message + "\\n=====\\n");
+	out({ type: "response", id: f.id, command: "prompt", success: true, data: { agentInvoked: true } });
+	if (existsSync(home + "/die-mid")) {
+		out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "我先检查一下" }], usage: { cost: { total: 0.05 } } } });
+		process.exit(1);
+	}
+	out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "中间一句" }], usage: { cost: { total: 0.1 } } } });
+	out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "已按决定写好文件。" }], usage: { cost: { total: 0.15 } } } });
+	out({ type: "prompt_result", id: f.id, status: "completed", agentInvoked: true, sessionSettled: false });
+	out({ type: "session_settled" });
+}
+`;
+
+function run(body: string): void {
+	const root = mkdtempSync(join(tmpdir(), "dd-runner-"));
+	try {
+		writeFileSync(join(root, "config.json"), "{}");
+		const omp = join(root, "omp");
+		writeFileSync(omp, FAKE);
+		chmodSync(omp, 0o755);
+		const session = join(root, "sessions", "2026-12-15T00-00-00-000Z_11111111-2222-3333-4444-555555555555.jsonl");
+		const script = `
+			import assert from "node:assert/strict";
+			import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+			import { dirname, join } from "node:path";
+			const HOME = process.env.DISPATCH_DESK_HOME;
+			const SESSION = ${JSON.stringify(session)};
+			mkdirSync(dirname(SESSION), { recursive: true });
+			writeFileSync(SESSION, "{}\\n");
+			const { append, readTable } = await import("../src/table");
+			const { bindTask, boundTask } = await import("../src/binding");
+			const bg = await import("../src/background");
+			const runner = await import("./runner");
+			const SID = "2026-12-15T00-00-00-000Z_11111111-2222-3333-4444-555555555555";
+			append({ sid: "setup", kind: "task", line: "A", agent: "A", done_when: "x" });
+			bindTask(SID, "A");
+			bg.writeRegistration({ task: "A", session: SESSION, cwd: HOME, since: new Date(Date.now() - 60_000).toISOString() });
+			const events = kind => readFileSync(HOME + "/tasks/events.jsonl", "utf8").trim().split("\\n").map(l => JSON.parse(l)).filter(e => e.kind === kind);
+			const prompts = () => (existsSync(HOME + "/prompts.log") ? readFileSync(HOME + "/prompts.log", "utf8").split("=====").length - 1 : 0);
+			const decide = n => append({ sid: "x", kind: "delivery", key: "#" + n, line: "A", agent: "A", label: "#" + n + "（用英文还是中文）", status: "failed", answer: "英文" });
+			${body}
+		`;
+		const r = Bun.spawnSync(["bun", "-e", script], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root, DISPATCH_DESK_OMP: omp } });
+		expect(r.stderr.toString()).toBe("");
+		expect(r.exitCode).toBe(0);
+	} finally {
+		rmSync(root, { recursive: true });
+	}
+}
+
+test("没有新原因不叫醒；用户答了提问就续上会话跑一轮：带原因的消息、--resume 同一会话和工作目录、回复记成任务汇报、花费进账", () => {
+	run(`
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 0, "没有原因不叫醒");
+	decide(1);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1);
+	assert.match(readFileSync(HOME + "/prompts.log", "utf8"), /用户的决定 #1（用英文还是中文）：英文/);
+	const argv = JSON.parse(readFileSync(HOME + "/argv.log", "utf8").trim());
+	assert.deepEqual(argv.args, ["--mode", "rpc", "--no-ui", "--resume", SESSION]);
+	assert.equal(argv.cwd, HOME);
+	const turn = events("background_turn")[0];
+	assert.equal(turn.status, "completed");
+	assert.equal(turn.usd, 0.25);
+	const t = readTable().tasks.get("A");
+	assert.ok(t.report && t.report.startsWith("lines/A/reports/background-"));
+	assert.match(readFileSync(join(HOME, t.report), "utf8"), /^已按决定写好文件。\\n/);
+	assert.equal(bg.spentToday(), 0.25);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1, "同一个决定不再叫第二次");
+	`);
+});
+
+test("会话被占着（用户开着它）不叫醒、不认领消息；到了当天花费上限不叫醒并在健康文件报出", () => {
+	run(`
+	writeFileSync(HOME + "/held", "");
+	decide(1);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 0);
+	const { rmSync } = await import("node:fs");
+	rmSync(HOME + "/held");
+	writeFileSync(HOME + "/config.json", JSON.stringify({ background: { daily_usd: 1 } }));
+	bg.recordCost("B", 1.2);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 0);
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /上限 \\$1/);
+	`);
+});
+
+test("要马上看的外部消息：后台认领进任务收件箱并叫醒；常规消息留在 inbox/new 不叫醒；任务关了就撤登记、解绑", () => {
+	run(`
+	mkdirSync(HOME + "/inbox/new", { recursive: true });
+	append({ sid: "setup", kind: "task", line: "A", watch_add: ["https://acme.slack.com/archives/C0123456789/p1700000000000100"] });
+	writeFileSync(HOME + "/inbox/new/0001-slack-a.json", JSON.stringify({ source: "slack", who: "Kim", where: "DM Kim", text: "能看下吗", link: "https://acme.slack.com/archives/D0123456789/p1700000000000200", line: "A" }));
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1);
+	assert.match(readFileSync(HOME + "/prompts.log", "utf8"), /要马上看的外部消息：Kim @ DM Kim/);
+	assert.equal(events("inbox")[0].urgent, true);
+	append({ sid: "x", kind: "task", line: "A", status: "完成" });
+	runner.tick();
+	assert.equal(bg.registrationOf("A"), undefined);
+	assert.equal(boundTask(SID), undefined);
+	assert.equal(events("background_off").length, 1);
+	`);
+});
+
+test("等别人的事项到了催办日期叫醒一次，同一日期不再叫", () => {
+	run(`
+	const { today } = await import("../src/table");
+	append({ sid: "x", kind: "item", line: "A", id: "T1", title: "等对方回复", status: "等别人", state: "等别人", waiting_on: "对方确认", chase: today() });
+	runner.tick();
+	await runner.idle();
+	assert.match(readFileSync(HOME + "/prompts.log", "utf8"), /事项 T1（等对方回复）到了催办日期/);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1);
+	`);
+});
+
+test("叫醒消息没送进去：不算叫醒过，原因留着，退避期内不再试，过了再叫同一个决定；送进去后中途退出：不记成汇报、不重跑、健康文件报出", () => {
+	run(`
+	writeFileSync(HOME + "/fail-once", "");
+	decide(1);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 0);
+	assert.equal(events("background_turn")[0].status, "not_started");
+	let reg = bg.registrationOf("A");
+	assert.equal(reg.lastWake, undefined);
+	assert.equal(reg.failures, 1);
+	assert.ok(Date.parse(reg.retryAt) > Date.now());
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /没能续上会话/);
+	runner.tick();
+	await runner.idle();
+	assert.equal(events("background_turn").length, 1, "退避期内不试");
+	bg.writeRegistration({ ...reg, retryAt: new Date(Date.now() - 1000).toISOString() });
+	writeFileSync(HOME + "/die-mid", "");
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1);
+	assert.match(readFileSync(HOME + "/prompts.log", "utf8"), /用户的决定 #1/);
+	const turn = events("background_turn").at(-1);
+	assert.notEqual(turn.status, "completed");
+	assert.equal(readTable().tasks.get("A").report, undefined, "过程话不记成汇报");
+	reg = bg.registrationOf("A");
+	assert.ok(reg.lastWake);
+	assert.equal(reg.failures, undefined);
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /没有正常结束.*不会自动重跑/);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1, "送进去过的不重跑");
+	`);
+});

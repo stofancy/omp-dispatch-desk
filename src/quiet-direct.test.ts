@@ -695,6 +695,31 @@ deskTest("/任务 <新名字>：输入完成判据即登记并直连，负责 ag
 	assert.match(notices.at(-1), /「日常」不能直连/);
 `);
 
+deskTest("/任务 后台：只在直连会话里登记交给后台；没界面时任务卡前带后台处境说明，有界面时不带；/任务 off 和改绑别的任务都撤掉登记", `
+	const { registrationOf } = await import("./background");
+	registerTask("A", "A");
+	registerTask("B", "B");
+	await start();
+	await commands.get("任务").handler("后台", ctx);
+	assert.equal(registrationOf("A"), undefined, "没直连时不登记");
+	await commands.get("任务").handler("A", ctx);
+	await commands.get("任务").handler("后台", ctx);
+	assert.deepEqual({ ...registrationOf("A"), since: "" }, { task: "A", session: "main.jsonl", cwd: ctx.cwd, since: "" });
+	assert.match(notices.at(-1), /已交给后台/);
+	assert.doesNotMatch(await cardText(), /dispatch-desk-background/);
+	ctx.hasUI = false;
+	assert.match(await cardText(), /<dispatch-desk-background>[^]*<\\/dispatch-desk-background>\\n[^]*A/);
+	ctx.hasUI = true;
+	await commands.get("任务").handler("B", ctx);
+	assert.equal(registrationOf("A"), undefined, "改绑别的任务撤掉 A 的后台登记");
+	await commands.get("任务").handler("后台", ctx);
+	assert.ok(registrationOf("B"));
+	await commands.get("任务").handler("off", ctx);
+	assert.equal(registrationOf("B"), undefined);
+	assert.equal(events("background_on").length, 2);
+	assert.equal(events("background_off").length, 2);
+`);
+
 deskTest("调度会话：被直连的任务，直连会话在线时消息留给它；离线时记进任务卡、送进主会话但标成直连会话负责，不指向旧负责 agent", `
 	setOn("main", true);
 	registerTask("A", "OwnerA");

@@ -172,14 +172,21 @@ export function decisionVersion(ask: Ask, answer: string, verified?: VerifiedVer
 			if (block) Object.assign(out, { report: ask.report, block_hash: block.hash, body_hash: block.bodyHash });
 		}
 	}
-	const word = answer.trim();
-	// 只认整词：「不放行」「不同意」都不算放行
-	if (opts?.allowRelease !== false && ask.send && (word === "放行" || word === "发" || (word === "整类放行" && ask.send.class))) {
+	const release = releaseOf(ask, answer, opts);
+	if (release && ask.send) {
 		// 放行绑登记时的终稿哈希，不重读磁盘：登记后文件被改成别的稿，releaseState 会读出「放行后终稿改过」，不会给没看过的那版盖章
 		out.release_hash = ask.send.hash;
-		if (word === "整类放行" && ask.send.class) Object.assign(out, { release_class: ask.send.class, release_to: ask.send.to, release_as: ask.send.as });
+		if (release === "class" && ask.send.class) Object.assign(out, { release_class: ask.send.class, release_to: ask.send.to, release_as: ask.send.as });
 	}
 	return out;
+}
+
+// 这句答复放不放行这件发件：只认整词，「不放行」「不同意」都不算；allowRelease=false 的入口（自由批复框、模型记决定）一律不算
+export function releaseOf(ask: Ask, answer: string, opts?: { allowRelease?: boolean }): "one" | "class" | undefined {
+	if (opts?.allowRelease === false || !ask.send) return undefined;
+	const word = answer.trim();
+	if (word === "整类放行" && ask.send.class) return "class";
+	return word === "放行" || word === "发" ? "one" : undefined;
 }
 
 // ---------- 发件箱 ----------

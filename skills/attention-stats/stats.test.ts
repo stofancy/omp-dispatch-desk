@@ -144,3 +144,43 @@ describe("调度器模式", () => {
 		expect(out).toMatch(/\| PROJ-1 \|.*\| 1 \| 1 \|$/m);
 	});
 });
+
+// 设计底稿 §9.3 的指标：fixtures/metrics 是合成事件，12-01 23:30Z 起跨 UTC 日期边界
+describe("指标表（按 UTC 日期）", () => {
+	const metricArgs = (since: string, until: string, tz = "UTC") => run(["--data", join(FIX, "metrics"), "--since", since, "--until", until], tz).out;
+	const section = (out: string) => out.slice(out.indexOf("## 指标"));
+
+	// 12-01：输入 2、提问 2（发件箱登记不算）、关闭 2 其中模型撤回 1；
+	// 12-02：输入 1、提问 1、纠正 1；放行 2（单版 + 整类），单版之后有 slack 记录且带链接，整类之后没有记录；
+	// Z 任务的 slack 发送之前没有放行（算「无放行记录」），pr comment 在 X 的放行后 20 分钟内，git push 不是消息
+	test("提问、提问/输入、撤回占比、纠正、放行对账、无放行记录的消息", () => {
+		const out = section(metricArgs("2026-12-01", "2026-12-02"));
+		expect(out).toContain("| 2026-12-01 | 2 | 2 | 1.00 | 2 | 1 | 50% | 0 | 0 | 0 | 0 | 0 |");
+		expect(out).toContain("| 2026-12-02 | 1 | 1 | 1.00 | 0 | 0 | — | 1 | 2 | 1 | 1 | 1 |");
+		expect(out).toContain("| 合计 | 3 | 3 | 1.00 | 2 | 1 | 50% | 1 | 2 | 1 | 1 | 1 |");
+	});
+
+	test("日期按 UTC 分组，不随运行机器的时区变", () => {
+		// UTC+14：12-01 23:30Z 在本地已是 12-02 13:30，指标表仍归到 12-01
+		const out = section(metricArgs("2026-12-01", "2026-12-02", "Pacific/Kiritimati"));
+		expect(out).toContain("| 2026-12-01 | 2 | 2 | 1.00 | 2 | 1 | 50% |");
+		expect(out).toContain("| 2026-12-02 | 1 | 1 | 1.00 |");
+	});
+
+	test("起止日期含当天，范围外的事件不计", () => {
+		const out = section(metricArgs("2026-12-02", "2026-12-02"));
+		expect(out).not.toContain("| 2026-12-01 |");
+		expect(out).not.toContain("| 2026-12-03 |");
+		expect(out).toContain("| 合计 | 1 | 1 | 1.00 | 0 | 0 | — | 1 | 2 | 1 | 1 | 1 |");
+	});
+
+	test("范围里没有任务表记录时输出说明", () => {
+		expect(section(metricArgs("2026-01-01", "2026-01-02"))).toContain("这段时间没有任务表记录。");
+	});
+
+	test("算不了的指标在说明里标出后续数据来源", () => {
+		const out = section(metricArgs("2026-12-01", "2026-12-02"));
+		expect(out).toContain("state/gate.jsonl");
+		expect(out).toContain("grant_used");
+	});
+});

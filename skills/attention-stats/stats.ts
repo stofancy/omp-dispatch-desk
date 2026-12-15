@@ -1,4 +1,4 @@
-// 注意力统计：只读 omp 会话文件和任务表记录，按天、按任务汇总用户花的注意力，输出 Markdown。
+// 注意力统计：只读 omp 会话文件和任务表记录，按天、按任务汇总用户花的注意力，再给一张按 UTC 日期的指标表（设计底稿 §9.3），输出 Markdown。
 // 用法：bun stats.ts [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--data <插件数据目录>] [--sessions <omp 会话目录>]
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -28,11 +28,16 @@ interface Row {
 	agent?: string;
 	by?: string;
 	n?: number;
+	type?: string;
+	link?: string;
+	send?: unknown;
+	release_hash?: string;
+	release_class?: string;
 	message?: { role?: string; attribution?: string; timestamp?: number; content?: unknown };
 }
 interface UserMsg { at: number; text: string; session: string; until: number; forwards: string[] } // until：同一会话里下一条用户消息的时间；forwards：这一轮里主会话把话转给了哪些子代理
 interface Reply { at: number; chars: number; woken: boolean }
-interface TaskEvent { at: number; kind: string; line: string; sid: string; agent: string; by: string; n: number }
+interface TaskEvent { at: number; kind: string; line: string; sid: string; agent: string; by: string; n: number; type: string; link: string; send: boolean; release: boolean } // send：提问是发件箱登记；release：决定是对一份终稿的放行（单版或整类）
 interface DayStat { messages: number; chars: number; minutes: number; replies: number; replyChars: number; wokenReplies: number; wokenChars: number }
 interface TaskStat { messages: number; decisions: number; asks: number; corrections: number; withdrawn: number; writes: number; unpaired: number }
 
@@ -134,7 +139,19 @@ export function taskEvents(data: string): TaskEvent[] {
 		const at = Date.parse(e.ts ?? "");
 		if (!Number.isFinite(at) || typeof e.kind !== "string") continue;
 		const str = (v: unknown) => (typeof v === "string" ? v : "");
-		out.push({ at, kind: e.kind, line: str(e.line), sid: str(e.sid), agent: str(e.agent), by: str(e.by), n: typeof e.n === "number" ? e.n : -1 });
+		out.push({
+			at,
+			kind: e.kind,
+			line: str(e.line),
+			sid: str(e.sid),
+			agent: str(e.agent),
+			by: str(e.by),
+			n: typeof e.n === "number" ? e.n : -1,
+			type: str(e.type),
+			link: str(e.link),
+			send: !!e.send,
+			release: !!(e.release_hash || e.release_class),
+		});
 	}
 	return out;
 }
@@ -165,6 +182,98 @@ export function activeMinutes(times: number[]): number {
 	}
 	if (times.length) closeRun();
 	return ms / 60_000;
+}
+
+
+// ---------- 设计底稿 §9.3 里能从 tasks/events.jsonl 机械算出来的指标 ----------
+// 按 UTC 日期分组（和底稿的基线口径一致，不随运行机器的时区变）；起止日期同样按 UTC 日期、含当天。
+
+// 对外消息类的 action：slack 发送与更新、PR/issue 评论与评审。mcp、gh api 的记录看不出是不是消息，不算
+const MESSAGE_ACTION = /^(slack\.(postMessage|update|completeUploadExternal)|(pr|issue) (comment|review))$/;
+
+export const utcDate = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
+
+export interface DayMetrics {
+	inputs: number; // 用户输入（input 事件）
+	asks: number; // 提问：ask 事件，不含发件箱登记（带 send 的）
+	closes: number; // 提问关闭：ask_close 事件
+	withdrawn: number; // 其中 by=model：模型自己撤回的
+	corrections: number; // 用户纠正：correction 事件
+	releases: number; // 放行：带 release_hash 或 release_class 的决定
+	releasesRecorded: number; // 其中之后 30 分钟内同一任务有对应的消息类 action
+	releasesLinked: number; // 其中那条 action 带回执链接
+	unreleasedMessages: number; // 消息类 action 之前 30 分钟内同一任务没有放行记录（参考：整类放行和旧白名单内的发送也会落在这里）
+}
+const emptyDay = (): DayMetrics => ({ inputs: 0, asks: 0, closes: 0, withdrawn: 0, corrections: 0, releases: 0, releasesRecorded: 0, releasesLinked: 0, unreleasedMessages: 0 });
+
+export function metrics(events: TaskEvent[], since: string, until: string): Map<string, DayMetrics> {
+	const days = new Map<string, DayMetrics>();
+	const day = (at: number) => {
+		const d = utcDate(at);
+		if (d < since || d > until) return undefined;
+		let m = days.get(d);
+		if (!m) days.set(d, (m = emptyDay()));
+		return m;
+	};
+	for (const e of events) {
+		const m = day(e.at);
+		if (!m) continue;
+		if (e.kind === "input") m.inputs++;
+		else if (e.kind === "ask" && !e.send) m.asks++;
+		else if (e.kind === "ask_close") {
+			m.closes++;
+			if (e.by === "model") m.withdrawn++;
+		} else if (e.kind === "correction") m.corrections++;
+	}
+	// 放行对账：每次放行配它之后 30 分钟内同一任务最早一条还没配过的消息类 action
+	const sorted = [...events].sort((a, b) => a.at - b.at);
+	const sends = sorted.filter(e => e.kind === "action" && MESSAGE_ACTION.test(e.type));
+	const used = new Set<TaskEvent>();
+	for (const r of sorted) {
+		if (r.kind !== "decision" || !r.release) continue;
+		const act = sends.find(a => !used.has(a) && a.line === r.line && a.at >= r.at && a.at - r.at <= PAIR_WINDOW_MS);
+		if (act) used.add(act);
+		const m = day(r.at);
+		if (!m) continue;
+		m.releases++;
+		if (act) m.releasesRecorded++;
+		if (act?.link) m.releasesLinked++;
+	}
+	for (const a of sends) {
+		const released = sorted.some(r => r.kind === "decision" && r.release && r.line === a.line && r.at <= a.at && a.at - r.at <= PAIR_WINDOW_MS);
+		if (!released) {
+			const m = day(a.at);
+			if (m) m.unreleasedMessages++;
+		}
+	}
+	return days;
+}
+
+const ratio = (n: number, d: number) => (d ? (n / d).toFixed(2) : "—");
+const percent = (n: number, d: number) => (d ? `${Math.round((n / d) * 100)}%` : "—");
+
+function renderMetrics(days: Map<string, DayMetrics>, since: string, until: string): string[] {
+	const lines = [`## 指标（按 UTC 日期，${since} ~ ${until}，对照设计底稿 §9.3）`, ""];
+	if (days.size === 0) return [...lines, "这段时间没有任务表记录。"];
+	lines.push(
+		"| UTC 日期 | 用户输入 | 提问 | 提问/输入 | 提问关闭 | 其中模型自己撤回 | 撤回占比 | 纠正 | 放行 | 放行有对应记录 | 其中带链接 | 无放行记录的消息（参考） |",
+		"| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+	);
+	const total = emptyDay();
+	const row = (label: string, m: DayMetrics) =>
+		`| ${label} | ${m.inputs} | ${m.asks} | ${ratio(m.asks, m.inputs)} | ${m.closes} | ${m.withdrawn} | ${percent(m.withdrawn, m.closes)} | ${m.corrections} | ${m.releases} | ${m.releasesRecorded} | ${m.releasesLinked} | ${m.unreleasedMessages} |`;
+	for (const d of [...days.keys()].sort()) {
+		const m = days.get(d)!;
+		lines.push(row(d, m));
+		for (const k of Object.keys(total) as Array<keyof DayMetrics>) total[k] += m[k];
+	}
+	lines.push(row("合计", total));
+	lines.push(
+		"",
+		"注：提问 = 登记的提问，不含发件箱登记；提问/输入 = 提问 ÷ 用户输入；撤回占比 = 模型自己关掉的提问 ÷ 全部关闭的提问；纠正 = 纠正记录条数。放行 = 对一份终稿的放行决定，「有对应记录」是之后 30 分钟内同一任务记下了一条消息类 action（slack 发送、PR/issue 评论与评审），「带链接」是那条记录有回执链接。「无放行记录的消息」是之前 30 分钟内同一任务没有放行决定的消息类 action，只作参考：整类放行和放行机制上线前的白名单发送也算在内，真正的「未经放行发出」要等 `state/gate.jsonl`。",
+		"以下 §9.3 指标不是这个文件算得出的，没有在表里：未经放行的对外消息、D/E 类写入对授权（闸门日志和授权事件，后续 PR 提供 `state/gate.jsonl` 与 `grant_used`）；没做完就停的回合、工具用法摸索（要回放会话记录）；关闭任务后的遗留问题（抽查）；残留绑定（看 `state/bindings/`）；越界事故（用户报告）。",
+	);
+	return lines;
 }
 
 export function render(opts: { since: string; until: string; data: string; sessions: string }): string {
@@ -275,6 +384,7 @@ export function render(opts: { since: string; until: string; data: string; sessi
 			"注：一条消息和几个任务相关就在每个任务下各算一次；对不上任何任务的算「未归类」。「撤回的提问」是主会话登记后自己关掉的提问。「之前 30 分钟内没有你的决定」的远端写入不一定没经同意（可能在任务的白名单里），是要你看一眼的。",
 		);
 	}
+	lines.push("", ...renderMetrics(metrics(allEvents, opts.since, opts.until), opts.since, opts.until));
 	return `${lines.join("\n")}\n`;
 }
 

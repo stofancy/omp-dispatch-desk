@@ -50,7 +50,7 @@ export function commands(cmd: string): string[] {
 	return out;
 }
 
-const SLACK_METHOD = /\b(chat\.(?:postMessage|update|delete|scheduleMessage)|reactions\.(?:add|remove)|files\.(?:upload|completeUploadExternal))\b/;
+export const SLACK_METHOD = /\b(chat\.(?:postMessage|update|delete|scheduleMessage)|reactions\.(?:add|remove)|files\.(?:upload|completeUploadExternal))\b/;
 // 只用来排除：dry-run 的输出和真推送一样，只能靠命令里的开关区分
 const DRY_RUN = /\bgit\b[^\n]*?\bpush\b[^\n;&|]*(?:--dry-run|\s-[a-zA-Z]*n\b)/;
 const GH_WRITE = /^[\s&]*(?:\w+=\S*\s+)*(?:\S*\/)?gh\s+(pr|issue|release)\s+(create|edit|comment|merge|close|reopen|review|ready)\b/;
@@ -155,7 +155,7 @@ export function receiptsOf(toolName: string, input: Record<string, unknown> | un
 // 输出是整次调用合在一起的，分不清哪段回执是哪条命令的，所以按「拿不准就不记」：
 // 整次调用退出码为 0、输出里没有任何一条 MCP 命令的报错（「Error: …」「mcp__x: …」、error 字段），并且有解析得了的 JSON，才把其中每条写命令各记一次。
 // 循环里的同一条命令只记一次；-h/--help 不是写入
-const WRAPPER = /^(?:\s|&|!|\{|\(|(?:do|then|else|time|nohup|xargs|command|exec)\s|timeout\s+(?:-[ks]\s+\S+\s+|-\S+\s+)*\S+\s|env\s+(?:-\S+\s+)*|\w+=\S*\s)+/;
+export const WRAPPER = /^(?:\s|&|!|\{|\(|(?:do|then|else|time|nohup|xargs|command|exec)\s|timeout\s+(?:-[ks]\s+\S+\s+|-\S+\s+)*\S+\s|env\s+(?:-\S+\s+)*|\w+=\S*\s)+/;
 const MCP_COMMAND = /^(?:\S*\/)?(mcp__[a-z0-9-]+_[A-Za-z0-9_]+)(?=\s|$)(.*)$/is;
 const MCP_FAILED = /^Error:|^mcp__[\w-]+: |\[exit code [1-9]\d*\]/m;
 function mcpBashReceipts(cmd: string, out: string): Action[] {
@@ -208,7 +208,7 @@ export const worthKeeping = (toolName: string, input: Record<string, unknown> | 
 // MCP 工具名形如 mcp__<server>_<operation>；操作名里有读的词（按 _ 分段，如 image_get_upload_url）就是读，再认写的词
 const MCP_READ = /(?:^|_)(?:get|list|search|read|query|fetch|discover|executeread|who)(?:_|$)|^(?:get|list|search|read|query|fetch)/i;
 const MCP_WRITE = /add|create|edit|update|delete|transition|merge|push|upsert|upload|link|write|destructive|send|post|reply|share|resolve|fork|restore|move|submit|assign|close|reopen|rename|^request_/i;
-function isMcpWrite(name: string): boolean {
+export function isMcpWrite(name: string): boolean {
 	const op = name.replace(/^mcp__[a-z0-9-]+?_/i, "");
 	return !!op && !MCP_READ.test(op) && MCP_WRITE.test(op);
 }

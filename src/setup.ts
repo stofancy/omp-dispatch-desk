@@ -25,6 +25,7 @@ interface DeskConfig extends Record<string, unknown> {
 	ado?: { org?: string };
 	gitea?: { url?: string; login?: string };
 	reminders?: { file?: string };
+	gate?: "off" | "warn"; // 远端写入闸门；缺省 warn：只记进 state/gate.jsonl，不拦
 }
 
 interface SetupIO {

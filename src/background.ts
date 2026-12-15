@@ -1,15 +1,18 @@
 // 后台任务：直连会话交给常驻服务（sources/runner.ts）后，有事时在后台续上这个会话跑一轮，跑完就退出。
 // 交给后台：在直连会话里 /任务 后台，写一份登记；什么时候叫醒、花费上限、同一时刻跑几个，都由程序决定，不靠规则。
 // 这里只放纯数据：登记的读写、该不该叫醒、今天花了多少。起进程、收协议帧在 sources/runner.ts。
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { HOME } from "./paths";
 import { type Table, writeAtomic } from "./table";
 
 export interface Registration {
 	task: string;
-	session: string; // 会话文件的完整路径：omp --resume 认它
-	cwd: string; // 续上会话时的工作目录：和用户交给后台时同一个
+	session: string; // 会话文件的完整路径：omp --resume 认它。空串：还没有会话，下一次叫醒时新开一个并直连这个任务
+	cwd: string; // 会话的工作目录：交给后台时的那个；新开的用登记时的，迁过来的用配置的 background.cwd
+	start?: boolean; // 新任务：第一次叫醒的原因是「任务开始」
+	from?: string; // 迁过来的：原来负责它的子代理名
 	since: string;
 	lastWake?: string; // 上次叫醒的开始时间：这之后到的决定和消息才算新的
 	chased?: Record<string, string>; // 事项 → 已为哪个催办日期叫醒过，同一日期只叫醒一次
@@ -18,10 +21,11 @@ export interface Registration {
 }
 
 export interface BackgroundConfig {
+	cwd: string; // 原来由调度会话子代理负责的任务迁到后台会话时，新会话的工作目录
 	daily_usd: number; // 一天（本地日期）已结算的后台花费到了这个数就不再开新轮；在跑的轮次结束才入账，可能超出，不是硬预算
 	max_running: number; // 同一时刻最多跑几个后台轮次
 }
-export const BACKGROUND_DEFAULTS: BackgroundConfig = { daily_usd: 30, max_running: 2 };
+export const BACKGROUND_DEFAULTS: BackgroundConfig = { cwd: homedir(), daily_usd: 30, max_running: 2 };
 
 export const BACKGROUND_DIR = (home = HOME) => join(home, "state", "background");
 const regFile = (task: string, home = HOME) => join(BACKGROUND_DIR(home), `${encodeURIComponent(task)}.json`);
@@ -64,6 +68,7 @@ export interface Wake {
 export function wakeReasons(l: Table, r: Registration, now = Date.now()): Wake {
 	const after = r.lastWake ?? r.since;
 	const reasons: string[] = [];
+	if (r.start && !r.session) reasons.push("任务刚登记，开始推进（目标和完成判据在任务卡里）");
 	for (const d of l.undelivered.get(r.task) ?? []) if (d.ts > after) reasons.push(`用户的决定 ${String(d.label ?? d.key ?? "")}：${String(d.answer ?? "").slice(0, 200)}`);
 	for (const ev of l.actions) {
 		if (ev.kind !== "inbox" || ev.line !== r.task || !ev.urgent || ev.ts <= after) continue;
@@ -100,9 +105,50 @@ export function spentToday(home = HOME, now = Date.now()): number {
 
 export function backgroundConfig(raw: unknown): BackgroundConfig {
 	const b = raw && typeof raw === "object" ? raw : {};
-	const num = (k: keyof BackgroundConfig) => {
-		const v: unknown = k in b ? Reflect.get(b, k) : undefined;
+	const get = (k: keyof BackgroundConfig): unknown => (k in b ? Reflect.get(b, k) : undefined);
+	const num = (k: "daily_usd" | "max_running") => {
+		const v = get(k);
 		return typeof v === "number" && v >= 0 ? v : BACKGROUND_DEFAULTS[k];
 	};
-	return { daily_usd: num("daily_usd"), max_running: Math.max(1, Math.floor(num("max_running"))) };
+	const cwd = get("cwd");
+	return {
+		cwd: typeof cwd === "string" && cwd.trim() ? cwd.trim().replace(/^~(?=\/|$)/, homedir()) : BACKGROUND_DEFAULTS.cwd,
+		daily_usd: num("daily_usd"),
+		max_running: Math.max(1, Math.floor(num("max_running"))),
+	};
+}
+
+// 后台接管原来由子代理负责的任务时，从哪一刻算新原因：第一次运行时记下，之前的旧决定和旧消息不叫醒
+export function cutover(home = HOME, now = Date.now()): string {
+	const path = join(BACKGROUND_DIR(home), "cutover");
+	try {
+		return readFileSync(path, "utf8").trim();
+	} catch {
+		const at = new Date(now).toISOString();
+		mkdirSync(BACKGROUND_DIR(home), { recursive: true });
+		writeAtomic(path, `${at}\n`);
+		return at;
+	}
+}
+
+// 原来负责这个任务的子代理的会话记录：omp 把子代理会话存在 <会话目录>/<主会话>/<子代理>.jsonl。找最新的那份，交接时给新会话当参考
+export function ownerTranscript(agent: string, root = process.env.DISPATCH_DESK_SESSIONS ?? join(homedir(), ".omp", "agent", "sessions")): string | undefined {
+	if (!/^[\w-]+$/.test(agent) || !existsSync(root)) return undefined;
+	let best: { path: string; at: number } | undefined;
+	for (const project of readdirSync(root)) {
+		let mains: string[];
+		try {
+			mains = readdirSync(join(root, project));
+		} catch {
+			continue;
+		}
+		for (const main of mains) {
+			const path = join(root, project, main, `${agent}.jsonl`);
+			try {
+				const at = statSync(path).mtimeMs;
+				if (!best || at > best.at) best = { path, at };
+			} catch {}
+		}
+	}
+	return best?.path;
 }

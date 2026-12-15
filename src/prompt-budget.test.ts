@@ -1,47 +1,38 @@
-// 常驻注入的预算棘轮：插件每次请求塞给各角色的规则有多少条、多少字符，以及插件工具的说明有多少字符。
+// 插件注入的预算：插件只给数据、事实说明和工具说明，不给模型写行为规则（行为规范只在用户的全局规则里）。
 //
-// 量法：不读文件列表，而是在临时数据目录里真的装载 src/index.ts，按各角色的会话状态触发
-// before_agent_start（接进系统提示词）和 context（每次请求附在末尾），把两处合起来看模型实际收到什么。
-// 只数插件自带的规则块（调度规则、常设约束、负责人规则、直连任务、对外文字）；
-// 用户的 rules.md 在数据目录里、因人而异，任务卡和任务表摘要是随任务变的数据，都不算。
-//
-// 「一条」：规则块正文里以 `- ` 或 `<数字>. ` 开头（允许缩进）的行算一条，和 docs 设计底稿 §6.3 的口径一致
-// （调度规则 74、常设约束 6、负责人规则 34、直连任务 8、对外文字 10）。标题、说明段不计条数，但计入字符。
-// 「字符」：规则块正文的码点数（占位符已按真实参数填好；块标签本身不算）。
+// 量法：在临时数据目录里真的装载 src/index.ts，按各角色的会话状态触发 before_agent_start（接进系统提示词）和
+// context（每次请求附在末尾），把两处合起来看模型实际收到什么。
+// 允许出现的只有：开头一行来源说明、事实说明块（<dispatch-desk>、<dispatch-desk-task>、<dispatch-desk-background>）、
+// 任务表摘要（<tasktable-context>）、任务卡（<task-card>）、用户自己的 rules.md（<dispatch-desk-user-rules>）。
+// 别的东西出现就失败；事实说明块的字符数只许降不许升。子代理什么都不收。
 //
 // 工具说明：每个角色会话里注册的插件工具，工具自己的 description 加全部参数的 describe 文字（含嵌套参数）。
 // 设了 loadMode: "essential" 的工具会进模型的顶层工具列表、每次请求都带，单独设一条更紧的上限；
 // 现在没有 essential 工具，上限为 0，新增就会失败；其余工具模型要先 --help 才看得到，按总量设上限。
-//
-// 这里的数字只许降不许升。超了先别改常量：删一条旧规则，或把它做进工具或程序里；确实减少了才调低常量。
-// 唯一允许的升：把常驻规则搬进非 essential 工具的说明（只在模型用到那个工具时才读），且同一改动里各角色常驻规则字符降得比工具说明升得多。
-// 例：desk_send 接走发件箱和「对外文字」的规则，常驻规则少了 400–800 字符/角色，工具说明多了 1340 字符。
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-type RoleName = "dispatch" | "owner" | "direct" | "helper" | "direct-helper";
+type RoleName = "dispatch" | "direct" | "background" | "helper" | "direct-helper";
 
-// 当前实测值。增长就失败；减少了把对应常量调低。
-// 直连会话的规则里有任务名占位符，测试里的任务名固定为 A，所以数字稳定；真实任务名更长，实际会多几个字符。
-// 占位符 {{language}} 等按默认参数展开（数据目录没有 config.json），比模板文件的 wc -m 少几十个字符。
-const BUDGET: Record<RoleName, { rules: number; chars: number; toolChars: number }> = {
-	dispatch: { rules: 77, chars: 8175, toolChars: 9381 },
-	owner: { rules: 39, chars: 3778, toolChars: 9381 },
-	direct: { rules: 13, chars: 1675, toolChars: 8899 },
-	helper: { rules: 6, chars: 813, toolChars: 9381 },
-	"direct-helper": { rules: 6, chars: 813, toolChars: 0 },
+// 当前实测值。增长就失败；减少了把对应常量调低。直连会话的说明里有任务名，测试里固定为 A
+const BUDGET: Record<RoleName, { facts: number; toolChars: number }> = {
+	dispatch: { facts: 561, toolChars: 9370 },
+	direct: { facts: 320, toolChars: 8888 },
+	background: { facts: 742, toolChars: 8888 },
+	helper: { facts: 0, toolChars: 9370 },
+	"direct-helper": { facts: 0, toolChars: 0 },
 };
 // 设为 essential 的插件工具（说明+参数说明）在每个角色里的字符上限
 const ESSENTIAL_TOOL_CHARS = 0;
 
 const ROLE_LABEL: Record<RoleName, string> = {
-	dispatch: "调度主会话",
-	owner: "负责 agent（调度模式下任务的子代理）",
+	dispatch: "调度会话",
 	direct: "直连任务会话",
-	helper: "帮手（调度模式下负责 agent 派出的子代理）",
-	"direct-helper": "帮手（直连会话派出的子代理）",
+	background: "后台续上的直连任务会话",
+	helper: "调度会话派出的子代理",
+	"direct-helper": "直连会话派出的子代理",
 };
 
 interface ToolInfo { name: string; loadMode?: string; chars: number }
@@ -90,7 +81,7 @@ const SCRIPT = String.raw`
 	const descs = n => [n.desc, ...n.children.flatMap(descs)].filter(s => typeof s === "string");
 	const chars = s => [...s].length;
 
-	// 用户自己的规则：存在，但不该被数进去
+	// 用户自己的规则：调度会话里出现，不算插件的
 	mkdirSync(HOME, { recursive: true });
 	writeFileSync(USER_RULES, "- USER-RULE-SENTINEL\n");
 	setOn("main", true);
@@ -99,9 +90,9 @@ const SCRIPT = String.raw`
 
 	const ROLES = {
 		dispatch: { sid: "main", sub: undefined },
-		owner: { sid: "main", sub: "OwnerA" },
-		helper: { sid: "main", sub: "OwnerA.Helper" },
+		helper: { sid: "main", sub: "Helper" },
 		direct: { sid: "dmain", sub: undefined },
+		background: { sid: "dmain", sub: undefined, hasUI: false },
 		"direct-helper": { sid: "dmain", sub: "Helper" },
 	};
 
@@ -117,6 +108,7 @@ const SCRIPT = String.raw`
 		const ctx = {
 			cwd: process.cwd(), isIdle: () => true, sessionManager: { getSessionFile: () => file },
 			agent: role.sub ? { kind: "sub", id: role.sub } : undefined,
+			...(role.hasUI === false ? { hasUI: false } : {}),
 			getSystemPrompt: () => systemPrompt,
 			setInterval() {},
 			ui: { notify() {}, setStatus() {}, setWidget() {} },
@@ -146,19 +138,24 @@ const SCRIPT = String.raw`
 	process.stdout.write(JSON.stringify(out));
 `;
 
-const BLOCK = /<(dispatch-desk-(?:rules|orders|owner-rules|direct|writing-rules))\b[^>]*>\n?([\s\S]*?)<\/\1>/g;
-const RULE_LINE = /^\s*(?:- |\d+\. )/;
+const FACTS = /<(dispatch-desk|dispatch-desk-task|dispatch-desk-background)\b[^>]*>\n?([\s\S]*?)<\/\1>/g;
+const ALLOWED = [
+	/^\[Injected by the dispatch-desk plugin[^\n]*$/m,
+	FACTS,
+	/<tasktable-context\b[^>]*>[\s\S]*?<\/tasktable-context>/g,
+	/<task-card\b[^>]*>[\s\S]*?<\/task-card>/g,
+	/<dispatch-desk-user-rules>[\s\S]*?<\/dispatch-desk-user-rules>/g,
+];
 
-export function ruleStats(text: string): { rules: number; chars: number; blocks: string[]; userRules: boolean } {
-	let rules = 0;
-	let chars = 0;
+export function injectStats(text: string): { facts: number; blocks: string[]; rest: string; userRules: boolean } {
+	let facts = 0;
 	const blocks: string[] = [];
-	for (const m of text.matchAll(BLOCK)) {
+	for (const m of text.matchAll(FACTS)) {
 		blocks.push(m[1]);
-		rules += m[2].split("\n").filter(l => RULE_LINE.test(l)).length;
-		chars += [...m[2]].length;
+		facts += [...m[2]].length;
 	}
-	return { rules, chars, blocks, userRules: text.includes("USER-RULE-SENTINEL") };
+	const rest = ALLOWED.reduce((t, re) => t.replace(re, ""), text).trim();
+	return { facts, blocks, rest, userRules: text.includes("USER-RULE-SENTINEL") };
 }
 
 function measureAll(): Record<RoleName, Measured> {
@@ -174,29 +171,31 @@ function measureAll(): Record<RoleName, Measured> {
 }
 
 const measured = measureAll();
-const advice = "先删一条旧规则，或把它做进工具或程序里，再加新的；确实减少了就把本文件里的常量调低。";
+const advice = "插件只陈述事实；要模型怎么做的写进用户的全局规则，必须成立的做进程序。确实减少了就把本文件里的常量调低。";
 
-test("规则条数的计法：以 - 或 数字. 开头的行算一条，标题和说明段只计字符", () => {
-	const s = ruleStats("<dispatch-desk-orders data_dir=\"/x\">\n# 标题\n说明\n- 甲\n  - 乙\n1. 丙\n10. 丁\n没有开头的行\n</dispatch-desk-orders>\n<dispatch-desk-user-rules>\n- 不算\n</dispatch-desk-user-rules>");
-	expect(s.rules).toBe(4);
-	expect(s.blocks).toEqual(["dispatch-desk-orders"]);
-	expect(s.chars).toBe([..."# 标题\n说明\n- 甲\n  - 乙\n1. 丙\n10. 丁\n没有开头的行\n"].length);
+test("量法：允许的块都剥掉，剩下的就是不该有的；事实说明块按正文字符计", () => {
+	const s = injectStats("[Injected by the dispatch-desk plugin on every request.]\n<dispatch-desk data_dir=\"/x\">\n甲乙\n</dispatch-desk>\n<task-card task=\"A\">\n卡\n</task-card>\n<dispatch-desk-user-rules>\n- 不算\n</dispatch-desk-user-rules>\n<dispatch-desk-orders>\n- 规则\n</dispatch-desk-orders>");
+	expect(s.blocks).toEqual(["dispatch-desk"]);
+	expect(s.facts).toBe([..."甲乙\n"].length);
+	expect(s.rest).toBe("<dispatch-desk-orders>\n- 规则\n</dispatch-desk-orders>");
 });
 
 for (const role of Object.keys(BUDGET) as RoleName[]) {
-	test(`${ROLE_LABEL[role]}：常驻规则不超过当前值`, () => {
-		const s = ruleStats(measured[role].text);
-		expect(s.userRules, "用户 rules.md 应当出现在请求里却不计入，否则量法没覆盖到它").toBe(role === "dispatch" || role === "owner");
-		expect(s.rules, `${ROLE_LABEL[role]}常驻规则从 ${BUDGET[role].rules} 条增长到 ${s.rules} 条。${advice}`).toBeLessThanOrEqual(BUDGET[role].rules);
-		expect(s.chars, `${ROLE_LABEL[role]}常驻规则从 ${BUDGET[role].chars} 字符增长到 ${s.chars} 字符。${advice}`).toBeLessThanOrEqual(BUDGET[role].chars);
-		expect(s.rules, "没量到任何规则：注入的标签变了，先修量法").toBeGreaterThan(0);
+	test(`${ROLE_LABEL[role]}：只注入数据、事实说明和用户自己的规则，事实说明不超过当前值`, () => {
+		const s = injectStats(measured[role].text);
+		expect(s.rest, `${ROLE_LABEL[role]}收到了允许范围以外的注入。${advice}`).toBe("");
+		expect(s.userRules).toBe(role === "dispatch");
+		expect(s.facts, `${ROLE_LABEL[role]}的事实说明从 ${BUDGET[role].facts} 字符增长到 ${s.facts} 字符。${advice}`).toBeLessThanOrEqual(BUDGET[role].facts);
+		if (role.endsWith("helper")) expect(measured[role].text.trim(), "子代理不收插件注入").toBe("");
+		else expect(s.facts, "没量到事实说明：注入的标签变了，先修量法").toBeGreaterThan(0);
 	});
 
 	test(`${ROLE_LABEL[role]}：插件工具说明不超过当前值，essential 工具另设上限`, () => {
 		const tools = measured[role].tools;
 		const total = tools.reduce((n, t) => n + t.chars, 0);
-		expect(total, `${ROLE_LABEL[role]}的插件工具说明从 ${BUDGET[role].toolChars} 字符增长到 ${total} 字符（${tools.map(t => `${t.name} ${t.chars}`).join("、")}）。工具说明和参数说明也是每次都要读的字；${advice}`).toBeLessThanOrEqual(BUDGET[role].toolChars);
+		expect(total, `${ROLE_LABEL[role]}的插件工具说明从 ${BUDGET[role].toolChars} 字符增长到 ${total} 字符（${tools.map(t => `${t.name} ${t.chars}`).join("、")}）。${advice}`).toBeLessThanOrEqual(BUDGET[role].toolChars);
 		const essential = tools.filter(t => t.loadMode === "essential").reduce((n, t) => n + t.chars, 0);
 		expect(essential, `essential 工具每次请求都进模型的工具列表，现在上限 ${ESSENTIAL_TOOL_CHARS} 字符，实测 ${essential}。${advice}`).toBeLessThanOrEqual(ESSENTIAL_TOOL_CHARS);
 	});
 }
+

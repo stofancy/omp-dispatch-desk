@@ -22,7 +22,17 @@ const out = o => process.stdout.write(JSON.stringify(o) + "\\n");
 out({ type: "ready" });
 for await (const line of console) {
 	const f = JSON.parse(line);
+	// 新开的会话（没有 --resume）：会话文件在数据目录的 sessions/new.jsonl
+	if (f.type === "get_state") {
+		out({ type: "response", id: f.id, command: "get_state", success: true, data: { sessionFile: args.includes("--resume") ? args.at(-1) : home + "/sessions/new.jsonl" } });
+		continue;
+	}
 	if (f.type !== "prompt") continue;
+	if (f.message.startsWith("/")) {
+		appendFileSync(home + "/commands.log", f.message + "\\n");
+		out({ type: "response", id: f.id, command: "prompt", success: true, data: { agentInvoked: false } });
+		continue;
+	}
 	appendFileSync(home + "/prompts.log", f.message + "\\n=====\\n");
 	out({ type: "response", id: f.id, command: "prompt", success: true, data: { agentInvoked: true } });
 	if (existsSync(home + "/die-mid")) {
@@ -65,7 +75,7 @@ function run(body: string): void {
 			const decide = n => append({ sid: "x", kind: "delivery", key: "#" + n, line: "A", agent: "A", label: "#" + n + "（用英文还是中文）", status: "failed", answer: "英文" });
 			${body}
 		`;
-		const r = Bun.spawnSync(["bun", "-e", script], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root, DISPATCH_DESK_OMP: omp } });
+		const r = Bun.spawnSync(["bun", "-e", script], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root, DISPATCH_DESK_OMP: omp, DISPATCH_DESK_SESSIONS: join(root, "omp-sessions") } });
 		expect(r.stderr.toString()).toBe("");
 		expect(r.exitCode).toBe(0);
 	} finally {
@@ -180,5 +190,54 @@ test("叫醒消息没送进去：不算叫醒过，原因留着，退避期内�
 	runner.tick();
 	await runner.idle();
 	assert.equal(prompts(), 1, "送进去过的不重跑");
+	`);
+});
+
+test("新登记的任务：开一个新会话，先 /任务 直连它再发「任务开始」，会话文件记回登记；之后有事续上这个会话", () => {
+	run(`
+	append({ sid: "desk", kind: "task", line: "B", agent: "B", done_when: "y" });
+	bg.writeRegistration({ task: "B", session: "", cwd: HOME, since: new Date().toISOString(), start: true });
+	runner.tick();
+	await runner.idle();
+	assert.equal(readFileSync(HOME + "/commands.log", "utf8"), "/任务 B\\n");
+	assert.match(readFileSync(HOME + "/prompts.log", "utf8"), /任务刚登记/);
+	const argv = readFileSync(HOME + "/argv.log", "utf8").trim().split("\\n").map(l => JSON.parse(l).args);
+	assert.deepEqual(argv, [["--mode", "rpc", "--no-ui"]]);
+	const reg = bg.registrationOf("B");
+	assert.equal(reg.session, HOME + "/sessions/new.jsonl");
+	assert.equal(reg.start, undefined);
+	assert.deepEqual(events("background_session").map(e => [e.line, e.session]), [["B", reg.session]]);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1, "「任务开始」只叫一次");
+	`);
+});
+
+test("原来由子代理负责的任务：接管那一刻以后有了新决定才登记后台会话接手，第一条消息写明原负责人和它的会话记录；之前的旧决定不算", () => {
+	run(`
+	const { setTimeout: sleep } = await import("node:timers/promises");
+	append({ sid: "desk", kind: "task", line: "C", agent: "OwnerC", done_when: "y" });
+	append({ sid: "desk", kind: "task", line: "D", agent: "OwnerD", done_when: "y" });
+	append({ sid: "x", kind: "delivery", key: "#7", line: "D", agent: "OwnerD", label: "#7", status: "failed", answer: "旧的" });
+	const transcript = join(process.env.DISPATCH_DESK_SESSIONS, "-proj", "main", "OwnerC.jsonl");
+	mkdirSync(dirname(transcript), { recursive: true });
+	writeFileSync(transcript, "{}\\n");
+	await sleep(5);
+	runner.tick();
+	await runner.idle();
+	assert.equal(bg.registrationOf("C"), undefined);
+	assert.equal(bg.registrationOf("D"), undefined, "接管之前的决定不叫醒");
+	await sleep(5);
+	append({ sid: "x", kind: "delivery", key: "#8", line: "C", agent: "OwnerC", label: "#8", status: "failed", answer: "合并" });
+	runner.tick();
+	await runner.idle();
+	assert.deepEqual(events("background_adopt").map(e => [e.line, e.from]), [["C", "OwnerC"]]);
+	const log = readFileSync(HOME + "/prompts.log", "utf8");
+	assert.ok(log.includes("原来由调度会话派出的子代理 OwnerC 负责"));
+	assert.ok(log.includes(transcript));
+	assert.match(log, /用户的决定 #8：合并/);
+	assert.equal(readFileSync(HOME + "/commands.log", "utf8"), "/任务 C\\n");
+	assert.equal(bg.registrationOf("C").session, HOME + "/sessions/new.jsonl");
+	assert.equal(bg.registrationOf("D"), undefined);
 	`);
 });

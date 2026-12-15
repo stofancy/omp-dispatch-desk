@@ -28,6 +28,7 @@ function toolTest(name: string, body: string) {
 			const task = p => run("task", p);
 			const update = p => run("update", p);
 			const ask = p => run("ask", p);
+			const send = p => tools.get("desk_send").execute("id", p, undefined, undefined, ctx);
 			const create = (name = "A") => task({ task: name, agent: name, done_when: "验收结果" });
 			const open = p => ask({
 				action: "open", task: "A", text: "今天上线吗", checked: "查了已定事项", background: "发布窗口今天关闭",
@@ -337,20 +338,25 @@ toolTest("新派活需交付物和验收条件；既有任务的短消息直接�
 	assert.equal(await call("write", { path: "agent://A", content: "现在开始" }), undefined);
 	assert.equal(await call("task", { tasks: [{ name: "Other", task: "去看看" }] }), undefined);
 `);
-toolTest("tasktable_ask decide：对话里说「放行」也记终稿哈希，发件项变成已放行；说「不放行」不记", `
+toolTest("模型转述的「放行」不算：tasktable_ask decide 拒记、卡片留着；用户本人的编号短答才放行", `
 	const { writeFileSync } = await import("node:fs");
 	const file = process.env.DISPATCH_DESK_HOME + "/draft.md";
 	writeFileSync(file, "终稿 A");
 	await task({ task: "A", agent: "TaskA", done_when: "x" });
-	const send = () => ask({ action: "send", task: "A", report: file, to: "C0123ABC", as: "Parker" });
-	await send();
+	const queue = () => send({ task: "A", file, to: "CNP-1", purpose: "回复工单" });
+	await queue();
 	const n = readTable().lastAsk;
 	await ask({ action: "decide", n, text: "不放行" });
 	assert.equal(readTable().releases.has(n), false);
+	assert.equal(readTable().asks.has(n), false, "不放行照常记决定、关卡");
 	writeFileSync(file, "终稿 A2");
-	await send();
+	await queue();
 	const m = readTable().lastAsk;
-	await ask({ action: "decide", n: m, text: "放行" });
+	const r = await ask({ action: "decide", n: m, text: "放行" });
+	assert.match(r.content[0].text, /not recorded/);
+	assert.equal(readTable().releases.has(m), false);
+	assert.equal(readTable().asks.has(m), true, "卡片留着等用户本人答");
+	await on.get("input")({ text: m + " 放行" }, ctx);
 	const l = readTable();
 	assert.equal(l.releases.has(m), true);
 	assert.equal(l.releases.get(m).hash, l.sends.get(m).send.hash);
@@ -896,7 +902,7 @@ toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台�
 	for (const [idx, reply] of ["把时间改成明早 10 点再重提", "放行", "发", "整类放行"].entries()) {
 		const draft = join(process.env.DISPATCH_DESK_HOME, "draft-send-" + idx + ".md");
 		writeFileSync(draft, "大家好，今晚发布 v" + idx + "。");
-		await ask({ action: "send", task: "A", report: draft, to: "C0123ABC", as: "Operator", class: "daily-release" });
+		await send({ task: "A", file: draft, to: "CNP-2", purpose: "发版通知", class: "daily-release" });
 		const sendN = readTable().lastAsk;
 		ctx.ui = {
 			notify(m, level) { notices.push({ m, level }); },
@@ -921,7 +927,7 @@ toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台�
 	// 明确走面板 (1)放行 选项：照常记录 release_hash
 	const okDraft = join(process.env.DISPATCH_DESK_HOME, "draft-send-ok.md");
 	writeFileSync(okDraft, "最终确认发布稿。");
-	await ask({ action: "send", task: "A", report: okDraft, to: "C0123ABC", as: "Operator", class: "daily-release" });
+	await send({ task: "A", file: okDraft, to: "CNP-2", purpose: "发版通知", class: "daily-release" });
 	const okN = readTable().lastAsk;
 	ctx.ui = {
 		notify(m, level) { notices.push({ m, level }); },
@@ -990,16 +996,16 @@ toolTest("场景一：一次审批覆盖三个事项（父仓 T2/T3/T5 共用一
 	assert.deepEqual(cards(), []);
 `);
 
-toolTest("场景二：两份终稿放行后，不再出现要求放行同两份终稿的事项卡；同一终稿改稿自动撤下未放行的旧版", DEDUPE_PRELUDE + `
+toolTest("场景二：两份终稿放行后，不再出现要求放行同两份终稿的事项卡；发到同一处的改稿自动撤下未放行的旧版", DEDUPE_PRELUDE + `
 	const d36 = join(HOME, "pr36.md"), d37 = join(HOME, "pr37.md");
 	writeFileSync(d36, "请评审 #36 第一稿"); writeFileSync(d37, "请评审 #37");
-	await ask({ action: "send", task: "P", report: d36, to: "https://git.example/pulls/36", as: "用户本人" });
+	await send({ task: "P", file: d36, to: "https://git.example/pulls/36", purpose: "请评审" });
 	const old36 = readTable().lastAsk;
 	writeFileSync(d36, "请评审 #36 第二稿");
-	const r = await ask({ action: "send", task: "P", report: d36, to: "https://git.example/pulls/36", as: "用户本人" });
+	const r = await send({ task: "P", file: d36, to: "https://git.example/pulls/36", purpose: "请评审" });
 	const n36 = readTable().lastAsk;
 	assert.match(r.content[0].text, new RegExp("Replaced unreleased earlier version " + old36));
-	await ask({ action: "send", task: "P", report: d37, to: "https://git.example/pulls/37", as: "用户本人" });
+	await send({ task: "P", file: d37, to: "https://git.example/pulls/37", purpose: "请评审" });
 	const n37 = readTable().lastAsk;
 	assert.deepEqual(cards(), ["#" + n36, "#" + n37], "旧版 #36 不再并存");
 	await on.get("input")({ text: n36 + " 放行" }, ctx);
@@ -1047,22 +1053,22 @@ toolTest("场景四：ERD 答「发布」后照做，进度与证据更新不产
 	assert.equal(mineOf(readTable(), "P").n, 0, "看板计数和批示台用同一个判断");
 `);
 
-toolTest("整类放行生效：同一类、同一目标、同一身份的新终稿不出卡，直接记放行；目标不同照常出卡", DEDUPE_PRELUDE + `
+toolTest("整类放行生效：同一类、同一目标的新终稿不出卡，直接记放行；目标不同照常出卡", DEDUPE_PRELUDE + `
 	const a = join(HOME, "daily-1.md");
 	writeFileSync(a, "日报一");
-	await ask({ action: "send", task: "P", report: a, to: "#daily", as: "机器人", class: "日报" });
+	await send({ task: "P", file: a, to: "#daily", purpose: "日报", class: "日报" });
 	const n = readTable().lastAsk;
 	await on.get("input")({ text: n + " 整类放行" }, ctx);
 	const b = join(HOME, "daily-2.md");
 	writeFileSync(b, "日报二");
-	const r = await ask({ action: "send", task: "P", report: b, to: "#daily", as: "机器人", class: "日报" });
+	const r = await send({ task: "P", file: b, to: "#daily", purpose: "日报", class: "日报" });
 	const m = readTable().lastAsk;
 	assert.match(r.content[0].text, /released by the operator's standing release/);
 	assert.equal(readTable().releases.get(m)?.hash !== undefined, true);
 	assert.deepEqual(cards(), []);
 	const c = join(HOME, "daily-3.md");
 	writeFileSync(c, "日报三");
-	await ask({ action: "send", task: "P", report: c, to: "#other", as: "机器人", class: "日报" });
+	await send({ task: "P", file: c, to: "#other", purpose: "日报", class: "日报" });
 	assert.deepEqual(cards(), ["#" + readTable().lastAsk]);
 `);
 
@@ -1088,23 +1094,154 @@ toolTest("事项 pr 字段挂着已合并的 PR、块里是另一个动作：卡
 	assert.deepEqual(cards(), ["P/T1"]);
 `);
 
-toolTest("旧日志里的整类放行没记发送身份：从原编号的发件箱恢复身份，换了身份照常出卡；恢复不了也出卡", DEDUPE_PRELUDE + `
-	const a = join(HOME, "daily-1.md");
-	writeFileSync(a, "日报一");
-	await ask({ action: "send", task: "P", report: a, to: "#daily", as: "机器人", class: "日报" });
+
+// 发件箱的程序代发：假的 Slack 接口和假的 gh，不碰网络
+const SEND_PRELUDE = `
+	const { writeFileSync, readFileSync, chmodSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const HOME = process.env.DISPATCH_DESK_HOME;
+	const posts = [];
+	let reply = body => ({ ok: true, channel: body.channel, ts: "1700000001.000200" });
+	const server = Bun.serve({ port: 0, async fetch(req) {
+		const body = await req.json();
+		posts.push({ method: new URL(req.url).pathname.split("/").pop(), auth: req.headers.get("authorization"), body });
+		return Response.json(reply(body));
+	} });
+	process.env.DISPATCH_DESK_SLACK_API = "http://127.0.0.1:" + server.port;
+	writeFileSync(join(HOME, "slack-token.json"), JSON.stringify({ token: "xoxp-test" }));
+	writeFileSync(join(HOME, "config.json"), JSON.stringify({ slack: { domain: "acme", user_token: { file: join(HOME, "slack-token.json"), json_key: "token" } } }));
+	const notices = [];
+	ctx.ui = { notify(m, level) { notices.push({ m, level }); } };
+	await task({ task: "A", agent: "TaskA", done_when: "x" });
+	const events = kind => readFileSync(join(HOME, "tasks/events.jsonl"), "utf8").trim().split("\\n").map(l => JSON.parse(l)).filter(e => e.kind === kind);
+`;
+
+toolTest("放行后程序发出冻结副本：登记后改原文件不影响发出内容，发到 thread，链接记进产出和盯办，不叫醒负责 agent", SEND_PRELUDE + `
+	const file = join(HOME, "draft.md");
+	writeFileSync(file, "第一版");
+	const r = await send({ task: "A", file, to: "https://acme.slack.com/archives/C0123456789/p1700000000000100", purpose: "回复 Bo 的问题" });
+	assert.match(r.content[0].text, /queued as #\\d+/);
 	const n = readTable().lastAsk;
-	// 升级前的写法：只有 release_class 和 release_to
-	append({ sid: "old", kind: "decision", line: "P", text: "发给 #daily → 整类放行", n, by: "operator", release_class: "日报", release_to: "#daily" });
-	append({ sid: "old", kind: "ask_close", line: "P", n, by: "operator" });
-	assert.equal(readTable().classReleases.get("P\\0日报").as, "机器人");
-	const b = join(HOME, "daily-2.md");
-	writeFileSync(b, "日报二");
-	await ask({ action: "send", task: "P", report: b, to: "#daily", as: "用户本人", class: "日报" });
-	assert.deepEqual(cards(), ["#" + readTable().lastAsk], "身份不同：不套用整类放行");
-	// 原编号也查不到：身份记空，不当成任意身份
-	append({ sid: "old", kind: "decision", line: "P", text: "整类放行", by: "operator", release_class: "周报", release_to: "#weekly" });
-	const c = join(HOME, "weekly.md");
-	writeFileSync(c, "周报");
-	await ask({ action: "send", task: "P", report: c, to: "#weekly", as: "机器人", class: "周报" });
-	assert.equal(cards().length, 2);
+	writeFileSync(file, "登记后又改的版本");
+	assert.equal(posts.length, 0, "放行前不发");
+	await on.get("input")({ text: n + " 放行" }, ctx);
+	assert.equal(posts.length, 1);
+	assert.deepEqual(posts[0], { method: "chat.postMessage", auth: "Bearer xoxp-test", body: { channel: "C0123456789", text: "第一版", thread_ts: "1700000000.000100" } });
+	const l = readTable();
+	const link = "https://acme.slack.com/archives/C0123456789/p1700000001000200?thread_ts=1700000000.000100";
+	assert.equal(l.sent.get(n), link);
+	assert.ok(l.tasks.get("A").outputs.some(o => o.kind === "消息" && o.ref === link));
+	assert.ok(l.tasks.get("A").watch.includes(link));
+	assert.equal(events("delivery").length, 0, "程序发完不送决定给负责 agent");
+	assert.ok(notices.some(x => x.m.startsWith("[SENT] #" + n)));
+	server.stop(true);
+`);
+
+toolTest("发送失败：只报错、记一笔、不重试，不当成已发", SEND_PRELUDE + `
+	reply = () => ({ ok: false, error: "channel_not_found" });
+	await send({ task: "A", text: "你好", to: "C0123456789", purpose: "打招呼" });
+	const n = readTable().lastAsk;
+	await on.get("input")({ text: n + " 放行" }, ctx);
+	assert.equal(posts.length, 1);
+	assert.equal(readTable().sent.has(n), false);
+	assert.match(events("send_failed")[0].error, /channel_not_found/);
+	assert.ok(notices.some(x => x.level === "error" && x.m.includes("channel_not_found")));
+	server.stop(true);
+`);
+
+toolTest("用户 id 发私信、replaces 改已发消息、GitHub 评审评论回复用本机 gh", SEND_PRELUDE + `
+	reply = body => body.users ? { ok: true, channel: { id: "D0123456789" } } : { ok: true, channel: body.channel ?? "D0123456789", ts: "1700000002.000300" };
+	await send({ task: "A", text: "私信", to: "U0123456789", purpose: "私信" });
+	await on.get("input")({ text: readTable().lastAsk + " 放行" }, ctx);
+	assert.deepEqual(posts.map(p => p.method), ["conversations.open", "chat.postMessage"]);
+	assert.equal(posts[1].body.channel, "D0123456789");
+	await send({ task: "A", text: "改过的话", to: "C0123456789", purpose: "改措辞", replaces: "https://acme.slack.com/archives/C0123456789/p1700000002000300" });
+	await on.get("input")({ text: readTable().lastAsk + " 放行" }, ctx);
+	assert.deepEqual(posts[2], { method: "chat.update", auth: "Bearer xoxp-test", body: { channel: "C0123456789", ts: "1700000002.000300", text: "改过的话" } });
+	const gh = join(HOME, "gh.sh");
+	writeFileSync(gh, "#!/bin/sh\\nprintf '%s\\\\n' \\"$@\\" > " + join(HOME, "gh.args") + "\\necho '{\\"html_url\\":\\"https://github.com/o/r/pull/7#discussion_r100\\"}'\\n");
+	chmodSync(gh, 0o755);
+	process.env.DISPATCH_DESK_GH = gh;
+	await send({ task: "A", text: "已改，见 abc123", to: "https://github.com/o/r/pull/7#discussion_r99", purpose: "回复评审" });
+	const n = readTable().lastAsk;
+	await on.get("input")({ text: n + " 放行" }, ctx);
+	const args = readFileSync(join(HOME, "gh.args"), "utf8").trim().split("\\n");
+	assert.deepEqual(args.slice(0, 4), ["api", "-X", "POST", "repos/o/r/pulls/7/comments/99/replies"]);
+	assert.equal(args[5], "body=@" + join(HOME, "lines/A/outbox/" + n + ".md"));
+	assert.equal(readTable().sent.get(n), "https://github.com/o/r/pull/7#discussion_r100");
+	server.stop(true);
+`);
+
+toolTest("闸门：调度、直连和负责 agent 里别的发消息途径被拦；MCP 通道凭一次性许可、正文一致才放行一次；普通会话和 warn 只记", SEND_PRELUDE + `
+	const call = (toolName, input, c = ctx) => on.get("tool_call")({ toolName, input }, c);
+	const slackCmd = { command: "slack-api.sh chat.postMessage channel=C0123456789 text=hi" };
+	const blocked = await call("bash", slackCmd);
+	assert.equal(blocked.block, true);
+	assert.match(blocked.reason, /desk_send/);
+	assert.equal(await call("bash", { command: "slack-api.sh reactions.add channel=C0123456789 name=eyes timestamp=1.2" }), undefined, "表情不拦");
+	const owner = { ...ctx, agent: { kind: "sub", id: "TaskA" }, sessionManager: { getSessionFile: () => "main/TaskA.jsonl" } };
+	assert.equal((await call("bash", { command: "gh pr comment 7 --body hi" }, owner)).block, true);
+	// Jira：放行后给许可，负责 agent 用 MCP 发一次
+	await send({ task: "A", text: "已修复，见 PR #7", to: "CNP-1", purpose: "回复工单" });
+	const n = readTable().lastAsk;
+	await on.get("input")({ text: n + " 放行" }, ctx);
+	assert.equal(readTable().permits.get(n).used, false);
+	const mcp = body => call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-1", commentBody: body }, owner);
+	assert.equal((await mcp("已修复，见 PR #8")).block, true, "正文不一致不放行");
+	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-2", commentBody: "已修复，见 PR #7" }, owner)).block, true, "目标不一致不放行");
+	// 正文里提到目标不算目标：发到别的工单不放行
+	await send({ task: "A", text: "同步到 CNP-3 的结论", to: "CNP-3", purpose: "同步结论" });
+	const k = readTable().lastAsk;
+	await on.get("input")({ text: k + " 放行" }, ctx);
+	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-4", commentBody: "同步到 CNP-3 的结论" }, owner)).block, true);
+	// 放行后冻结副本被改：许可不再认
+	writeFileSync(join(HOME, "lines/A/outbox/" + k + ".md"), "被改过的结论");
+	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-3", commentBody: "被改过的结论" }, owner)).block, true, "改过的副本不认");
+	assert.equal(await mcp("已修复，见 PR #7\\n"), undefined, "正文一致（只差行尾空白）放行一次");
+	assert.equal(readTable().permits.get(n).used, true);
+	assert.equal((await mcp("已修复，见 PR #7")).block, true, "许可只用一次");
+	writeFileSync(join(HOME, "config.json"), JSON.stringify({ gate: "warn" }));
+	assert.equal(await call("bash", slackCmd), undefined, "warn 只记不拦");
+	writeFileSync(join(HOME, "config.json"), "{}");
+	setOn("main", false);
+	assert.equal(await call("bash", slackCmd), undefined, "普通会话只记不拦");
+	const gate = readFileSync(join(HOME, "state/gate.jsonl"), "utf8").trim().split("\\n").map(l => JSON.parse(l));
+	assert.ok(gate.some(g => g.enforced === "blocked") && gate.some(g => g.enforced === "permit"));
+	server.stop(true);
+`);
+
+toolTest("发送结果未知：不当成失败、不建议重发；同一处同一正文要先核对（checked_unsent）才能再登记", SEND_PRELUDE + `
+	server.stop(true);
+	const down = Bun.serve({ port: 0, fetch: () => new Response("upstream timeout", { status: 504 }) });
+	process.env.DISPATCH_DESK_SLACK_API = "http://127.0.0.1:" + down.port;
+	await send({ task: "A", text: "今晚发布", to: "C0123456789", purpose: "通知" });
+	const n = readTable().lastAsk;
+	await on.get("input")({ text: n + " 放行" }, ctx);
+	assert.equal(events("send_failed").length, 0);
+	assert.equal(events("send_unknown")[0].n, n);
+	assert.ok(notices.some(x => x.level === "warning" && x.m.includes("结果未知")));
+	await assert.rejects(send({ task: "A", text: "今晚发布", to: "C0123456789", purpose: "通知" }), /result is unknown/);
+	const r = await send({ task: "A", text: "今晚发布", to: "C0123456789", purpose: "通知", checked_unsent: n });
+	assert.match(r.content[0].text, /queued as/);
+	down.stop(true);
+`);
+
+toolTest("改稿只撤指明的那张或同一源文件的上一版；独立消息并存；改已发消息必须同频道、卡上写明、不走整类放行", SEND_PRELUDE + `
+	const cards = () => [...readTable().asks.keys()];
+	await send({ task: "A", text: "进度：完成一半", to: "C0123456789", purpose: "进度" });
+	const a = readTable().lastAsk;
+	await send({ task: "A", text: "补充材料见附件", to: "C0123456789", purpose: "补充" });
+	const b = readTable().lastAsk;
+	assert.deepEqual(cards(), [a, b], "同一处的两条独立消息各留各的卡");
+	const r = await send({ task: "A", text: "进度：完成大半", to: "C0123456789", purpose: "进度", revises: a });
+	const c = readTable().lastAsk;
+	assert.match(r.content[0].text, new RegExp("Replaced unreleased earlier version " + a));
+	assert.deepEqual(cards(), [b, c]);
+	await assert.rejects(send({ task: "A", text: "x", to: "C0123456789", purpose: "x", revises: 999 }), /not an open, unreleased outbox card/);
+	const msg = "https://acme.slack.com/archives/C0123456789/p1700000002000300";
+	await assert.rejects(send({ task: "A", text: "改", to: "C0999999999", purpose: "改", replaces: msg }), /same channel/);
+	await assert.rejects(send({ task: "A", text: "改", to: "C0123456789", purpose: "改", replaces: msg, class: "日报" }), /cannot use class/);
+	await send({ task: "A", text: "改过的", to: "C0123456789", purpose: "改措辞", replaces: msg });
+	assert.ok(readTable().asks.get(readTable().lastAsk).text.includes("改已发的消息 " + msg));
+	server.stop(true);
 `);

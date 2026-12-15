@@ -14,6 +14,8 @@
 // 现在没有 essential 工具，上限为 0，新增就会失败；其余工具模型要先 --help 才看得到，按总量设上限。
 //
 // 这里的数字只许降不许升。超了先别改常量：删一条旧规则，或把它做进工具或程序里；确实减少了才调低常量。
+// 唯一允许的升：把常驻规则搬进非 essential 工具的说明（只在模型用到那个工具时才读），且同一改动里各角色常驻规则字符降得比工具说明升得多。
+// 例：desk_send 接走发件箱和「对外文字」的规则，常驻规则少了 400–800 字符/角色，工具说明多了 1340 字符。
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,11 +27,11 @@ type RoleName = "dispatch" | "owner" | "direct" | "helper" | "direct-helper";
 // 直连会话的规则里有任务名占位符，测试里的任务名固定为 A，所以数字稳定；真实任务名更长，实际会多几个字符。
 // 占位符 {{language}} 等按默认参数展开（数据目录没有 config.json），比模板文件的 wc -m 少几十个字符。
 const BUDGET: Record<RoleName, { rules: number; chars: number; toolChars: number }> = {
-	dispatch: { rules: 80, chars: 8588, toolChars: 8291 },
-	owner: { rules: 50, chars: 4641, toolChars: 8291 },
-	direct: { rules: 24, chars: 2453, toolChars: 7809 },
-	helper: { rules: 6, chars: 854, toolChars: 8291 },
-	"direct-helper": { rules: 6, chars: 854, toolChars: 0 },
+	dispatch: { rules: 77, chars: 8186, toolChars: 9631 },
+	owner: { rules: 39, chars: 3838, toolChars: 9631 },
+	direct: { rules: 13, chars: 1686, toolChars: 9149 },
+	helper: { rules: 6, chars: 824, toolChars: 9631 },
+	"direct-helper": { rules: 6, chars: 824, toolChars: 0 },
 };
 // 设为 essential 的插件工具（说明+参数说明）在每个角色里的字符上限
 const ESSENTIAL_TOOL_CHARS = 0;

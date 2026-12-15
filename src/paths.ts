@@ -22,7 +22,6 @@ export const PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url)); // 插
 const prompt = (name: string) => join(PLUGIN_ROOT, "prompts", name);
 export const DISPATCH_RULES = prompt("调度规则.md");
 export const OWNER_RULES = prompt("负责人规则.md");
-export const WRITING_RULES = prompt("对外文字.md"); // 负责 agent 和审查者共用：对外文字的写法和自检清单
 export const ORDERS = prompt("常设约束.md");
 export const DIRECT_RULES = prompt("直连任务.md"); // 直连任务的会话：本会话就是这个任务的负责人
 export const HEALTH = join(HOME, "state/health"); // 每个接收程序一个文件：最后一次成功的时间、最近的错

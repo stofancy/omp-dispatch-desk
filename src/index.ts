@@ -5,7 +5,7 @@
 // 派子代理、给子代理发消息、子代理再派人、续会话后叫醒子代理、看谁在跑，都是 omp 自带的，这里不重做。
 // 插件只补 omp 没有的：
 // - 一本全局的任务表（tasks/events.jsonl）：每个任务登记负责 agent 的名字（主会话用这个名字派出子代理，之后 agent://<名字> 就是它）和要盯的外部输入。
-// - 每次请求附规则，上下文压缩后仍可用：主会话收调度规则、常设约束和任务表摘要；负责 agent 收常设约束、负责人规则、对外文字规则和任务卡；直连会话收常设约束、直连规矩、对外文字规则和任务卡；其他子代理只收常设约束。插件自带规则在进程启动时读，用户规则每次现读。
+// - 每次请求附规则，上下文压缩后仍可用：主会话收调度规则、常设约束和任务表摘要；负责 agent 收常设约束、负责人规则和任务卡；直连会话收常设约束、直连规矩和任务卡；其他子代理只收常设约束。插件自带规则在进程启动时读，用户规则每次现读。
 // - 外部消息：会话外的程序写进 inbox/new；每 5 秒认领一次，按任务登记的「要盯的外部输入」归到任务。已归到任务、不用马上打断谁的，直接记进 lines/<任务>/inbox.jsonl（负责 agent 或直连会话下次干活时在任务卡里读到，不起任何模型回合）；没归属的、私信和 @你、分拣判要叫醒的，合成一条消息叫醒主会话。直连会话只认领归到它那个任务的常规消息，其余原样留给调度会话。
 // - 用户的决定只有一个接收方：任务绑着直连会话时送进那个会话，调度台和飞书不再发给登记的负责 agent；提交在任务表锁内完成，两个入口同时答同一件只记一次、只送一次。
 // - 按层定模型：派出任务的负责 agent 时由程序指定模型（默认跟主会话一样）；它再派的帮手照 omp 自己的配置。
@@ -24,7 +24,7 @@ import { stats, waitsOnOperator } from "./derive";
 import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, projectProfile, pushFeishuAsk, replyFeishu, rememberOwnerChat, runLark } from "./feishu";
 import { HARNESSES, startHarness, type HarnessHost } from "./harness-workers";
 import { handbackKind, turnTasks } from "./heads";
-import { DIRECT_RULES, DISPATCH_RULES, GATE_LOG, HANDOFF, HELD, HOME, INBOX_CLAIMED, INBOX_NEW, OPERATOR_NEW, ORDERS, OWNER_RULES, SERVICE_STATE, TRIAGE_LOG, USER_RULES, WRITING_RULES } from "./paths";
+import { DIRECT_RULES, DISPATCH_RULES, GATE_LOG, HANDOFF, HELD, HOME, INBOX_CLAIMED, INBOX_NEW, OPERATOR_NEW, ORDERS, OWNER_RULES, SERVICE_STATE, TRIAGE_LOG, USER_RULES } from "./paths";
 import { classify, logGate, safeTarget, verdictOf } from "./gate";
 import { receiptsOf, resultText, worthKeeping } from "./remote";
 import { checkReply, feedback, renderRules, settings } from "./rules";
@@ -37,7 +37,8 @@ import { type InboxFile, formatEvent } from "./excerpt";
 import { decidedFor, fileInbox, handoff, renderViews, since, snapshot, taskCard } from "./views";
 import { type Hit, type PanelAction, type PanelState, type Painted, actionTarget, countsAsRead, defaultButton, mouseAction, reportChanged, keyAction, keyLabel, paintPanel, reportLines } from "./panel";
 import { stripAnsi } from "./tui";
-import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, questionSimilarity, SAME_QUESTION, decidedError, dueNotices, readReport, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
+import { BLOCK_FORMAT, OPAQUE_HINT, opaqueRefs, askFile, decisionVersion, pendingList, blockOf, questionSimilarity, SAME_QUESTION, decidedError, dueNotices, readReport, releaseOf, reportPath, writeAskFile, type Pending, type VerifiedVersion } from "./pending";
+import { freeze, parseTarget, permitFor, SendError, sendGithub, sendSlack } from "./outbox";
 import { BRIEF_HINT, briefMissing, briefsOf } from "./brief";
 import { isChannelWatch, matchTask } from "./watch";
 import { liveState, pendingPrs, prBlocker, readPrStatus, taskPrs } from "./prs";
@@ -45,7 +46,7 @@ import { drift, hasLocalModelChange, spawnedModel } from "./revive";
 
 const TICK_MS = 5_000;
 const STATUS_KEY = "dispatch-desk";
-const DIRECT_TOOLS = ["tasktable_task", "tasktable_update", "tasktable_ask", "tasktable_correction"]; // 直连任务的会话只用任务表
+const DIRECT_TOOLS = ["tasktable_task", "tasktable_update", "tasktable_ask", "tasktable_correction", "desk_send"]; // 直连任务的会话：任务表和发件箱
 const TOOLS = [...DIRECT_TOOLS, "dispatch_harness"];
 const FULL_RESERVE = 3; // 批示台全屏时留给 omp 顶部的行数：占满整屏会把底部的操作栏挤出屏幕
 const TITLE = "调度"; // 打开调度器模式的会话叫这个名字，不让 omp 按第一句话自动起名
@@ -76,7 +77,8 @@ interface Ctx extends HarnessHost {
 	};
 }
 interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[]; ack_decisions?: string[] }
-interface AskParams { action: "open" | "close" | "decide" | "move" | "send"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string; report?: string; to?: string; as?: string; class?: string }
+interface AskParams { action: "open" | "close" | "decide" | "move"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string; report?: string }
+interface SendParams { task?: string; item?: string; to: string; text?: string; file?: string; purpose: string; class?: string; replaces?: string; revises?: number; checked_unsent?: number }
 // 登记提问缺了结构化字段：返回拒收原因（给模型看，英文），齐了返回 undefined
 export function askMissing(p: { text?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string }): string | undefined {
 	const gaps: string[] = [];
@@ -137,9 +139,7 @@ const read = (path: string) => {
 	}
 };
 // 插件自带的规则和代码一起加载：同一个进程里两者版本一致（磁盘上更新了，固定区提示重启）。用户自己的规则文件每次现读
-const PROMPTS = { dispatch: read(DISPATCH_RULES), orders: read(ORDERS), owner: read(OWNER_RULES), writing: read(WRITING_RULES), direct: read(DIRECT_RULES) };
-// 负责 agent 起草对外文字用的规则和自检清单
-const writingRules = () => `<dispatch-desk-writing-rules>\n${renderRules(PROMPTS.writing, settings())}</dispatch-desk-writing-rules>\n`;
+const PROMPTS = { dispatch: read(DISPATCH_RULES), orders: read(ORDERS), owner: read(OWNER_RULES), direct: read(DIRECT_RULES) };
 const clock = (ms: number) => new Date(ms).toLocaleTimeString("sv-SE").slice(0, 5);
 
 // 外部消息归到哪个任务：先按任务登记的「要盯的外部输入」；没命中再用消息源自带的归属（频道配置、PR 标题里的卡号），但只认任务表里未完成的任务
@@ -554,7 +554,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	const registered = new Set<string>();
 	const syncTools = async (sid = session, main = true) => {
 		const want = isOn(sid) ? TOOLS : main && directOf(sid) ? DIRECT_TOOLS : [];
-		for (const tool of [taskTool, updateTool, askTool, correctionTool, harnessTool]) {
+		for (const tool of [taskTool, updateTool, askTool, correctionTool, sendTool, harnessTool]) {
 			if (!want.includes(tool.name) || registered.has(tool.name)) continue;
 			registered.add(tool.name);
 			pi.registerTool(tool);
@@ -892,7 +892,54 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			return ask;
 		});
 		if (typeof commit === "string") return { committed: false, reason: commit };
+		// 放行的发件：Slack 和 GitHub 由程序当场发出，不叫醒负责人（结果进任务卡）；MCP 通道给一次性许可，连同放行一起送给负责人
+		if (releaseOf(commit, answer, opts)) {
+			const sent = await sendReleased(commit.n, sid, ctx);
+			if (sent.done) return { committed: true, note: sent.note };
+			return { committed: true, note: await deliverDecision(commit.line, `#${commit.n}`, `#${commit.n}（${commit.text}）`, `${answer}\n${sent.note}`, ctx) };
+		}
 		return { committed: true, note: await deliverDecision(commit.line, `#${commit.n}`, `#${commit.n}（${commit.text}）`, answer, ctx) };
+	};
+	// 发出一件已放行的发件。同一编号只发一次；冻结副本和放行时的哈希对不上就不发。
+	// done=true：程序已处理完（发出或失败），不必再叫醒谁；done=false：要负责人用许可去发，note 是给它的说明
+	const sendReleased = async (n: number, sid: string, ctx: Ctx): Promise<{ done: boolean; note: string }> => {
+		const l = readTable();
+		const x = l.sends.get(n);
+		if (!x) return { done: true, note: "" };
+		if (l.sent.has(n)) return { done: true, note: `（已发过：${l.sent.get(n) || "无链接"}）` };
+		const frozen = readReport(x.send.path);
+		if (!frozen || frozen.hash !== x.send.hash) {
+			record({ sid, kind: "send_failed", line: x.line, n, error: "frozen copy changed or missing" });
+			ctx.ui.notify(`#${n} 没发：发件的冻结副本被改过或不在了`, "error");
+			return { done: true, note: "（没发：冻结副本被改过或不在了）" };
+		}
+		const target = parseTarget(x.send.to);
+		if (target.kind === "permit") {
+			record({ sid, kind: "send_permit", line: x.line, n, id: target.id, path: x.send.path, hash: x.send.hash });
+			return {
+				done: false,
+				note: `Send permit #${n}: post the frozen file ${reportPath(x.send.path)} to ${target.label} once with the MCP tool, body exactly as frozen. The gate lets through one call whose body equals that file and whose arguments name ${target.id}.`,
+			};
+		}
+		try {
+			const sent = target.kind === "slack" ? await sendSlack(target, frozen.text, readConfig().slack, x.send.replaces) : sendGithub(target, reportPath(x.send.path));
+			record({ sid, kind: "action", line: x.line, n, ...sent, by: "program" });
+			record({ sid, kind: "task", line: x.line, output_add: [{ kind: "消息", title: `#${n} → ${target.label}`, ...(sent.link ? { ref: sent.link } : {}) }], ...(sent.link ? { watch_add: [sent.link] } : {}) });
+			ctx.ui.notify(`[SENT] #${n} → ${sent.link || target.label}`, "info");
+			return { done: true, note: ` 已发出 ${sent.link || target.label}` };
+		} catch (err) {
+			const error = String((err as Error)?.message ?? err).slice(0, 300);
+			logError(`发件 #${n} 发送出错`, err);
+			// 结果未知（网络断、超时、对方 5xx）：可能已经到了。不建议重发，先去目标端核对
+			if (err instanceof SendError && err.unknown) {
+				record({ sid, kind: "send_unknown", line: x.line, n, error });
+				ctx.ui.notify(`#${n} 发送结果未知（${error}），可能已经发出。先到 ${target.label} 核对；没到再让负责人重新登记，不要直接重发`, "warning");
+				return { done: true, note: `（发送结果未知：${error}；先到 ${target.label} 核对是否已到）` };
+			}
+			record({ sid, kind: "send_failed", line: x.line, n, error });
+			ctx.ui.notify(`#${n} 没发出去：${error}。没有重试；改好后重新登记`, "error");
+			return { done: true, note: `（没发出去：${error}）` };
+		}
 	};
 	const verifiedOf = (p: Pending): VerifiedVersion | undefined => (p.path && p.blockHash && p.bodyHash ? { report: p.path, blockHash: p.blockHash, bodyHash: p.bodyHash } : undefined);
 	// ---------- 批示台：Alt+J、/批示 或 /待定；主会话在跑也能开。调度会话和直连任务的会话开的是同一份 ----------
@@ -1137,8 +1184,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	// 不常变的规则正文（调度规则、常设约束）。用户每次发话时放进系统提示词（见 before_agent_start），那里进缓存；
 	// 系统提示词里没有的那些请求（还没发过话就被外部消息叫醒、config.json 里的规则参数刚改过）照旧附在末尾
 	const stableRules = () => `<dispatch-desk-rules data_dir="${HOME}">\n${renderRules(PROMPTS.dispatch, settings())}</dispatch-desk-rules>\n<dispatch-desk-orders data_dir="${HOME}">\n${PROMPTS.orders}</dispatch-desk-orders>\n`;
-	// 直连任务的会话：直连的规矩、常设约束、对外文字规则。没有调度规则，也没有全局的任务表摘要
-	const directRules = (task: string) => `<dispatch-desk-direct task="${task}" data_dir="${HOME}">\n${PROMPTS.direct.replaceAll("{{task}}", task)}</dispatch-desk-direct>\n<dispatch-desk-orders data_dir="${HOME}">\n${PROMPTS.orders}</dispatch-desk-orders>\n${writingRules()}`;
+	// 直连任务的会话：直连的规矩、常设约束。没有调度规则，也没有全局的任务表摘要
+	const directRules = (task: string) => `<dispatch-desk-direct task="${task}" data_dir="${HOME}">\n${PROMPTS.direct.replaceAll("{{task}}", task)}</dispatch-desk-direct>\n<dispatch-desk-orders data_dir="${HOME}">\n${PROMPTS.orders}</dispatch-desk-orders>\n`;
 	const inSystemPrompt = (ctx: Ctx, text: string) => {
 		const system = ctx.getSystemPrompt?.();
 		return (Array.isArray(system) ? system : [system]).some(s => typeof s === "string" && s.includes(text));
@@ -1196,7 +1243,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const owned = id && !id.includes(".") ? taskOfAgent(l, id) : undefined;
 			if (owned) {
 				const extra = read(USER_RULES); // 用户的补充规则（含何时请示）负责 agent 也要守
-				text += `<dispatch-desk-owner-rules>\n${renderRules(PROMPTS.owner, settings())}</dispatch-desk-owner-rules>\n${extra ? `<dispatch-desk-user-rules>\n${extra}</dispatch-desk-user-rules>\n` : ""}${writingRules()}${taskCard(owned, l)}`;
+				text += `<dispatch-desk-owner-rules>\n${renderRules(PROMPTS.owner, settings())}</dispatch-desk-owner-rules>\n${extra ? `<dispatch-desk-user-rules>\n${extra}</dispatch-desk-user-rules>\n` : ""}${taskCard(owned, l)}`;
 				// 新派来接手有历史的任务（原会话没了，同名或带 -N 后缀）：补上交接包，直到它第一次记任务表（带后缀的登记名同时改成它）
 				if (readFresh(ctx).includes(id) || (owned.agent && owned.agent !== id)) text += `\n${handoff(owned, l, id)}`;
 			}
@@ -1232,7 +1279,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		if (!isMain(ctx) || e.reason !== "prompt") return;
 		const direct = directTask(ctx);
 		if (direct) {
-			// 直连任务的会话：不常变的那段（直连的规矩、常设约束、对外文字）进系统提示词走缓存；任务卡每次请求现附（见 context）
+			// 直连任务的会话：不常变的那段（直连的规矩、常设约束）进系统提示词走缓存；任务卡每次请求现附（见 context）
 			const stable = directRules(direct);
 			if (Array.isArray(e.systemPrompt)) return { systemPrompt: [...e.systemPrompt, stable] };
 			if (typeof e.systemPrompt === "string") return { systemPrompt: `${e.systemPrompt}\n${stable}` };
@@ -1357,7 +1404,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	// 新派活必须写清交付物、验收条件；同一任务的后续消息沿用原简报。
 	// 代价：注册 tool_call 会关掉 omp 对 task 批量调用的预启动（子代理等整条调用写完才开跑）
 	pi.on("tool_call", async (e: { toolName: string; toolCallId?: string; parentToolCallId?: string; input?: Input }, ctx: Ctx) => {
-		shadowGate(e, ctx);
+		const blocked = gate(e, ctx);
+		if (blocked) return blocked;
 		if (!isMain(ctx) || !on(ctx) || e.toolName !== "task") return;
 		const l = readTable();
 		for (const b of briefsOf(e.toolName, e.input, name => !!taskOfAgent(l, name))) {
@@ -1366,25 +1414,54 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		}
 	});
 
-	// 远端写入闸门（影子模式）：所有会话的远端写入都分类记一行，不拦。
+	// 远端写入闸门：所有会话的远端写入都分类记一行。
+	// 拦的只有对外消息（C 类），且只在调度会话、直连会话和任务的负责 agent 里拦：它们有 desk_send；普通会话和直连会话的帮手只记。
+	// MCP 通道的消息凭放行后的一次性许可放行一次；表情和删自己的消息不拦。
 	// omp 把处理函数抛错当成拦截，分类出了错只记错误日志、照常放行
-	const shadowGate = (e: { toolName: string; toolCallId?: string; parentToolCallId?: string; input?: Input }, ctx: Ctx) => {
+	const gate = (e: { toolName: string; toolCallId?: string; parentToolCallId?: string; input?: Input }, ctx: Ctx): { block: true; reason: string } | undefined => {
 		try {
-			if (e.toolName !== "bash" && e.toolName !== "write" && !e.toolName.startsWith("mcp__")) return;
+			if (e.toolName !== "bash" && e.toolName !== "write" && !e.toolName.startsWith("mcp__")) return undefined;
 			const hits = classify(e.toolName, e.input);
-			if (!hits.length || readConfig().gate === "off") return;
+			const setting = readConfig().gate ?? "enforce";
+			if (!hits.length || setting === "off") return undefined;
 			const sid = sessionOf(ctx) ?? "";
 			const main = isMain(ctx);
 			const direct = directTask(ctx);
 			const agentId = ctx.agent?.id ?? "subagent";
-			const owned = main ? undefined : taskOfAgent(readTable(), agentId.split(".")[0]);
+			const l = readTable();
+			const owned = main ? undefined : taskOfAgent(l, agentId.split(".")[0]);
 			const mode = main ? (direct ? "direct" : on(ctx) ? "dispatch" : "plain") : owned ? "owner" : "helper";
+			const message = hits.find(h => h.cls === "C" && !/reactions|\bdelete$/.test(h.action));
+			let enforced: "blocked" | "permit" | undefined;
+			let permitted: number | undefined;
+			if (message && setting === "enforce" && (mode === "dispatch" || mode === "direct" || mode === "owner")) {
+				// 许可：查找和用掉放在同一把任务表锁里，两个进程不会用掉同一张；冻结副本和放行时的哈希对不上的不算
+				if (e.toolName !== "bash")
+					permitted = withTableLock(() => {
+						const now = readTable();
+						const permits = [...now.permits].flatMap(([n, p]) => {
+							const frozen = p.used ? undefined : readReport(p.path);
+							return frozen && frozen.hash === p.hash ? [{ n, line: p.line, id: p.id, text: frozen.text }] : [];
+						});
+						const hit = permitFor(permits, e.input);
+						if (hit) append({ sid, kind: "send_permit_used", line: hit.line, n: hit.n });
+						return hit?.n;
+					});
+				enforced = permitted === undefined ? "blocked" : "permit";
+			}
 			const ts = new Date().toISOString();
 			for (const h of hits)
-				logGate(GATE_LOG, { ts, sid, by: main ? (direct ? "direct" : "main") : agentId, mode, line: direct ?? owned?.name, tool: e.toolName, ...h, target: safeTarget(h.target), verdict: verdictOf(h), ...(e.toolCallId ? { call: e.toolCallId } : {}), ...(e.parentToolCallId ? { parent: e.parentToolCallId } : {}) });
+				logGate(GATE_LOG, { ts, sid, by: main ? (direct ? "direct" : "main") : agentId, mode, line: direct ?? owned?.name, tool: e.toolName, ...h, target: safeTarget(h.target), verdict: verdictOf(h), ...(h === message && enforced ? { enforced } : {}), ...(e.toolCallId ? { call: e.toolCallId } : {}), ...(e.parentToolCallId ? { parent: e.parentToolCallId } : {}) });
+			if (permitted !== undefined) return undefined;
+			if (enforced === "blocked")
+				return {
+					block: true,
+					reason: `Blocked: ${message?.action} is a message to other people. Messages go out only through desk_send (to, text or file, purpose): the operator releases the exact text and the program sends Slack and GitHub itself. For Jira, Confluence and Azure DevOps, after the release send the frozen file once with the MCP tool; this call did not match an open send permit (body must equal the frozen file, arguments must name the target).`,
+				};
 		} catch (err) {
 			logError(`gate: ${err instanceof Error ? err.message : String(err)}`);
 		}
+		return undefined;
 	};
 
 	// ---------- 远端写入记账：用观测事件，不注册 tool_result ----------
@@ -1632,41 +1709,98 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		},
 	};
 
-	// 发件箱：登记终稿（程序算哈希）、发到哪、以谁的名义；登记成一个提问，用户答「N 放行」才算放行，放行绑这一版终稿
-	const registerSend = (p: AskParams, s: string, line: string, before: Table, item: string | undefined, ctx: Ctx) => {
-		const path = p.report?.trim();
-		const gaps = [!path && "report (the final draft file)", !p.to?.trim() && "to", !p.as?.trim() && "as"].filter(Boolean);
-		if (gaps.length) throw new Error(`send refused, missing: ${gaps.join(", ")}`);
-		const draft = readReport(path as string);
-		if (!draft) throw new Error(`cannot read ${path}`);
-		const blocker = askBlocker(before, line);
-		if (blocker) throw new Error(blocker);
-		// 同一份终稿已经登记、提问还开着：不重复登记
-		for (const [n, x] of before.sends) if (before.asks.has(n) && x.send.path === path && x.send.hash === draft.hash) return { content: [{ type: "text", text: `already in the outbox as ${n}` }] };
-		const n = before.lastAsk + 1;
-		const send = { to: p.to!.trim(), as: p.as!.trim(), path: path as string, hash: draft.hash, ...(p.class?.trim() ? { class: p.class.trim() } : {}) };
-		// 同一份终稿改了稿、旧版还没放行：旧版撤下，只留当前这一版的卡
-		const replaced: number[] = [];
-		for (const [old, x] of before.sends) if (before.asks.has(old) && x.send.path === path && !before.releases.has(old)) {
-			record({ sid: s, kind: "ask_close", line: before.asks.get(old)!.line, n: old, outcome: `终稿改稿，换成 ${n}`, by: "model" }, ctx);
-			replaced.push(old);
-		}
-		const note = replaced.length ? ` Replaced unreleased earlier version ${replaced.join(", ")}.` : "";
-		// 用户整类放行过这一类、发给同一处、以同一身份：不出卡，直接按这一版放行
-		const cls = send.class ? before.classReleases.get(`${line}\0${send.class}`) : undefined;
-		if (cls && cls.to === send.to && cls.as === send.as) {
-			record({ sid: s, kind: "ask", line, n, text: p.text?.trim() || `发给 ${send.to}（以 ${send.as} 的名义）`, report: send.path, send, ...(item ? { item } : {}) }, ctx);
-			record({ sid: s, kind: "decision", line, date: today(), text: `发给 ${send.to}（整类放行「${send.class}」）→ 放行`, n, release_hash: send.hash, by: "class" });
-			record({ sid: s, kind: "ask_close", line, n, outcome: "整类放行", by: "model" });
-			return { content: [{ type: "text", text: `outbox number ${n}, released by the operator's standing release of class 「${send.class}」 (${cls.at.slice(0, 10)}); send this exact draft, no card was shown.${note}` }] };
-		}
-		const options = [
-			{ option: "放行", consequence: "按这一版终稿发出；终稿再改要重新放行" },
-			...(send.class ? [{ option: "整类放行", consequence: `以后「${send.class}」这一类不再逐条等你放行` }] : []),
-			{ option: "不发", consequence: "不发，负责 agent 按你的话改或作罢" },
-		];
-		record({ sid: s, kind: "ask", line, n, text: p.text?.trim() || `发给 ${send.to}（以 ${send.as} 的名义）`, options, recommend: "放行", why: "终稿全文在卡片里", report: send.path, send, ...(item ? { item } : {}) }, ctx);
-		return { content: [{ type: "text", text: `outbox number ${n}. Do not send until the operator releases ${n}; the program records the release against this exact draft (any edit needs a new release).${note}` }] };
+	// 发件箱：终稿冻结成按编号存的副本（程序算哈希），登记成一张卡；用户放行后由程序发出这一份（Slack、GitHub），
+	// 或给一次性发送许可（只有 MCP 够得着的地方）。发给同一处、还没放行的旧版撤下，只留最新一版的卡
+	const sendTool = {
+		name: "desk_send",
+		label: "Send to others",
+		description:
+			"The only way to message other people (Slack, DMs, GitHub PR/issue comments and review replies, Jira/Confluence/Azure DevOps comments); other ways are blocked. The program freezes your final text and shows it to the operator; after release it sends exactly that text to Slack or GitHub itself. For Jira, Confluence and Azure DevOps you get a one-time permit: post the frozen file once with the MCP tool, unchanged. Know who it is for, what you want from them and what it rests on; verify every number, date, status and quote. Do not speak for anyone: quote others only from their words with a source, write our approach as the operator's proposal, ask named people. Open with the conclusion or request, readable without this conversation.",
+		parameters: z.object({
+			task: z.string().optional().describe(`Task name; defaults to the bound task, else ${GENERAL}.`),
+			item: z.string().optional().describe("Id of the item in the task this message belongs to."),
+			to: z.string().describe("Slack message/thread/channel link, channel or user id (user = DM), GitHub PR/issue URL (#discussion_r<id> replies to that review comment), Jira key, or page/Azure DevOps URL."),
+			text: z.string().optional().describe("The final text."),
+			file: z.string().optional().describe("Or a file with the final text."),
+			purpose: z.string().describe("For the operator's card, in their language: who it is for, what you want from them."),
+			class: z.string().optional().describe("Recurring kind (e.g. daily summary) the operator may release as a class."),
+			replaces: z.string().optional().describe("Slack: link of a sent message in the same channel to edit."),
+			revises: z.number().optional().describe("Your unreleased card number this version replaces; omit for a separate message."),
+			checked_unsent: z.number().optional().describe("After an unknown-result send: its number, once you checked it did not arrive."),
+		}),
+		async execute(_id: string, p: SendParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
+			const s = sidOf(ctx);
+			const line = taskOr(p.task, ctx);
+			const item = p.item?.trim() || undefined;
+			const text = p.text ?? (p.file?.trim() ? readReport(p.file.trim())?.text : undefined);
+			if (text === undefined) throw new Error(p.file ? `cannot read ${p.file}` : "give text or file");
+			if (!text.trim()) throw new Error("the message is empty");
+			const purpose = p.purpose?.trim();
+			if (!purpose) throw new Error("purpose is required: who it is for and what you want from them");
+			const target = parseTarget(p.to);
+			const replaces = p.replaces?.trim() || undefined;
+			// 改已发消息：卡上写明改的是哪一条，改的那条必须在 to 指的同一个频道里；改动不走整类放行
+			if (replaces) {
+				const old = parseTarget(replaces);
+				if (target.kind !== "slack" || old.kind !== "slack" || !old.thread) throw new Error("replaces only works for a Slack message link, with to in the same channel");
+				if (old.channel !== target.channel) throw new Error(`replaces points at a message in ${old.channel}, but to is ${target.label}; they must be the same channel`);
+				if (p.class?.trim()) throw new Error("an edit of a sent message cannot use class; each edit is released on its own");
+			}
+			const source = p.file?.trim() ? reportPath(p.file.trim()) : undefined;
+			const result = withTableLock((): { n: number; note: string; cls?: string } => {
+				const before = readTable();
+				const blocker = askBlocker(before, line);
+				if (blocker) throw new Error(blocker);
+				const to = p.to.trim();
+				// 同一处、同一操作、同一份正文还开着：不重复登记
+				for (const [n, x] of before.sends) if (before.asks.has(n) && x.send.to === to && x.send.replaces === replaces && readReport(x.send.path)?.text === text) return { n, note: `already in the outbox as ${n}` };
+				// 发到同一处、同一份正文的上一次结果未知：可能已经到了，先去目标端核对，确认没到才登记（checked_unsent 写那个编号）
+				for (const n of before.sendUnknown) {
+					const x = before.sends.get(n);
+					if (x && x.send.to === to && readReport(x.send.path)?.text === text && p.checked_unsent !== n)
+						throw new Error(`#${n} sent the same text to ${target.label} and its result is unknown; it may have arrived. Check the target first; only if it did not arrive, call again with checked_unsent=${n}.`);
+				}
+				// 改稿只撤明确指出的那一张（revises），或同一个源文件发到同一处的上一版；独立的两条消息各留各的卡
+				if (p.revises !== undefined) {
+					const old = before.sends.get(p.revises);
+					if (!old || old.line !== line || !before.asks.has(p.revises) || before.releases.has(p.revises)) throw new Error(`revises=${p.revises} is not an open, unreleased outbox card of ${line}`);
+				}
+				const n = before.lastAsk + 1;
+				const path = freeze(line, n, text);
+				const hash = readReport(path)?.hash ?? "";
+				const send = { to, as: "本人", path, hash, ...(p.class?.trim() ? { class: p.class.trim() } : {}), ...(replaces ? { replaces } : {}), ...(source ? { source } : {}) };
+				const replaced: number[] = [];
+				for (const [old, x] of before.sends)
+					if (before.asks.has(old) && x.line === line && !before.releases.has(old) && (old === p.revises || (source && x.send.source === source && x.send.to === to))) {
+						record({ sid: s, kind: "ask_close", line, n: old, outcome: `改稿，换成 ${n}`, by: "model" }, ctx);
+						replaced.push(old);
+					}
+				const note = replaced.length ? ` Replaced unreleased earlier version ${replaced.join(", ")}.` : "";
+				const card = replaces ? `${purpose}（改已发的消息 ${replaces}）` : `${purpose}（发到 ${target.label}）`;
+				// 用户整类放行过这一类、发给同一处：不出卡，按这一版放行
+				const cls = send.class ? before.classReleases.get(`${line}\0${send.class}`) : undefined;
+				if (cls && cls.to === to) {
+					record({ sid: s, kind: "ask", line, n, text: card, report: path, send, ...(item ? { item } : {}) }, ctx);
+					record({ sid: s, kind: "decision", line, date: today(), text: `${card}（整类放行「${send.class}」）→ 放行`, n, release_hash: hash, by: "class" });
+					record({ sid: s, kind: "ask_close", line, n, outcome: "整类放行", by: "model" });
+					return { n, note, cls: cls.at.slice(0, 10) };
+				}
+				const options = [
+					{ option: "放行", consequence: "程序按这一版发出" },
+					...(send.class ? [{ option: "整类放行", consequence: `以后「${send.class}」这一类发到同一处不再逐条等你放行` }] : []),
+					{ option: "不发", consequence: "不发，按你的意见改或作罢" },
+				];
+				record({ sid: s, kind: "ask", line, n, text: card, options, recommend: "放行", why: "终稿全文在卡片里", report: path, send, ...(item ? { item } : {}) }, ctx);
+				return { n, note };
+			});
+			if (result.note.startsWith("already")) return { content: [{ type: "text", text: result.note }] };
+			if (result.cls) {
+				const sent = await sendReleased(result.n, s, ctx);
+				return { content: [{ type: "text", text: `#${result.n} released by the operator's standing release of this class (${result.cls}). ${sent.done ? sent.note.trim() || "Done." : sent.note}${result.note}` }] };
+			}
+			const after = target.kind === "permit" ? "After release you get a one-time permit to post it with the MCP tool." : "After release the program sends it and records the link in the task; you do not send it.";
+			return { content: [{ type: "text", text: `queued as #${result.n} for the operator's release. ${after}${result.note}` }] };
+		},
 	};
 
 	const askTool = {
@@ -1675,7 +1809,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		description:
 			"Questions and decisions for the operator. action=open registers a question and returns its number (use that number when asking); it needs checked, background, options (each with its consequence) and recommend with why, and is refused without them. The program shows open questions as cards above the operator's input box, built from these fields, so each must make sense on its own without this conversation. It returns what is already decided for that task so you can withdraw a question that is already answered. action=move changes where an unanswered question is attached; pass n, the target task if changing it, and item if changing or clearing the attachment. Closed tasks cannot receive questions. action=close closes a question that became moot. action=decide records a decision the operator stated in prose; pass n when it answers an open question, which also closes it. Replies made only of numbered answers like '1 做 2 不做' are recorded automatically; do not record them again.",
 		parameters: z.object({
-			action: z.enum(["open", "close", "decide", "move", "send"]),
+			action: z.enum(["open", "close", "decide", "move"]),
 			task: z.string().optional().describe(`Task name; open defaults to ${GENERAL}. For move, the target task; omit to keep the current task.`),
 			item: z.string().optional().describe("open or move: id of the item in the target task that this question is about (e.g. T10), so the board counts them as one. For move, use an empty string to clear the item or omit it to keep the current item id."),
 			text: z.string().optional().describe("open: the question, answerable in 1-2 words. decide: the decision in the operator's terms."),
@@ -1686,10 +1820,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			why: z.string().optional().describe("open: why you recommend it, one sentence."),
 			n: z.number().optional().describe("close or move: number of an open question. decide: the question this decision answers, if any."),
 			outcome: z.string().optional().describe("close: answer or why it is moot."),
-			report: z.string().optional().describe("open: a report file that already opens with the 「要你定」 block (then options/recommend/why come from the block). send: the final draft file, exactly what will be sent."),
-			to: z.string().optional().describe("send: where it goes (Slack channel or thread link, PR URL, ticket key, page)."),
-			as: z.string().optional().describe("send: whose name it goes out under (the operator, a bot, ...)."),
-			class: z.string().optional().describe("send: a recurring kind of message (e.g. daily summary) the operator may release as a whole class."),
+			report: z.string().optional().describe("open: a report file that already opens with the 「要你定」 block (then options/recommend/why come from the block)."),
 		}),
 		async execute(_id: string, p: AskParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);
@@ -1719,7 +1850,6 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				record({ sid: s, kind: "ask_move", line, n: p.n, ...(item === undefined ? {} : { item }) }, ctx);
 				return { content: [{ type: "text", text: `moved question ${p.n} to ${line}${item ? `/${item}` : ""}` }] };
 			}
-			if (p.action === "send") return withTableLock(() => registerSend(p, s, line, readTable(), item, ctx));
 			if (!p.text) throw new Error("text is required");
 			if (p.action === "open") {
 				const question = p.text;
@@ -1766,7 +1896,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				}
 				return { content: [{ type: "text", text: `question number ${n}${warn}${decided ? `\n${decided}\nIf one of these already answers it, close ${n} now (action=close) instead of asking.` : ""}${hint}` }] };
 			}
-			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }), ...(ask ? decisionVersion(ask, p.text) : {}) }, ctx);
+			// 模型转述的放行不算：发件只认用户本人的编号短答、批示台或飞书里的放行。卡片留着等他答
+			if (ask?.send && releaseOf(ask, p.text)) return { content: [{ type: "text", text: `not recorded: #${ask.n} is an outbox card and only the operator's own numbered reply (「${ask.n} 放行」) or the panel releases it. Ask them to reply that way; the card stays open.` }] };
+			record({ sid: s, kind: "decision", line, date: today(), text: p.text, ...(p.n === undefined ? {} : { n: p.n }), ...(ask ? decisionVersion(ask, p.text, undefined, { allowRelease: false }) : {}) }, ctx);
 			if (ask) record({ sid: s, kind: "ask_close", line, n: ask.n, outcome: p.text, by: "operator" });
 			return { content: [{ type: "text", text: "decision recorded" }] };
 		},

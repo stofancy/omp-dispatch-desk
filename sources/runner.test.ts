@@ -30,11 +30,25 @@ for await (const line of console) {
 	if (f.type !== "prompt") continue;
 	if (f.message.startsWith("/")) {
 		appendFileSync(home + "/commands.log", f.message + "\\n");
+		// 代替插件的 /任务：没被前台抢先（bind-refuse）就直连，并像插件那样把会话文件写回后台登记
+		const task = f.message.replace(/^\\/任务 /, "");
+		if (!existsSync(home + "/bind-refuse") && process.env.DISPATCH_DESK_BACKGROUND === task) {
+			const { bindTask } = await import(process.env.DD_SRC + "/binding.ts");
+			const bg = await import(process.env.DD_SRC + "/background.ts");
+			const file = home + "/sessions/new.jsonl";
+			bindTask("new", task);
+			bg.writeRegistration({ ...bg.registrationOf(task), session: file });
+		}
 		out({ type: "response", id: f.id, command: "prompt", success: true, data: { agentInvoked: false } });
 		continue;
 	}
 	appendFileSync(home + "/prompts.log", f.message + "\\n=====\\n");
 	out({ type: "response", id: f.id, command: "prompt", success: true, data: { agentInvoked: true } });
+	if (existsSync(home + "/die-after-result")) {
+		out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "做完了" }], usage: { cost: { total: 0.05 } } } });
+		out({ type: "prompt_result", id: f.id, status: "completed", agentInvoked: true, sessionSettled: false });
+		process.exit(1);
+	}
 	if (existsSync(home + "/die-mid")) {
 		out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "我先检查一下" }], usage: { cost: { total: 0.05 } } } });
 		process.exit(1);
@@ -75,7 +89,7 @@ function run(body: string): void {
 			const decide = n => append({ sid: "x", kind: "delivery", key: "#" + n, line: "A", agent: "A", label: "#" + n + "（用英文还是中文）", status: "failed", answer: "英文" });
 			${body}
 		`;
-		const r = Bun.spawnSync(["bun", "-e", script], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root, DISPATCH_DESK_OMP: omp, DISPATCH_DESK_SESSIONS: join(root, "omp-sessions") } });
+		const r = Bun.spawnSync(["bun", "-e", script], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root, DISPATCH_DESK_OMP: omp, DISPATCH_DESK_SESSIONS: join(root, "omp-sessions"), DD_SRC: join(import.meta.dir, "..", "src") } });
 		expect(r.stderr.toString()).toBe("");
 		expect(r.exitCode).toBe(0);
 	} finally {
@@ -213,12 +227,14 @@ test("新登记的任务：开一个新会话，先 /任务 直连它再发「�
 	`);
 });
 
-test("原来由子代理负责的任务：接管那一刻以后有了新决定才登记后台会话接手，第一条消息写明原负责人和它的会话记录；之前的旧决定不算", () => {
+test("原来由子代理负责的任务：接管时还没核销的决定马上迁；接管之前的旧消息不算，之后有新决定才迁；第一条消息写明原负责人和它的会话记录", () => {
 	run(`
 	const { setTimeout: sleep } = await import("node:timers/promises");
 	append({ sid: "desk", kind: "task", line: "C", agent: "OwnerC", done_when: "y" });
 	append({ sid: "desk", kind: "task", line: "D", agent: "OwnerD", done_when: "y" });
-	append({ sid: "x", kind: "delivery", key: "#7", line: "D", agent: "OwnerD", label: "#7", status: "failed", answer: "旧的" });
+	append({ sid: "x", kind: "inbox", line: "D", source: "slack", who: "Bo", urgent: true }); // 接管之前的私信：旧噪音
+	append({ sid: "desk", kind: "task", line: "E", agent: "OwnerE", done_when: "y" });
+	append({ sid: "x", kind: "delivery", key: "#7", line: "E", agent: "OwnerE", label: "#7", status: "failed", answer: "部署前答的" });
 	const transcript = join(process.env.DISPATCH_DESK_SESSIONS, "-proj", "main", "OwnerC.jsonl");
 	mkdirSync(dirname(transcript), { recursive: true });
 	writeFileSync(transcript, "{}\\n");
@@ -226,12 +242,16 @@ test("原来由子代理负责的任务：接管那一刻以后有了新决定�
 	runner.tick();
 	await runner.idle();
 	assert.equal(bg.registrationOf("C"), undefined);
-	assert.equal(bg.registrationOf("D"), undefined, "接管之前的决定不叫醒");
+	assert.equal(bg.registrationOf("D"), undefined, "接管之前的消息不叫醒");
+	assert.match(readFileSync(HOME + "/prompts.log", "utf8"), /OwnerE 负责[\\s\\S]*用户的决定 #7：部署前答的/, "还没核销的决定接管时就迁");
+	const { rmSync } = await import("node:fs");
+	rmSync(HOME + "/prompts.log");
+	rmSync(HOME + "/commands.log");
 	await sleep(5);
 	append({ sid: "x", kind: "delivery", key: "#8", line: "C", agent: "OwnerC", label: "#8", status: "failed", answer: "合并" });
 	runner.tick();
 	await runner.idle();
-	assert.deepEqual(events("background_adopt").map(e => [e.line, e.from]), [["C", "OwnerC"]]);
+	assert.deepEqual(events("background_adopt").map(e => [e.line, e.from]), [["E", "OwnerE"], ["C", "OwnerC"]]);
 	const log = readFileSync(HOME + "/prompts.log", "utf8");
 	assert.ok(log.includes("原来由调度会话派出的子代理 OwnerC 负责"));
 	assert.ok(log.includes(transcript));
@@ -239,5 +259,54 @@ test("原来由子代理负责的任务：接管那一刻以后有了新决定�
 	assert.equal(readFileSync(HOME + "/commands.log", "utf8"), "/任务 C\\n");
 	assert.equal(bg.registrationOf("C").session, HOME + "/sessions/new.jsonl");
 	assert.equal(bg.registrationOf("D"), undefined);
+	`);
+});
+
+test("新会话没能直连（前台抢先）：不发叫醒消息、不做任务；前台直连在登记里看得到后撤掉后台登记", () => {
+	run(`
+	append({ sid: "desk", kind: "task", line: "B", agent: "B", done_when: "y" });
+	bg.writeRegistration({ task: "B", session: "", cwd: HOME, since: new Date().toISOString(), start: true });
+	writeFileSync(HOME + "/bind-refuse", "");
+	runner.tick();
+	await runner.idle();
+	assert.equal(readFileSync(HOME + "/commands.log", "utf8"), "/任务 B\\n");
+	assert.equal(prompts(), 0, "没直连上就不发任务");
+	assert.equal(events("background_turn")[0].status, "not_started");
+	const reg = bg.registrationOf("B");
+	assert.equal(reg.session, "");
+	bg.writeRegistration({ ...reg, retryAt: new Date(Date.now() - 1000).toISOString() });
+	bindTask("fg", "B");
+	runner.tick();
+	await runner.idle();
+	assert.equal(bg.registrationOf("B"), undefined);
+	assert.equal(boundTask("fg"), "B");
+	assert.equal(prompts(), 0);
+	`);
+});
+
+test("新会话收下任务后进程中途没了：会话文件已在登记里，不重跑，健康文件给出接手命令", () => {
+	run(`
+	append({ sid: "desk", kind: "task", line: "B", agent: "B", done_when: "y" });
+	bg.writeRegistration({ task: "B", session: "", cwd: HOME, since: new Date().toISOString(), start: true });
+	writeFileSync(HOME + "/die-mid", "");
+	runner.tick();
+	await runner.idle();
+	assert.equal(bg.registrationOf("B").session, HOME + "/sessions/new.jsonl");
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /B：后台一轮没有正常结束[\\s\\S]*omp -r new/);
+	writeFileSync(HOME + "/sessions/new.jsonl", "{}\\n");
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1, "不重跑");
+	`);
+});
+
+test("让出了但会话没空闲进程就退出：不算正常完成，不记汇报", () => {
+	run(`
+	writeFileSync(HOME + "/die-after-result", "");
+	decide(1);
+	runner.tick();
+	await runner.idle();
+	assert.equal(events("background_turn")[0].status, "unsettled");
+	assert.equal(readTable().tasks.get("A").report, undefined);
 	`);
 });

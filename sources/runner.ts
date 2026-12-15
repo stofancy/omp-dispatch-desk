@@ -6,8 +6,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
-import { type Registration, backgroundConfig, cutover, ownerTranscript, readRegistrations, recordCost, removeRegistration, sessionIdOf, spentToday, wakeReasons, writeRegistration } from "../src/background";
-import { directSessionOf, unbindTask } from "../src/binding";
+import { type Registration, backgroundConfig, cutover, ownerTranscript, readRegistrations, registrationOf, recordCost, removeRegistration, sessionIdOf, spentToday, wakeReasons, writeRegistration } from "../src/background";
+import { boundTask, directSessionOf, unbindTask } from "../src/binding";
 import type { InboxFile } from "../src/excerpt";
 import { HOME, INBOX_CLAIMED, INBOX_NEW } from "../src/paths";
 import { interrupts, taskOfEvent } from "../src/routing";
@@ -28,7 +28,7 @@ export interface TurnResult {
 	admitted: boolean; // omp 收下了叫醒消息：之后的结果不论好坏都不重放，没收下的下一拍退避后再叫
 	usd: number;
 	reply: string; // 最后一条 assistant 消息的文字（以工具调用结尾的就是空的）
-	session?: string; // 新开的会话：omp 报的会话文件
+	session?: string; // 新开的会话：插件直连时写回登记的会话文件
 	error?: string;
 }
 // 没能把叫醒消息送进去（omp 起不来、ready 前退出、prompt 被拒）：退避后再叫，原因留着。5 分钟起翻倍，最多一小时
@@ -88,11 +88,15 @@ const textOf = (message: unknown): string => {
 };
 
 // 续上会话跑一轮：发一条说明叫醒原因的消息，等这一轮让出（prompt_result）且会话空闲（session_settled）后关掉 stdin，进程自己退出。
-// 还没有会话（新任务、刚迁过来的）：新开一个，先用 /任务 直连这个任务（和用户自己开会话直连一样），再发叫醒消息，结束前问出会话文件
+// 让出了但没等到空闲进程就没了：不算正常完成（unsettled）。
+// 还没有会话（新任务、刚迁过来的）：新开一个，先用 /任务 直连这个任务。插件在直连成功的那一刻把会话文件写回后台登记
+// （DISPATCH_DESK_BACKGROUND，见 src/index.ts），这里核对登记里的会话确实绑着这个任务才发叫醒消息；
+// 前台抢先直连了，/任务 会被拒，登记里没有会话，就不发、退出，前台仍是唯一负责的会话
 export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEOUT_MS): Promise<TurnResult> {
 	const { promise, resolve } = Promise.withResolvers<TurnResult>();
 	const fresh = !r.session;
-	const child = spawn(omp(), ["--mode", "rpc", "--no-ui", ...(fresh ? [] : ["--resume", r.session])], { cwd: r.cwd, env: { ...process.env, DISPATCH_DESK_HOME: HOME }, stdio: ["pipe", "pipe", "pipe"] });
+	const env = { ...process.env, DISPATCH_DESK_HOME: HOME, ...(fresh ? { DISPATCH_DESK_BACKGROUND: r.task } : {}) };
+	const child = spawn(omp(), ["--mode", "rpc", "--no-ui", ...(fresh ? [] : ["--resume", r.session])], { cwd: r.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
 	let session: string | undefined;
 	child.stderr.resume(); // 不进日志：可能有认证诊断
 	child.stdin.on("error", () => {});
@@ -101,10 +105,10 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 	let status = "exited";
 	let error: string | undefined;
 	let yielded = false;
+	let settled = false;
 	let admitted = false;
 	const send = (o: object) => child.stdin.write(`${JSON.stringify(o)}\n`);
-	// 新开的会话：会话文件问到了再关
-	const close = () => (fresh && !session ? send({ id: "state", type: "get_state" }) : child.stdin.end());
+	const close = () => child.stdin.end();
 	const timer = setTimeout(() => {
 		status = "timeout";
 		child.stdin.write(`${JSON.stringify({ type: "abort" })}\n`);
@@ -120,13 +124,17 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 		}
 		const type = field(f, "type");
 		if (type === "ready") send(fresh ? { id: "bind", type: "prompt", message: `/任务 ${r.task}` } : { id: "wake", type: "prompt", message });
-		else if (type === "response" && field(f, "id") === "bind") send({ id: "wake", type: "prompt", message });
-		else if (type === "response" && field(f, "id") === "state") {
-			const file = field(field(f, "data"), "sessionFile");
-			session = typeof file === "string" && file ? file : "";
-			child.stdin.end();
-		}
-		else if (type === "message_end" && field(field(f, "message"), "role") === "assistant") {
+		else if (type === "response" && field(f, "id") === "bind") {
+			const file = registrationOf(r.task)?.session;
+			if (file && boundTask(basename(file, ".jsonl")) === r.task) {
+				session = file;
+				send({ id: "wake", type: "prompt", message });
+			} else {
+				status = "error";
+				error = "新会话没能直连这个任务（可能已由别的会话直连）";
+				close();
+			}
+		} else if (type === "message_end" && field(field(f, "message"), "role") === "assistant") {
 			const m = field(f, "message");
 			const cost = Number(field(field(field(m, "usage"), "cost"), "total") ?? 0);
 			if (Number.isFinite(cost)) usd += cost;
@@ -138,8 +146,14 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 			if (status !== "timeout") status = String(field(f, "status") ?? "completed");
 			const e = field(f, "error");
 			if (e) error = String(field(e, "message") ?? e).slice(0, 300);
-			if (field(f, "sessionSettled") === true) close();
-		} else if (type === "session_settled" && yielded) close();
+			if (field(f, "sessionSettled") === true) {
+				settled = true;
+				close();
+			}
+		} else if (type === "session_settled" && yielded) {
+			settled = true;
+			close();
+		}
 		else if (type === "response" && field(f, "id") === "wake" && field(f, "success") === false) {
 			status = "error";
 			error = String(field(f, "error") ?? "prompt refused").slice(0, 300);
@@ -153,6 +167,10 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 	child.on("close", code => {
 		clearTimeout(timer);
 		if (!yielded && status === "exited") error ??= `omp exited ${code}${admitted ? "" : " before taking the wake message"}`;
+		if (yielded && !settled && status === "completed") {
+			status = "unsettled";
+			error ??= `omp exited ${code} before the session settled`;
+		}
 		resolve({ status, admitted, usd, reply, ...(session ? { session } : {}), ...(error ? { error } : {}) });
 	});
 	return promise;
@@ -175,7 +193,8 @@ async function wake(r: Registration, reasons: string[], chased: Record<string, s
 	if (!res.admitted) {
 		// 叫醒消息没送进去：原因都还没处理，lastWake 不动，退避后再叫
 		const failures = (r.failures ?? 0) + 1;
-		writeRegistration({ ...r, failures, retryAt: new Date(Date.now() + RETRY_MS(failures)).toISOString() });
+		// 新开的会话可能已经直连上、会话文件写回了登记：以登记里现在的为准
+		writeRegistration({ ...(registrationOf(r.task) ?? r), failures, retryAt: new Date(Date.now() + RETRY_MS(failures)).toISOString() });
 		failed.set(r.task, `${r.task}：后台没能续上会话（${res.error ?? res.status}），${Math.round(RETRY_MS(failures) / 60_000)} 分钟后再试`);
 		append({ sid, kind: "background_turn", line: r.task, status: "not_started", usd: 0, ...(res.error ? { error: res.error } : {}) });
 		return;
@@ -185,7 +204,6 @@ async function wake(r: Registration, reasons: string[], chased: Record<string, s
 	const session = r.session || res.session || "";
 	writeRegistration({ ...rest, session, lastWake: new Date(started).toISOString(), chased });
 	if (!r.session) append({ sid: basename(session, ".jsonl"), kind: "background_session", line: r.task, session, ...(r.from ? { from: r.from } : {}) });
-	if (!session) failed.set(r.task, `${r.task}：新开的后台会话没报出会话文件，下次叫醒会再开一个`);
 	if (res.status !== "completed") {
 		failed.set(r.task, `${r.task}：后台一轮没有正常结束（${res.status}${res.error ? `：${res.error}` : ""}），不会自动重跑；先看会话 omp -r ${sessionIdOf(session)} 再决定`);
 		append({ sid, kind: "background_turn", line: r.task, status: res.status, usd: Math.round(res.usd * 10000) / 10000, ...(res.error ? { error: res.error } : {}) });

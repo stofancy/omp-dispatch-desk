@@ -1079,7 +1079,7 @@ deskTest("固定区：被 write 叫醒、不在后台作业列表里的负责 ag
 	assert.ok(!widget.some(l => l.includes("决定未送达")));
 `);
 
-deskTest("调度会话登记新任务就写一份后台登记，由常驻服务开会话推进；用户在前台直连它就撤掉登记；任务在后台会话里时提示怎么接手", `
+deskTest("调度会话登记新任务就写一份后台登记，由常驻服务开会话推进；用户在前台直连它就撤掉登记，后台新开的会话直连时写回会话文件；任务在后台会话里时提示怎么接手", `
 	const bg = await import("./background");
 	setOn("main", true);
 	await start();
@@ -1092,6 +1092,17 @@ deskTest("调度会话登记新任务就写一份后台登记，由常驻服务�
 	assert.equal(boundTask("fg"), "N");
 	assert.equal(bg.registrationOf("N"), undefined);
 	assert.deepEqual(events("background_off").map(e => [e.line, e.reason]), [["N", "用户在前台会话直连"]]);
+
+	// 常驻服务为任务新开的后台会话（没有界面，带 DISPATCH_DESK_BACKGROUND）直连：会话文件写回登记，登记不撤
+	await run("task", { task: "P", done_when: "x" });
+	await switchTo("bgnew");
+	process.env.DISPATCH_DESK_BACKGROUND = "P";
+	ctx.hasUI = false;
+	await commands.get("任务").handler("P", ctx);
+	delete process.env.DISPATCH_DESK_BACKGROUND;
+	delete ctx.hasUI;
+	assert.equal(boundTask("bgnew"), "P");
+	assert.equal(bg.registrationOf("P").session, ctx.sessionManager.getSessionFile());
 
 	registerTask("M", "OwnerM");
 	const sid = "2026-12-15T00-00-00-000Z_aaaa-bbbb";

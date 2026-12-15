@@ -706,6 +706,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (reg && !reg.session && ctx.hasUI !== false) {
 				removeRegistration(name);
 				record({ sid, kind: "background_off", line: name, reason: "用户在前台会话直连" });
+			} else if (reg && !reg.session && ctx.hasUI === false && process.env.DISPATCH_DESK_BACKGROUND === name) {
+				// 常驻服务为这个任务新开的后台会话：直连成功的同时把会话文件写回登记，进程中途没了也找得回这个会话
+				const file = ctx.sessionManager?.getSessionFile?.();
+				if (file) writeRegistration({ ...reg, session: file });
 			}
 			// 绑定和解绑都记进任务表：本会话的 ID 从此在账上，只聊天不记账的直连会话也算得到花费（见 cost.ts）
 			if (current && current !== name) {

@@ -69,7 +69,9 @@ export function wakeReasons(l: Table, r: Registration, now = Date.now()): Wake {
 	const after = r.lastWake ?? r.since;
 	const reasons: string[] = [];
 	if (r.start && !r.session) reasons.push("任务刚登记，开始推进（目标和完成判据在任务卡里）");
-	for (const d of l.undelivered.get(r.task) ?? []) if (d.ts > after) reasons.push(`用户的决定 ${String(d.label ?? d.key ?? "")}：${String(d.answer ?? "").slice(0, 200)}`);
+	// 迁过来的任务第一次叫醒：还没核销的决定都算，接管之前答的也在里面
+	const pending = !!r.from && !r.lastWake;
+	for (const d of l.undelivered.get(r.task) ?? []) if (pending || d.ts > after) reasons.push(`用户的决定 ${String(d.label ?? d.key ?? "")}：${String(d.answer ?? "").slice(0, 200)}`);
 	for (const ev of l.actions) {
 		if (ev.kind !== "inbox" || ev.line !== r.task || !ev.urgent || ev.ts <= after) continue;
 		reasons.push(`要马上看的外部消息：${String(ev.who ?? "?")} @ ${String(ev.where ?? "")}${ev.link ? ` ${String(ev.link)}` : ""}（已记进任务卡）`);

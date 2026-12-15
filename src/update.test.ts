@@ -383,6 +383,33 @@ toolTest("编号决定走原生定向投递，问题关闭后重复输入不会�
 	assert.deepEqual(sends, [{ path: "agent://A", content: "用户决定 #" + n + "（今天上线吗）：\\n做" }]);
 `);
 
+toolTest("MCP 通道的发件放行：卡上写明交给负责人代发；送给负责人的是放行时核对过的正文，之后改冻结副本不影响", `
+	const { writeFileSync } = await import("node:fs");
+	const draft = process.env.DISPATCH_DESK_HOME + "/draft.md";
+	writeFileSync(draft, "已复现，补丁在路上");
+	await create();
+	await send({ task: "A", file: draft, to: "DEMO-7", purpose: "回复工单" });
+	const n = readTable().lastAsk;
+	assert.equal(readTable().asks.get(n).options[0].consequence, "交给负责人用 MCP 按这一版代发");
+	const sends = [];
+	const live = {
+		sessionFile: "main.jsonl",
+		getEnabledToolNames: () => ["write"],
+		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
+	};
+	install({
+		zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool() {}, getSessionName: () => "调度",
+		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/A.jsonl" } }) } },
+	});
+	await on.get("session_start")({}, ctx);
+	await on.get("input")({ text: n + " 放行" }, ctx);
+	writeFileSync(process.env.DISPATCH_DESK_HOME + "/" + readTable().sends.get(n).send.path, "被改过的正文");
+	assert.equal(sends.length, 1);
+	assert.equal(sends[0].path, "agent://A");
+	assert.match(sends[0].content, /<released-body>\\n已复现，补丁在路上\\n<\\/released-body>/);
+	assert.doesNotMatch(sends[0].content, /被改过的正文/);
+`);
+
 toolTest("终端纯编号短答不开主会话轮：不认领收件箱，消息留给下一轮", `
 	const { mkdirSync, writeFileSync, readdirSync } = await import("node:fs");
 	const { INBOX_NEW } = await import("./paths");

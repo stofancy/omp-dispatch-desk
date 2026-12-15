@@ -915,9 +915,10 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		}
 		const target = parseTarget(x.send.to);
 		if (target.kind === "permit") {
+			// 正文随放行一起交出去：这是刚核对过哈希的那一版。只给文件路径的话，负责人稍后才读，期间文件被改就会发出用户没确认过的内容
 			return {
 				done: false,
-				note: `Released #${n}: post the frozen file ${reportPath(x.send.path)} to ${target.label} once with the MCP tool, body exactly as frozen.`,
+				note: `Released #${n}: post the body below once with the MCP tool to ${target.label}. It is the exact version the user approved; use it as is, do not re-read or edit the outbox file.\n<released-body>\n${frozen.text}\n</released-body>`,
 			};
 		}
 		try {
@@ -1755,7 +1756,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					return { n, note, cls: cls.at.slice(0, 10) };
 				}
 				const options = [
-					{ option: "放行", consequence: "程序按这一版发出" },
+					{ option: "放行", consequence: target.kind === "permit" ? "交给负责人用 MCP 按这一版代发" : "程序按这一版发出" },
 					...(send.class ? [{ option: "整类放行", consequence: `以后「${send.class}」这一类发到同一处不再逐条等你放行` }] : []),
 					{ option: "不发", consequence: "不发，按你的意见改或作罢" },
 				];

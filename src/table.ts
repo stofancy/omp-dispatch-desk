@@ -18,7 +18,7 @@ export interface Item { line: string; id: string; title: string; status: string;
 // 提问的结构化字段：背景（读者不看会话也懂）、选项（每项带后果）、推荐和理由。旧数据没有，只有问题本身
 export interface AskOption { option: string; consequence: string }
 export interface Ask { n: number; line: string; text: string; opened: string; item?: string; items?: string[]; background?: string; options?: AskOption[]; recommend?: string; why?: string; watchPending?: { task: string; entries: string[] }; report?: string; send?: Send } // report：这件事的汇报文件（开头是「要你定」块）；send：发件箱里的一件
-export interface Send { to: string; as: string; path: string; hash: string; class?: string }
+export interface Send { to: string; as: string; path: string; hash: string; class?: string; replaces?: string }
 export interface Correction extends Ask { rule?: string; ask?: number } // ask：规则提议登记成的那个提问的编号
 export interface Task {
 	name: string;
@@ -57,6 +57,8 @@ export interface Table {
 	reportsRead: Map<string, string>; // 汇报文件 → 用户在面板里看过时内容的哈希
 	notified: Map<string, string>; // 待定或汇报的键 → 程序在会话里报过一行时的内容哈希：同一版只报一次
 	sends: Map<number, { line: string; send: Send }>; // 发件箱登记过的每一件（提问关了也留着：放行绑的那一版终稿）
+	sent: Map<number, string>; // 发件箱编号 → 程序发出后的链接：同一编号只发一次
+	permits: Map<number, { line: string; id: string; path: string; used: boolean }>; // 发件箱编号 → 放行后给 MCP 通道的一次性发送许可
 	noticeFrom?: string; // 程序从这时起在会话里报新汇报；之前登记的汇报不补报
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
 	undelivered: Map<string, Ev[]>; // 任务 → 未送达（failed）或待核对（pending）的用户决定；按决定键追踪，收到送达回执或显式确认后按条消除
@@ -152,7 +154,7 @@ export const EVENTS = join(TASKS, "events.jsonl");
 let cache: { key: string; table: Table } | undefined;
 
 export function foldEvents(rawLines: Iterable<string>): Table {
-	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sends: new Map(), unrecorded: new Map(), undelivered: new Map() };
+	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sends: new Map(), sent: new Map(), permits: new Map(), unrecorded: new Map(), undelivered: new Map() };
 	for (const raw of rawLines) {
 		if (!raw.trim()) continue;
 		try {
@@ -346,6 +348,14 @@ function fold(l: Table, ev: Ev): void {
 			l.asks.delete(n);
 			break;
 		}
+		case "send_permit":
+			if (typeof ev.n === "number") l.permits.set(ev.n, { line, id: String(ev.id ?? ""), path: String(ev.path ?? ""), used: false });
+			break;
+		case "send_permit_used": {
+			const p = l.permits.get(Number(ev.n));
+			if (p) p.used = true;
+			break;
+		}
 		case "decision":
 			l.decisions.push(ev);
 			if (typeof ev.block_hash === "string") l.decidedBlocks.set(ev.block_hash, { ts: ev.ts, ...(typeof ev.n === "number" ? { n: ev.n } : {}), text: String(ev.text ?? "") });
@@ -384,6 +394,7 @@ function fold(l: Table, ev: Ev): void {
 		case "action":
 		case "inbox":
 			l.actions.push(ev);
+			if (ev.kind === "action" && typeof ev.n === "number") l.sent.set(ev.n, String(ev.link ?? ""));
 			break;
 		case "unrecorded":
 			l.unrecorded.set(line, ev);

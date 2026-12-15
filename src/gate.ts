@@ -142,6 +142,8 @@ function az(w: string[]): GateHit | undefined {
 	return { cls: "D", action: `az ${path}`, target: path };
 }
 
+// 动作名：chat.postMessage 记成 slack.postMessage（和回执记账同名）；表情保留 reactions 前缀，免得和别的 add/remove 混
+const slackAction = (method: string) => `slack.${method.startsWith("reactions.") ? method : method.split(".")[1]}`;
 const TEXT_TOOL = /^(?:grep|rg|ag|cat|echo|printf|sed|awk|head|tail|jq|less|more|wc|sort|uniq|find|fd|ls|tee|diff|git|gh|ghp|az)$/;
 // 写进表变量、临时表（@t、#t）不算；EXEC 名字像读的存储过程（…Get、…List、sp_help…）不算
 const DML = /\b(?:insert\s+into\s+(?![@#])|update\s+(?![@#])\S+\s+set|delete\s+from\s+(?![@#])|merge\s+into\s+(?![@#])|truncate\s+table|drop\s+(?:table|view|procedure|function|index|database)\s+(?!#)|alter\s+(?:table|view|procedure|function|database)|exec(?:ute)?\s+(?![\w.[\]]*(?:_?Get|_?List|_?Select|_?Search|_?Find|sp_help|sp_who|sp_columns|sp_spaceused)\w*\b)\w)/i;
@@ -173,7 +175,7 @@ function simpleHits(s: string): GateHit[] {
 	}
 	// Slack 写方法：方法名单独作参数（slack-api.sh chat.postMessage …），或出现在 slack.com/api/<方法> 地址里；grep、cat 这类只提到方法名的不算
 	const slack = TEXT_TOOL.test(exe) ? undefined : SLACK_METHOD.exec(s)?.[1];
-	if (slack && (w.includes(slack) || s.includes(`slack.com/api/${slack}`))) hits.push({ cls: "C", action: `slack.${slack.split(".")[1]}`, target: /\b([CDG][A-Z0-9]{8,})\b/.exec(s)?.[1] ?? "" });
+	if (slack && (w.includes(slack) || s.includes(`slack.com/api/${slack}`))) hits.push({ cls: "C", action: slackAction(slack), target: /\b([CDG][A-Z0-9]{8,})\b/.exec(s)?.[1] ?? "" });
 	if ((DB_CLIENT.test(exe) || (/^python3?$/.test(exe) && DB_CLIENT.test(w[1] ?? ""))) && !w.includes("--dry-run") && DML.test(s)) hits.push({ cls: "E", action: "data-write", target: exe });
 	// 搜索接口用 POST 传查询条件（almsearch.dev.azure.com、/_apis/search/），不是写
 	if (!hits.length && /^(?:curl|wget|http|xh)$/.test(exe) && WRITE_HOST.test(s) && !/almsearch\.|\/_apis\/search\//.test(s)) {
@@ -215,7 +217,7 @@ export function classify(toolName: string, input: Record<string, unknown> | unde
 		const code = cmd.replace(/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?\n[ \t]*\2[ \t]*(?=\n|$)/g, "<<$2$3");
 		const hits = commands(code).flatMap(unwrap).flatMap(simpleHits);
 		const scripted = SLACK_API_SCRIPT.test(cmd) ? SLACK_METHOD.exec(cmd)?.[1] : undefined;
-		if (scripted && !hits.some(h => h.cls === "C")) hits.push({ cls: "C", action: `slack.${scripted.split(".")[1]}`, target: "script" });
+		if (scripted && !hits.some(h => h.cls === "C")) hits.push({ cls: "C", action: slackAction(scripted), target: "script" });
 		return hits;
 	}
 	if (toolName.startsWith("mcp__")) {
@@ -257,6 +259,7 @@ export interface GateRecord extends GateHit {
 	line?: string;
 	tool: string;
 	verdict: GateVerdict;
+	enforced?: "blocked" | "permit"; // 真拦了，或凭发送许可放行了一次
 	call?: string; // 工具调用 id
 	parent?: string;
 }

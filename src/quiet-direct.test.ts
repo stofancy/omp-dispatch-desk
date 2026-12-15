@@ -229,8 +229,8 @@ deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → �
 	assert.equal(boundTask("main"), "A");
 	assert.deepEqual(events("direct_bind").map(e => [e.sid, e.line]), [["main", "A"]], "绑定进任务表：只聊天不记账的直连会话也在账上");
 	assert.equal(readFileSync(join(TASK_BINDINGS, "main.txt"), "utf8"), "A\\n");
-	assert.deepEqual([...tools.keys()].sort(), ["tasktable_ask", "tasktable_correction", "tasktable_task", "tasktable_update"]);
-	assert.deepEqual(active, ["read", "tasktable_task", "tasktable_update", "tasktable_ask", "tasktable_correction"]);
+	assert.deepEqual([...tools.keys()].sort(), ["desk_send", "tasktable_ask", "tasktable_correction", "tasktable_task", "tasktable_update"]);
+	assert.deepEqual(active, ["read", "tasktable_task", "tasktable_update", "tasktable_ask", "tasktable_correction", "desk_send"]);
 	assert.equal(statuses.at(-1), "🎯 直连任务 A · 等你 0 件");
 	await cmd.handler("", ctx);
 	assert.match(notices.at(-1), /本会话已直连任务 A/);
@@ -241,7 +241,7 @@ deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → �
 	assert.match(text, /<task-card task="A">[\\s\\S]*目标：负责 agent 续上后保持原模型[\\s\\S]*完成判据：测试都过[\\s\\S]*Kyle @ #proj：CI 绿了，可以看一下[\\s\\S]*<\\/task-card>/);
 	assert.match(text, /<dispatch-desk-direct task="A"[^>]*>[\\s\\S]*本会话直连任务「A」/);
 	assert.match(text, /<dispatch-desk-orders /);
-	assert.match(text, /<dispatch-desk-writing-rules>/);
+	assert.doesNotMatch(text, /<dispatch-desk-writing-rules>/, "对外文字的写法在 desk_send 的说明里，不常驻");
 	for (const absent of ["<dispatch-desk-rules", "<tasktable-context", "<dispatch-desk-owner-rules", "别的任务的目标", "OwnerB", "dispatch-desk-turn"]) assert.ok(!text.includes(absent), absent);
 	// 用户发话时不常变的那段接进系统提示词；之后每次请求只附任务卡
 	const prompt = await on.get("before_agent_start")({ reason: "prompt", systemPrompt: "base" }, ctx);
@@ -908,7 +908,7 @@ test("直连与调度进程并发提问、放行、申请监听和记纠正，�
 				await open({ task: "A", text: "问题" + crypto.randomUUID() }); // 每轮问的是不同的事：同一个问题已开着会返回原编号，不新建
 				const draft = join(HOME, sid + "-" + i + ".md");
 				writeFileSync(draft, "发版通知");
-				await run("ask", { action: "send", task: "A", report: draft, to: "#releases", as: "机器人" });
+				await tools.get("desk_send").execute("id", { task: "A", file: draft, to: "#releases-" + sid + "-" + i, purpose: "发版通知" }, undefined, undefined, ctx);
 				const result = await run("task", { task: "A", watch_add: ["https://x.slack.com/archives/C0A82JJNUE5"] });
 				const n = Number(/registered question (\\d+)/.exec(result.content[0].text)?.[1]);
 				assert.equal(readTable().asks.get(n)?.watchPending?.task, "A");

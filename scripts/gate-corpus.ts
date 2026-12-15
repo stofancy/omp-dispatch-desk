@@ -2,7 +2,7 @@
 //   回执（src/remote.ts，看输出里对方回的成功回执）= 确实发生过的远端写入；
 //   分类（src/gate.ts，只看命令文本）= 闸门会认出的远端写入。
 // 有回执却没被分类、或类别对不上的，是漏拦，必须为 0；被分类但没有回执的，按类别和动作汇总并抽样，人工看有没有误判。
-// 用法：bun scripts/gate-corpus.ts [会话目录 …] [--sample N] [--json 输出文件]
+// 用法：bun scripts/gate-corpus.ts [会话目录 …] [--sample N] [--json 输出文件]；不给目录时扫 ~/.omp/agent/sessions，另一台机器（如 Windows 侧）的会话目录作参数传进来
 // 只读：不写任何会话、任务表或数据目录。
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";

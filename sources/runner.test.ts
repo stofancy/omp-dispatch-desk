@@ -389,3 +389,18 @@ test("常驻服务在一轮中途没了：重启后那一轮算结果不明，�
 	assert.equal(prompts(), 0, "同一个决定不再送");
 	`);
 });
+
+test("跑过的会话文件不见了：不解绑、不换新会话，只在健康文件报出", () => {
+	run(`
+	const { rmSync } = await import("node:fs");
+	bg.writeRegistration({ ...bg.registrationOf("A"), lastWake: new Date(Date.now() - 1000).toISOString() });
+	rmSync(SESSION);
+	decide(1);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 0);
+	assert.equal(bg.registrationOf("A").session, SESSION);
+	assert.equal(boundTask(SID), "A");
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /A：会话文件不在了/);
+	`);
+});

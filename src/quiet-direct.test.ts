@@ -164,10 +164,13 @@ deskTest("久未交回只动屏幕：到点 ui.notify 一次、固定区标出�
 	assert.ok(widgets.at(-1).some(l => l.includes("⏱ 久未交回：A · 已跑 20 分钟")));
 `);
 
-deskTest("调度会话认领的外部消息：归到任务的都记进任务收件箱、不送主会话（要马上看的由常驻服务叫醒任务会话）；没归属的送进主会话", `
+deskTest("调度会话认领的外部消息：归到交给后台的任务的都记进任务收件箱、不送主会话（要马上看的由常驻服务叫醒任务会话）；没归属的送进主会话", `
+	const bg = await import("./background");
 	setOn("main", true);
 	registerTask("A", "OwnerA");
 	registerTask("发布 1/2", "Release");
+	bg.writeRegistration({ task: "A", session: "", cwd: "/w", since: new Date().toISOString() });
+	bg.writeCutover({ at: new Date().toISOString(), tasks: ["发布 1/2"] }); // 等着接管的也算
 	await start();
 	drop("0001-slack-a.json", { source: "slack", who: "Kyle", where: "#proj", link: "https://x.slack.com/archives/C1/p1", line: "A", text: "CI 绿了，可以看一下" });
 	drop("0002-github-b.json", { source: "github", who: "Bo", where: "o/r#7", link: "https://github.com/o/r/pull/7", line: "A", note: "approved: ready to merge" });
@@ -204,7 +207,15 @@ deskTest("调度会话认领的外部消息：归到任务的都记进任务收�
 	for (const text of ["CI 绿了", "现在能合吗", "这里要改", "文档也更新了"]) assert.ok(!message.content.includes(text), text);
 	assert.match(message.content, /who=Zed[^\\n]*task=\\?/);
 	assert.deepEqual(inboxOf("A").map(r => r.text ?? r.note), ["CI 绿了，可以看一下", "approved: ready to merge", "@你 现在能合吗", "这里要改", "顺便说一句，文档也更新了"]);
-	assert.deepEqual(events("inbox").slice(3).map(e => [e.who, e.urgent, e.filed ?? false]), [["Kyle", true, true], ["Bo", false, true], ["Zed", false, false], ["Kyle", false, true]]);
+	assert.deepEqual(events("inbox").slice(3).map(e => [e.who, e.urgent, e.wake ?? false, e.filed ?? false]), [["Kyle", true, true, true], ["Bo", false, true, true], ["Zed", false, false, false], ["Kyle", false, false, true]]);
+
+	// 放下了、没有会话负责的任务（不在后台登记也不在接管名单里）：要马上看的照旧送进主会话
+	registerTask("R", "OwnerR");
+	drop("0008-slack-r.json", { source: "slack", who: "Kim", where: "DM", line: "R", urgent: true, text: "R 怎么样了" });
+	await tick();
+	assert.equal(sent.length, 2);
+	assert.ok(sent[1].message.content.includes("R 怎么样了"));
+	assert.deepEqual(inboxOf("R").map(r => r.text), ["R 怎么样了"]);
 `);
 
 deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → 只注入任务 A 的任务卡和直连说明 → 工具缺省记到 A → 编号短答和面板 → /任务 off", `
@@ -469,6 +480,7 @@ deskTest("没有 urgent 和分拣理由的群私信：任务会话在前台但�
 	registerTask("A", "OwnerA");
 	registerTask("B", "OwnerB");
 	bindTask("solo", "A"); // A 在前台会话 solo 里推进，solo 现在没开
+	(await import("./background")).writeRegistration({ task: "B", session: "", cwd: "/w", since: new Date().toISOString() });
 	await start();
 	drop("group-dm-a.json", { source: "slack", where: "group DM", who: "Bo", line: "A", urgent: false, text: "两人已经确认" });
 	drop("group-dm-b.json", { source: "slack", where: "group DM", who: "Ann", line: "B", urgent: false, text: "B 也确认了" });
@@ -726,6 +738,7 @@ deskTest("调度会话：被直连的任务，直连会话在线时消息留给�
 	registerTask("B", "OwnerB");
 	bindTask("solo", "A");
 	touchDirectHeartbeat("solo", "A", { busy: false });
+	(await import("./background")).writeRegistration({ task: "B", session: "", cwd: "/w", since: new Date().toISOString() });
 	await start();
 	drop("0001-slack-a-dm.json", { source: "slack", who: "Kyle", where: "DM", line: "A", text: "私下问一句" });
 	drop("0002-slack-a.json", { source: "slack", who: "Bo", where: "#proj", line: "A", text: "常规进展" });

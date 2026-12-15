@@ -125,7 +125,11 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 		}
 		const type = field(f, "type");
 		if (type === "ready") send(fresh ? { id: "bind", type: "prompt", message: `/任务 ${r.task}` } : { id: "wake", type: "prompt", message });
-		else if (type === "prompt_result" && field(f, "id") === "bind") {
+		else if (type === "response" && field(f, "id") === "bind" && field(f, "success") === false) {
+			status = "error";
+			error = String(field(f, "error") ?? "/任务 refused").slice(0, 300);
+			close();
+		} else if (type === "prompt_result" && field(f, "id") === "bind") {
 			const file = registrationOf(r.task)?.session;
 			if (file && boundTask(basename(file, ".jsonl")) === r.task) {
 				session = file;
@@ -262,7 +266,10 @@ export function tick(): void {
 			continue;
 		}
 		if (r.session && !existsSync(r.session)) {
-			forgetSession(r, "会话文件不在了");
+			// 常驻服务自己新开、还没跑成过一轮的会话：文件没落盘就是什么都没做过，解绑重开。
+			// 跑过的、或用户交给后台的前台会话，文件不见了只报出来，不替用户换会话
+			if (!r.lastWake && (r.start || r.from) && !leaseHeld(r.session)) forgetSession(r, "会话文件没落盘");
+			else problems.push(`${r.task}：会话文件不在了（${r.session}）`);
 			continue;
 		}
 		if (r.inflight && !r.session) {

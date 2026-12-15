@@ -127,14 +127,24 @@ export function backgroundConfig(raw: unknown): BackgroundConfig {
 export interface Cutover { at: string; tasks: string[] }
 export function cutover(candidates: () => string[], home = HOME, now = Date.now()): Cutover {
 	const path = join(BACKGROUND_DIR(home), "cutover.json");
-	try {
-		return JSON.parse(readFileSync(path, "utf8")) as Cutover;
-	} catch {
+	if (!existsSync(path)) {
 		const c = { at: new Date(now).toISOString(), tasks: candidates() };
 		writeCutover(c, home);
 		return c;
 	}
+	// 文件坏了不按现在的任务重建（会把之后放下的任务也算进去）：当作名单已空
+	return readCutover(home) ?? { at: new Date(now).toISOString(), tasks: [] };
 }
+export function readCutover(home = HOME): Cutover | undefined {
+	try {
+		const c = JSON.parse(readFileSync(join(BACKGROUND_DIR(home), "cutover.json"), "utf8")) as Cutover;
+		return typeof c?.at === "string" && Array.isArray(c.tasks) ? c : undefined;
+	} catch {
+		return undefined;
+	}
+}
+// 这个任务的消息由常驻服务负责叫醒：交给了后台，或在等着接管的名单里
+export const backgroundOwned = (task: string, home = HOME): boolean => !!registrationOf(task, home) || !!readCutover(home)?.tasks.includes(task);
 export function writeCutover(c: Cutover, home = HOME): void {
 	mkdirSync(BACKGROUND_DIR(home), { recursive: true });
 	writeAtomic(join(BACKGROUND_DIR(home), "cutover.json"), `${JSON.stringify(c)}\n`);

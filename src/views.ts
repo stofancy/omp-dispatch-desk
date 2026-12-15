@@ -50,7 +50,7 @@ function itemLine(i: Item): string {
 
 // unobserved：这个任务登记的盯办项里，没有接收程序读得到的有几个
 const taskHead = (t: Task, unobserved = 0) =>
-	`${t.name}${t.title ? ` ${t.title}` : ""} | owner ${t.agent ? `agent://${t.agent}` : "none"} | watching ${t.watch.length}${unobserved ? ` (${unobserved} of them no source can observe)` : ""}`;
+	`${t.name}${t.title ? ` ${t.title}` : ""} | watching ${t.watch.length}${unobserved ? ` (${unobserved} of them no source can observe)` : ""}`;
 
 // 远端写入对账，只放在任务视图里供人抽查：这次写入之前 30 分钟内，用户对这个任务最近的决定（最多两条）。
 // 不放进给模型的摘要：批准常常早于 30 分钟，配不上是常态，模型会在每次汇报里解释一遍

@@ -374,7 +374,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 					logError(`task inbox ${task}`, err); // 记不进任务收件箱：照旧送进主会话，不丢消息
 				}
 			}
-			record({ sid: session ?? "", kind: "inbox", line: task, source: ev.source, who: ev.who, where: ev.where, link: ev.link, urgent: !!ev.urgent, ...(filed ? { filed: true } : {}) });
+			record({ sid: session ?? "", kind: "inbox", line: task, source: ev.source, who: ev.who, where: ev.where, link: ev.link, urgent: !!ev.urgent, ...(interrupts(ev) ? { wake: true } : {}), ...(filed ? { filed: true } : {}) });
 			if (filed && (background || !interrupts(ev))) continue; // 已经在任务收件箱里：不进主会话，也不算它的新消息
 			inboxSinceInput++;
 			if (ev.urgent) urgentSinceInput++;

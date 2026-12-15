@@ -34,7 +34,7 @@ test("摘要超长时省掉的是放不下的事项和用户决定：待决定�
 	expect(text).toContain("more not shown; read the full board)");
 	expect(text).not.toContain("[T29]");
 	expect(text).toContain("[7] (A) 要不要发");
-	expect(text).toContain("B | owner agent://TaskB");
+	expect(text).toContain("B | watching");
 	expect(text).toContain("slack write: hello");
 	expect(text).toContain("Agents running (1): TaskA");
 	expect(text.length).toBeLessThan(5000);

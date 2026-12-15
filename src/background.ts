@@ -18,6 +18,7 @@ export interface Registration {
 	chased?: Record<string, string>; // 事项 → 已为哪个催办日期叫醒过，同一日期只叫醒一次
 	failures?: number; // 连续几次没能把叫醒消息送进去
 	retryAt?: string; // 送不进去后，这个时间之前不再试
+	inflight?: string; // 正在跑的一轮的开始时间：常驻服务中途重启后据此知道上一轮结果不明
 }
 
 export interface BackgroundConfig {
@@ -68,12 +69,12 @@ export interface Wake {
 export function wakeReasons(l: Table, r: Registration, now = Date.now()): Wake {
 	const after = r.lastWake ?? r.since;
 	const reasons: string[] = [];
-	if (r.start && !r.session) reasons.push("任务刚登记，开始推进（目标和完成判据在任务卡里）");
+	if (r.start) reasons.push("任务刚登记，开始推进（目标和完成判据在任务卡里）");
 	// 迁过来的任务第一次叫醒：还没核销的决定都算，接管之前答的也在里面
 	const pending = !!r.from && !r.lastWake;
 	for (const d of l.undelivered.get(r.task) ?? []) if (pending || d.ts > after) reasons.push(`用户的决定 ${String(d.label ?? d.key ?? "")}：${String(d.answer ?? "").slice(0, 200)}`);
 	for (const ev of l.actions) {
-		if (ev.kind !== "inbox" || ev.line !== r.task || !ev.urgent || ev.ts <= after) continue;
+		if (ev.kind !== "inbox" || ev.line !== r.task || !(ev.wake || ev.urgent) || ev.ts <= after) continue;
 		reasons.push(`要马上看的外部消息：${String(ev.who ?? "?")} @ ${String(ev.where ?? "")}${ev.link ? ` ${String(ev.link)}` : ""}（已记进任务卡）`);
 	}
 	const today = localDay(now);
@@ -120,21 +121,28 @@ export function backgroundConfig(raw: unknown): BackgroundConfig {
 	};
 }
 
-// 后台接管原来由子代理负责的任务时，从哪一刻算新原因：第一次运行时记下，之前的旧决定和旧消息不叫醒
-export function cutover(home = HOME, now = Date.now()): string {
-	const path = join(BACKGROUND_DIR(home), "cutover");
+// 后台接管原来由子代理负责的任务：第一次运行时记下那一刻和当时由子代理负责的任务（有负责 agent 名、没直连、没交给后台）。
+// 只有这份名单里的任务会被接管，接管一个划掉一个；之后用户 /任务 off 放下的任务不在名单里，不会被后台捡走。
+// 那一刻之前的外部消息不叫醒；还没核销的决定不受这个时间限制（见 wakeReasons）
+export interface Cutover { at: string; tasks: string[] }
+export function cutover(candidates: () => string[], home = HOME, now = Date.now()): Cutover {
+	const path = join(BACKGROUND_DIR(home), "cutover.json");
 	try {
-		return readFileSync(path, "utf8").trim();
+		return JSON.parse(readFileSync(path, "utf8")) as Cutover;
 	} catch {
-		const at = new Date(now).toISOString();
-		mkdirSync(BACKGROUND_DIR(home), { recursive: true });
-		writeAtomic(path, `${at}\n`);
-		return at;
+		const c = { at: new Date(now).toISOString(), tasks: candidates() };
+		writeCutover(c, home);
+		return c;
 	}
 }
+export function writeCutover(c: Cutover, home = HOME): void {
+	mkdirSync(BACKGROUND_DIR(home), { recursive: true });
+	writeAtomic(join(BACKGROUND_DIR(home), "cutover.json"), `${JSON.stringify(c)}\n`);
+}
 
-// 原来负责这个任务的子代理的会话记录：omp 把子代理会话存在 <会话目录>/<主会话>/<子代理>.jsonl。找最新的那份，交接时给新会话当参考
-export function ownerTranscript(agent: string, root = process.env.DISPATCH_DESK_SESSIONS ?? join(homedir(), ".omp", "agent", "sessions")): string | undefined {
+// 原来负责这个任务的子代理的会话记录：omp 把子代理会话存在 <会话目录>/<主会话>/<子代理>.jsonl。找最新的那份（路径和最后修改时间）：
+// 交接时给新会话当参考，最近还在变说明它可能还活着
+export function ownerTranscript(agent: string, root = process.env.DISPATCH_DESK_SESSIONS ?? join(homedir(), ".omp", "agent", "sessions")): { path: string; at: number } | undefined {
 	if (!/^[\w-]+$/.test(agent) || !existsSync(root)) return undefined;
 	let best: { path: string; at: number } | undefined;
 	for (const project of readdirSync(root)) {
@@ -152,5 +160,5 @@ export function ownerTranscript(agent: string, root = process.env.DISPATCH_DESK_
 			} catch {}
 		}
 	}
-	return best?.path;
+	return best;
 }

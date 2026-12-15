@@ -169,7 +169,7 @@ bun scripts/install.ts
 | `crontab.bak.<时间戳>`、`dispatch-desk-*.service.bak.<时间戳>` | 安装程序改动前备份的 crontab 和被替换或移除的用户服务文件 |
 | `logs/<源>.log`、`logs/<源>.lock` | 常驻服务跑的定时补读的输出和锁；服务自己的输出在 `journalctl --user -u dispatch-desk` |
 | `state/service.json` | 常驻服务的 pid 和看板实际端口 |
-| `state/gate.jsonl` | 远端写入闸门的影子日志：所有会话（含子代理、不开 `/调度` 的会话）每次认出的远端写入一行，带类别（A 硬禁止、B 常规远端步骤、C 对外消息、D 独立影响、E 数据写入）和「真拦会怎么判」；命令里的凭据先抹掉。现在只记不拦；`config.json` 写 `"gate": "off"` 关掉 |
+| `state/gate.jsonl` | 远端写入闸门的影子日志：所有会话（含子代理、不开 `/调度` 的会话）每次认出的远端写入一行，带类别（A 硬禁止、B 常规远端步骤、C 对外消息、D 独立影响、E 数据写入）和「真拦会怎么判」。只记结构化字段（类别、动作、目标标识、会话和工具调用 id），不记命令、正文和 URL 查询串；要看原命令，按会话和调用 id 去 omp 会话记录里查。现在只记不拦；`config.json` 写 `"gate": "off"` 关掉 |
 
 从旧版升级：运行 `bun scripts/migrate-single-tasktable.ts [数据目录]`，把旧的分账本合并成这一本任务表，旧数据移到 `archive/<时间戳>/`。可重复运行，已迁移过就什么都不做。定时补读每 5 分钟一次，由常驻服务跑。
 

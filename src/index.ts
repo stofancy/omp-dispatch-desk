@@ -25,7 +25,7 @@ import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, project
 import { HARNESSES, startHarness, type HarnessHost } from "./harness-workers";
 import { handbackKind, turnTasks } from "./heads";
 import { DIRECT_RULES, DISPATCH_RULES, GATE_LOG, HANDOFF, HELD, HOME, INBOX_CLAIMED, INBOX_NEW, OPERATOR_NEW, ORDERS, OWNER_RULES, SERVICE_STATE, TRIAGE_LOG, USER_RULES, WRITING_RULES } from "./paths";
-import { classify, logGate, redact, verdictOf } from "./gate";
+import { classify, logGate, safeTarget, verdictOf } from "./gate";
 import { receiptsOf, resultText, worthKeeping } from "./remote";
 import { checkReply, feedback, renderRules, settings } from "./rules";
 import { createScreen, messageRow } from "./screen";
@@ -1368,7 +1368,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 
 	// 远端写入闸门（影子模式）：所有会话的远端写入都分类记一行，不拦。
 	// omp 把处理函数抛错当成拦截，分类出了错只记错误日志、照常放行
-	const shadowGate = (e: { toolName: string; parentToolCallId?: string; input?: Input }, ctx: Ctx) => {
+	const shadowGate = (e: { toolName: string; toolCallId?: string; parentToolCallId?: string; input?: Input }, ctx: Ctx) => {
 		try {
 			if (e.toolName !== "bash" && e.toolName !== "write" && !e.toolName.startsWith("mcp__")) return;
 			const hits = classify(e.toolName, e.input);
@@ -1379,10 +1379,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			const agentId = ctx.agent?.id ?? "subagent";
 			const owned = main ? undefined : taskOfAgent(readTable(), agentId.split(".")[0]);
 			const mode = main ? (direct ? "direct" : on(ctx) ? "dispatch" : "plain") : owned ? "owner" : "helper";
-			const cmd = redact(String(e.input?.command ?? e.input?.path ?? e.toolName)).slice(0, 400);
 			const ts = new Date().toISOString();
 			for (const h of hits)
-				logGate(GATE_LOG, { ts, sid, by: main ? (direct ? "direct" : "main") : agentId, mode, line: direct ?? owned?.name, tool: e.toolName, ...h, verdict: verdictOf(h), cmd, ...(e.parentToolCallId ? { parent: e.parentToolCallId } : {}) });
+				logGate(GATE_LOG, { ts, sid, by: main ? (direct ? "direct" : "main") : agentId, mode, line: direct ?? owned?.name, tool: e.toolName, ...h, target: safeTarget(h.target), verdict: verdictOf(h), ...(e.toolCallId ? { call: e.toolCallId } : {}), ...(e.parentToolCallId ? { parent: e.parentToolCallId } : {}) });
 		} catch (err) {
 			logError(`gate: ${err instanceof Error ? err.message : String(err)}`);
 		}

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { classify, redact } from "./gate";
+import { classify, redact, safeTarget } from "./gate";
 
 const bash = (command: string) => classify("bash", { command }).map(h => `${h.cls} ${h.action}`);
 
@@ -100,4 +100,9 @@ test("MCP 工具：直接调用和经 write xd:// 调用都认；读、调度台
 test("记日志前抹掉凭据", () => {
 	expect(redact("curl -H 'Authorization: Bearer xoxp-1234-abcd' https://slack.com/api/chat.postMessage")).not.toContain("xoxp-1234");
 	expect(redact("GH_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123 gh pr merge 1")).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123");
+	// 落盘的目标标识：去掉账号口令、查询串、锚点
+	expect(safeTarget("https://user:pw@dev.azure.com/org/p/_apis/x?api-version=7.1&token=abc#frag")).toBe("https://dev.azure.com/org/p/_apis/x");
+	expect(safeTarget("origin feat/x")).toBe("origin feat/x");
+	// 推送的目标不带重定向
+	expect(classify("bash", { command: "git push origin feat/x 2>&1 > /tmp/o.txt" })[0].target).toBe("origin feat/x");
 });

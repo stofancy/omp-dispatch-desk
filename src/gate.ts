@@ -47,7 +47,12 @@ function unwrap(simple: string): string[] {
 
 function gitPush(w: string[]): GateHit | undefined {
 	const i = w.indexOf("push");
-	const args = w.slice(i + 1);
+	// 重定向（2>&1、>/dev/null、> out.txt）不是参数
+	const args: string[] = [];
+	for (let j = i + 1; j < w.length; j++) {
+		if (/^(?:\d*|&)>>?$|^\d*<$/.test(w[j])) j++;
+		else if (!/^(?:\d*|&)>|^\d*</.test(w[j])) args.push(w[j]);
+	}
 	if (args.some(a => a === "--dry-run" || /^-[a-zA-Z]*n[a-zA-Z]*$/.test(a))) return undefined;
 	const pos = args.filter(a => !a.startsWith("-"));
 	const remote = pos[0] ?? "";
@@ -236,6 +241,14 @@ export const verdictOf = (h: GateHit): GateVerdict => (h.cls === "A" ? "block" :
 const SECRET = /\b(?:xox[abposr]-[\w-]+|gh[pousr]_\w{20,}|github_pat_\w+|eyJ[\w-]{20,}\.[\w-]+\.[\w-]+)|(?<=\b(?:Bearer|token|--token|Authorization:)\s*)[^\s'"]{12,}/gi;
 export const redact = (s: string) => s.replace(SECRET, "«redacted»");
 
+// 允许落盘的目标标识：去掉 URL 里的账号口令、查询串和锚点，抹掉 token，限长。命令、正文、查询串一律不落盘
+export const safeTarget = (t: string) =>
+	redact(t.replace(/(\b[a-z][\w+.-]*:\/\/)[^/@\s]*@/gi, "$1").replace(/[?#]\S*/g, ""))
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, 200);
+
+// 一行日志只有结构化字段；要看原命令，用 sid + call 去 omp 会话记录里查
 export interface GateRecord extends GateHit {
 	ts: string;
 	sid: string;
@@ -244,7 +257,7 @@ export interface GateRecord extends GateHit {
 	line?: string;
 	tool: string;
 	verdict: GateVerdict;
-	cmd: string;
+	call?: string; // 工具调用 id
 	parent?: string;
 }
 

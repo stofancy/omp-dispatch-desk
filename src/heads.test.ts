@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { completedTurn, handbackKind, recorderOf, headLabel, headLine, rowFor, tailTriggers, triggersOf, turnTasks } from "./heads";
+import { completedTurn, recorderOf, headLabel, headLine, rowFor, tailTriggers, triggersOf, turnTasks } from "./heads";
 import { foldEvents } from "./table";
 
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: "2026-11-19T01:00:00.000Z", sid: "s", kind, line, ...extra });
@@ -58,13 +58,6 @@ test("插件送进会话的消息在屏幕上各画成一行：谁在哪说了�
 	expect(rowFor(table, "dispatch-desk-handback", "[HELD HAND-BACK · from agent://Proj1 (task PROJ-1) · written 00:14] omp has not…\n做完：改好了")).toBe("📥 PROJ-1 写好了交回，omp 还压着没送，程序代送");
 	expect(rowFor(table, "dispatch-desk-stall", "[NO HAND-BACK · agent://Proj2 (task PROJ-2) has been running for 30 min without handing back] …")).toBe("⏱ PROJ-2 已经 30 分钟没交回，叫主会话去看一眼");
 	expect(rowFor(table, "something-else", "x")).toBeUndefined();
-});
-
-test("哪些话算一条值得叫醒主会话的交回：写明种类的算，进展和没写种类的不算", () => {
-	expect(handbackKind("待审查：复审提的两处都改好了")).toBeUndefined(); // 没有审查这一步了
-	expect(handbackKind("**要用户定**（第 3 项）：发不发")).toBe("要用户定");
-	expect(handbackKind("进展：还在跑")).toBeUndefined();
-	expect(handbackKind("我先去看看日志")).toBeUndefined();
 });
 
 test("分割线填到屏幕宽度，标头太长就截断", () => {

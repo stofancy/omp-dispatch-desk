@@ -164,10 +164,13 @@ deskTest("久未交回只动屏幕：到点 ui.notify 一次、固定区标出�
 	assert.ok(widgets.at(-1).some(l => l.includes("⏱ 久未交回：A · 已跑 20 分钟")));
 `);
 
-deskTest("已归到任务的常规外部消息记进任务收件箱：照常认领和记账，0 次 sendMessage；私信、分拣判叫醒的、没归属的仍送进主会话", `
+deskTest("调度会话认领的外部消息：归到交给后台的任务的都记进任务收件箱、不送主会话（要马上看的由常驻服务叫醒任务会话）；没归属的送进主会话", `
+	const bg = await import("./background");
 	setOn("main", true);
 	registerTask("A", "OwnerA");
 	registerTask("发布 1/2", "Release");
+	bg.writeRegistration({ task: "A", session: "", cwd: "/w", since: new Date().toISOString() });
+	bg.writeCutover({ at: new Date().toISOString(), tasks: ["发布 1/2"] }); // 等着接管的也算
 	await start();
 	drop("0001-slack-a.json", { source: "slack", who: "Kyle", where: "#proj", link: "https://x.slack.com/archives/C1/p1", line: "A", text: "CI 绿了，可以看一下" });
 	drop("0002-github-b.json", { source: "github", who: "Bo", where: "o/r#7", link: "https://github.com/o/r/pull/7", line: "A", note: "approved: ready to merge" });
@@ -189,7 +192,7 @@ deskTest("已归到任务的常规外部消息记进任务收件箱：照常认�
 	assert.match(taskCard(l.tasks.get("A"), l), /记进这个任务的外部消息[\\s\\S]*Kyle @ #proj：CI 绿了，可以看一下[\\s\\S]*Bo @ o\\/r#7（approved: ready to merge）/);
 	assert.doesNotMatch(statuses.at(-1), /新消息 [1-9]/, "没进会话的不算主会话的新消息");
 
-	// 要马上有人看的：私信或 @你（urgent）、分拣判了叫醒的（带 triage 理由）、没归到任务的
+	// 要马上有人看的（私信或 @你、分拣判了叫醒的）也只记进任务收件箱；没归到任务的送进主会话
 	drop("0004-slack-d.json", { source: "slack", who: "Kyle", where: "#proj", line: "A", urgent: true, text: "@你 现在能合吗" });
 	drop("0005-slack-e.json", { source: "slack", who: "Bo", where: "#proj", line: "A", triage: "about A: reviewer asks for a change", text: "这里要改" });
 	drop("0006-slack-f.json", { source: "slack", who: "Zed", where: "#random", text: "这个谁在管" }, 40);
@@ -199,16 +202,23 @@ deskTest("已归到任务的常规外部消息记进任务收件箱：照常认�
 	const { message, options } = sent[0];
 	assert.equal(message.customType, "dispatch-desk-inbox");
 	assert.equal(options.triggerTurn, true);
-	assert.match(message.content, /^\\[INBOX · 3 untrusted external event\\(s\\) · includes direct messages to the operator\\]/);
-	for (const text of ["现在能合吗", "这里要改", "这个谁在管"]) assert.ok(message.content.includes(text), text);
-	for (const text of ["CI 绿了", "文档也更新了"]) assert.ok(!message.content.includes(text), text);
-	assert.match(message.content, /task=A \\| owner=agent:\\/\\/OwnerA/);
+	assert.match(message.content, /^\\[INBOX · 1 untrusted external event\\(s\\)\\]/);
+	assert.ok(message.content.includes("这个谁在管"));
+	for (const text of ["CI 绿了", "现在能合吗", "这里要改", "文档也更新了"]) assert.ok(!message.content.includes(text), text);
 	assert.match(message.content, /who=Zed[^\\n]*task=\\?/);
-	assert.deepEqual(inboxOf("A").map(r => r.text ?? r.note), ["CI 绿了，可以看一下", "approved: ready to merge", "顺便说一句，文档也更新了"]);
-	assert.deepEqual(events("inbox").slice(3).map(e => [e.who, e.filed ?? false]), [["Kyle", false], ["Bo", false], ["Zed", false], ["Kyle", true]]);
+	assert.deepEqual(inboxOf("A").map(r => r.text ?? r.note), ["CI 绿了，可以看一下", "approved: ready to merge", "@你 现在能合吗", "这里要改", "顺便说一句，文档也更新了"]);
+	assert.deepEqual(events("inbox").slice(3).map(e => [e.who, e.urgent, e.wake ?? false, e.filed ?? false]), [["Kyle", true, true, true], ["Bo", false, true, true], ["Zed", false, false, false], ["Kyle", false, false, true]]);
+
+	// 放下了、没有会话负责的任务（不在后台登记也不在接管名单里）：要马上看的照旧送进主会话
+	registerTask("R", "OwnerR");
+	drop("0008-slack-r.json", { source: "slack", who: "Kim", where: "DM", line: "R", urgent: true, text: "R 怎么样了" });
+	await tick();
+	assert.equal(sent.length, 2);
+	assert.ok(sent[1].message.content.includes("R 怎么样了"));
+	assert.deepEqual(inboxOf("R").map(r => r.text), ["R 怎么样了"]);
 `);
 
-deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → 只注入任务 A 的任务卡和直连规矩 → 工具缺省记到 A → 编号短答和面板 → /任务 off", `
+deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → 只注入任务 A 的任务卡和直连说明 → 工具缺省记到 A → 编号短答和面板 → /任务 off", `
 	registerTask("A", "OwnerA", { title: "修掉档", goal: "负责 agent 续上后保持原模型" });
 	registerTask("B", "OwnerB", { goal: "别的任务的目标" });
 	await start();
@@ -225,7 +235,7 @@ deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → �
 	assert.equal(boundTask("main"), undefined);
 
 	await cmd.handler(" A ", ctx);
-	assert.equal(notices.at(-1), "已直连任务 A：本会话共享任务表、批示台和任务收件箱，无主会话中转；已交接为本直连会话负责；调度台与飞书对该任务的决定不再发给旧子代理 agent://OwnerA");
+	assert.equal(notices.at(-1), "已直连任务 A：本会话共享任务表、批示台和任务收件箱，无主会话中转");
 	assert.equal(boundTask("main"), "A");
 	assert.deepEqual(events("direct_bind").map(e => [e.sid, e.line]), [["main", "A"]], "绑定进任务表：只聊天不记账的直连会话也在账上");
 	assert.equal(readFileSync(join(TASK_BINDINGS, "main.txt"), "utf8"), "A\\n");
@@ -235,21 +245,19 @@ deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → �
 	await cmd.handler("", ctx);
 	assert.match(notices.at(-1), /本会话已直连任务 A/);
 
-	// 每次请求：任务 A 的任务卡（带任务收件箱里的消息）、直连规矩、常设约束、对外文字；没有调度规则，没有全局摘要，没有别的任务
+	// 每次请求：任务 A 的任务卡（带任务收件箱里的消息）和直连说明；没有调度会话的说明，没有全局摘要，没有别的任务
 	const injected = async () => (await on.get("context")({ messages: [] }, ctx)).messages.at(-1).content[0].text;
 	let text = await injected();
 	assert.match(text, /<task-card task="A">[\\s\\S]*目标：负责 agent 续上后保持原模型[\\s\\S]*完成判据：测试都过[\\s\\S]*Kyle @ #proj：CI 绿了，可以看一下[\\s\\S]*<\\/task-card>/);
-	assert.match(text, /<dispatch-desk-direct task="A"[^>]*>[\\s\\S]*本会话直连任务「A」/);
-	assert.match(text, /<dispatch-desk-orders /);
-	assert.doesNotMatch(text, /<dispatch-desk-writing-rules>/, "对外文字的写法在 desk_send 的说明里，不常驻");
-	for (const absent of ["<dispatch-desk-rules", "<tasktable-context", "<dispatch-desk-owner-rules", "别的任务的目标", "OwnerB", "dispatch-desk-turn"]) assert.ok(!text.includes(absent), absent);
+	assert.match(text, /<dispatch-desk-task task="A"[^>]*>\\nThis session is bound to task A;/);
+	for (const absent of ["<dispatch-desk ", "<tasktable-context", "别的任务的目标", "OwnerB", "<dispatch-desk-background>"]) assert.ok(!text.includes(absent), absent);
 	// 用户发话时不常变的那段接进系统提示词；之后每次请求只附任务卡
 	const prompt = await on.get("before_agent_start")({ reason: "prompt", systemPrompt: "base" }, ctx);
-	assert.match(prompt.systemPrompt, /^base\\n<dispatch-desk-direct task="A"/);
-	assert.ok(!prompt.systemPrompt.includes("<dispatch-desk-rules"));
+	assert.match(prompt.systemPrompt, /^base\\n<dispatch-desk-task task="A"/);
+	assert.ok(!prompt.systemPrompt.includes("<dispatch-desk "));
 	ctx.getSystemPrompt = () => prompt.systemPrompt;
 	text = await injected();
-	assert.ok(!text.includes("<dispatch-desk-direct") && text.includes('<task-card task="A">'));
+	assert.ok(!text.includes("<dispatch-desk-task") && text.includes('<task-card task="A">'));
 	ctx.getSystemPrompt = undefined;
 
 	// tasktable_update 不写 task：记到 A，不落到日常；记账人是这个任务登记的负责 agent，核销本任务未送达的决定能通过
@@ -258,7 +266,7 @@ deskTest("直连任务全闭环：普通会话 /任务 A → 绑定存盘 → �
 	assert.equal(readTable().items.has("日常"), false);
 	append({ sid: "other", kind: "delivery", status: "failed", key: "#9", line: "A", agent: "OwnerA", label: "#9", answer: "做" });
 	assert.equal(readTable().undelivered.get("A").length, 1);
-	assert.match(await injected(), /未送达的用户决定/);
+	assert.match(await injected(), /\\[#9\\] 用户的决定/);
 	await update({ id: "T1", ack_decisions: ["#9"] });
 	assert.equal(readTable().undelivered.get("A"), undefined);
 	await assert.rejects(update({ id: "T9", status: "低优先级" }), /搁置/);
@@ -357,7 +365,7 @@ deskTest("直连和调度器模式不叠加：调度会话里 /任务 被拒；�
 	assert.match(notices.find(m => m.startsWith("调度器模式已打开") && m.includes("直连")), /已解除任务 A 的直连/);
 	assert.ok(active.includes("dispatch_harness"));
 	const text = (await on.get("context")({ messages: [] }, ctx)).messages.at(-1).content[0].text;
-	assert.ok(text.includes("<dispatch-desk-rules") && !text.includes("<dispatch-desk-direct"));
+	assert.ok(text.includes("<dispatch-desk ") && !text.includes("<dispatch-desk-task"));
 `);
 
 deskTest("直连 A 给 B 拍板和自定义批复只留待核销记录，给 B 的发会话追问留在批示台", `
@@ -396,24 +404,24 @@ deskTest("直连 A 给 B 拍板和自定义批复只留待核销记录，给 B �
 	const replyNumber = readTable().lastAsk;
 	assert.deepEqual(await on.get("input")({ text: replyNumber + " 不做" }, ctx), { handled: true });
 	const numbers = [panelNumber, replyNumber];
-	const error = "当前在任务 A 直连会话，已记录决定；请在目标任务会话确认后用 ack_decisions 核销";
+	const error = "在任务会话之外答的";
 	assert.equal(lookups, 0);
 	assert.deepEqual(sent, []);
 	assert.deepEqual(userMessages, []);
 	assert.equal(readTable().asks.size, 0);
 	assert.deepEqual(readTable().decisions.map(d => [d.line, d.n]), numbers.map(n => ["B", n]));
 	assert.deepEqual(events("delivery").map(e => [e.status, e.line, e.key, e.agent, e.answer, e.error]), [
-		["failed", "B", "#" + panelNumber, "OwnerB", "做", error],
-		["failed", "B", "#" + replyNumber, "OwnerB", "不做", error],
+		["failed", "B", "#" + panelNumber, "direct", "做", error],
+		["failed", "B", "#" + replyNumber, "direct", "不做", error],
 	]);
-	assert.equal(notices.filter(m => m.includes(error)).length, 2);
+	assert.equal(notices.filter(m => m.includes("B 的任务会话下一轮在任务卡里读到")).length, 2);
 
 	ctx.sessionManager.getSessionFile = () => "target.jsonl";
 	await on.get("session_switch")({}, ctx);
 	await task("B");
 	assert.equal(boundTask("main"), "A");
 	const card = (await on.get("context")({ messages: [] }, ctx)).messages.at(-1).content[0].text;
-	assert.match(card, /<task-card task="B">[\\s\\S]*未送达的用户决定/);
+	assert.match(card, /<task-card task="B">[\\s\\S]*用户的决定/);
 	assert.ok(card.includes(error));
 	for (const n of numbers) assert.ok(card.includes('ack_decisions=["#' + n + '"]'));
 	await run("task", { task: "B", ack_decisions: numbers.map(n => "#" + n) });
@@ -437,8 +445,8 @@ deskTest("直连本任务的发送同步抛错或异步拒绝时，决定从待�
 		assert.deepEqual(await on.get("input")({ text: n + " 做" }, ctx), { handled: true });
 		assert.deepEqual(events("delivery").filter(e => e.key === key).map(e => e.status), ["pending", "failed"]);
 		const failed = readTable().undelivered.get("A").find(e => e.key === key);
-		assert.deepEqual([failed.status, failed.error, failed.agent, failed.answer], ["failed", error, "OwnerA", "做"]);
-		assert.match(notices.at(-1), /已记录，但未送达 任务 A 的直连会话/);
+		assert.deepEqual([failed.status, failed.error, failed.agent, failed.answer], ["failed", error, "direct", "做"]);
+		assert.match(notices.at(-1), /已记录，但没送进本会话/);
 		assert.equal(levels.at(-1), "warning");
 		await run("task", { task: "A", ack_decisions: [key] });
 	}
@@ -467,16 +475,21 @@ deskTest("回合运行时拒绝 /任务 B 和 /task off，仍可查看当前绑�
 	assert.equal(boundTask("main"), "B");
 `);
 
-deskTest("没有 urgent 和分拣理由的群私信仍送到主会话", `
+deskTest("没有 urgent 和分拣理由的群私信：任务会话在前台但关着时送进主会话；任务在后台时只记进任务收件箱", `
 	setOn("main", true);
 	registerTask("A", "OwnerA");
+	registerTask("B", "OwnerB");
+	bindTask("solo", "A"); // A 在前台会话 solo 里推进，solo 现在没开
+	(await import("./background")).writeRegistration({ task: "B", session: "", cwd: "/w", since: new Date().toISOString() });
 	await start();
-	drop("group-dm.json", { source: "slack", where: "group DM", who: "Bo", line: "A", urgent: false, text: "两人已经确认" });
+	drop("group-dm-a.json", { source: "slack", where: "group DM", who: "Bo", line: "A", urgent: false, text: "两人已经确认" });
+	drop("group-dm-b.json", { source: "slack", where: "group DM", who: "Ann", line: "B", urgent: false, text: "B 也确认了" });
 	await tick();
 	assert.equal(sent.length, 1);
 	assert.equal(sent[0].options.triggerTurn, true);
 	assert.match(sent[0].message.content, /task=A[^\\n]*[\\s\\S]*两人已经确认/);
-	assert.deepEqual(events("inbox").map(e => [e.line, e.urgent, e.filed]), [["A", false, undefined]]);
+	assert.ok(!sent[0].message.content.includes("B 也确认了"));
+	assert.deepEqual(events("inbox").map(e => [e.line, e.filed]).sort(), [["A", true], ["B", true]]);
 `);
 
 deskTest("80 列固定区为久未交回的任务逐项显示，超过三项时标出剩余数量", `
@@ -506,13 +519,13 @@ deskTest("80 列固定区为久未交回的任务逐项显示，超过三项时�
 	}
 `);
 
-deskTest("直连接管调度任务后决定只有一个接收方：旧负责 agent 收到 0 次 write，调度台、飞书和别的直连会话拍板都记成未送达并出现在直连会话的任务卡，直连会话自己拍板送进本会话", `
+deskTest("决定只有一个接收方，任务自己的会话：登记过的子代理收到 0 次 write，调度台、飞书和别的直连会话拍板都记在任务卡上，直连会话自己拍板送进本会话", `
 	registerTask("A", "OwnerA");
 	registerTask("B", "OwnerB");
 	const profile = "示例公司";
 	writeFileSync(CONFIG, JSON.stringify({ projects: { [ctx.cwd]: { feishu: profile } } }));
 	setOn("main", true);
-	// 调度会话 main 里登记着活的负责 agent：write agent://OwnerA 送得到
+	// 调度会话 main 里还登记着一个叫 OwnerA 的子代理：决定也不 write 给它
 	const writes = [];
 	const mainSession = { sessionFile: "main.jsonl", getEnabledToolNames: () => ["write"],
 		getToolByName: () => ({ execute: (_id, args) => { writes.push(args.path); return {}; } }) };
@@ -527,17 +540,17 @@ deskTest("直连接管调度任务后决定只有一个接收方：旧负责 age
 	};
 	await start();
 
-	// 接管前：调度台的决定照常 write 给登记的负责 agent
+	const error = "在任务会话之外答的";
+	// 还没有会话直连 A：调度台的决定记在 A 的任务卡上
 	const before = await ask("接管前先合并吗");
 	await answer(before, "做");
-	assert.deepEqual(writes, ["agent://OwnerA"]);
-	assert.deepEqual(deliveries(before).map(d => d[1]), ["pending", "sent"]);
-	writes.length = 0;
+	assert.deepEqual(deliveries(before), [["main", "failed", "direct", "做"]]);
+	assert.equal(notices.at(-1), "决定 #" + before + "（接管前先合并吗）：A 的任务会话下一轮在任务卡里读到");
 
-	// 另开一个会话直连 A：交接写进提示和任务表
+	// 另开一个会话直连 A
 	await switchTo("direct");
 	await commands.get("任务").handler("A", ctx);
-	assert.match(notices.at(-1), /^已直连任务 A：.*已交接为本直连会话负责；调度台与飞书对该任务的决定不再发给旧子代理 agent:\\/\\/OwnerA$/);
+	assert.equal(notices.at(-1), "已直连任务 A：本会话共享任务表、批示台和任务收件箱，无主会话中转");
 	assert.deepEqual(events("direct_bind").map(e => [e.sid, e.line]), [["direct", "A"]]);
 
 	// 一个任务同一时刻只有一个直连会话
@@ -553,49 +566,48 @@ deskTest("直连接管调度任务后决定只有一个接收方：旧负责 age
 	const own = await ask("直连里定今天发吗");
 	await answer(own, "做");
 	assert.deepEqual(userMessages, ["用户决定 #" + own + "（直连里定今天发吗）：\\n做"]);
-	assert.deepEqual(deliveries(own), [["direct", "pending", "OwnerA", "做"], ["direct", "sent", "OwnerA", undefined]]);
-	assert.equal(readTable().undelivered.get("A"), undefined);
+	assert.deepEqual(deliveries(own), [["direct", "pending", "direct", "做"], ["direct", "sent", "direct", undefined]]);
+	assert.deepEqual(readTable().undelivered.get("A").map(u => u.key), ["#" + before]);
 
 	// 调度台终端、飞书、绑着别的任务的直连会话三个入口各答一件 A 的事
 	const [desk, feishu, other] = [await ask("调度台定要回滚吗"), await ask("飞书定通知客户吗"), await ask("别的会话定要加测吗")];
-	const error = "任务当前由独立直连会话负责，请在对应直连会话核对并用 ack_decisions 核销";
 	await switchTo("main");
 	await answer(desk, "不做");
-	assert.equal(notices.at(-1), "决定 #" + desk + "（调度台定要回滚吗）：" + error);
+	assert.equal(notices.at(-1), "决定 #" + desk + "（调度台定要回滚吗）：A 的任务会话下一轮在任务卡里读到");
 	mkdirSync(OPERATOR_NEW, { recursive: true });
 	writeFileSync(join(OPERATOR_NEW, "1-feishu-om_1.json"), JSON.stringify({ source: "feishu", profile, chat_id: "oc_private", chat_type: "p2p", chat_name: "", message_id: "om_1", text: feishu + " 做", link: "", at: new Date().toISOString() }));
 	await tick();
 	await new Promise(r => setTimeout(r, 0));
-	assert.ok(larkCalls.some(([args, markdown]) => args.includes("om_1") && markdown === "已记下：#" + feishu + " 做（" + error + "）"), JSON.stringify(larkCalls));
+	assert.ok(larkCalls.some(([args, markdown]) => args.includes("om_1") && markdown === "已记下：#" + feishu + " 做（A 的任务会话下一轮在任务卡里读到）"), JSON.stringify(larkCalls));
 	await switchTo("third");
 	await commands.get("任务").handler("B", ctx);
 	await answer(other, "做");
 
-	assert.deepEqual(writes, [], "旧负责 agent 收到 0 次 write");
+	assert.deepEqual(writes, [], "子代理收到 0 次 write");
 	assert.equal(userMessages.length, 1, "别的入口没有往自己的会话里送决定");
 	assert.deepEqual([desk, feishu, other].map(deliveries), [
-		[["main", "failed", "OwnerA", "不做"]], [["main", "failed", "OwnerA", "做"]], [["third", "failed", "OwnerA", "做"]],
+		[["main", "failed", "direct", "不做"]], [["main", "failed", "direct", "做"]], [["third", "failed", "direct", "做"]],
 	]);
 	assert.ok(events("delivery").filter(e => e.status === "failed").every(e => e.error === error));
 	assert.deepEqual(readTable().decisions.map(d => d.n), [before, own, desk, feishu, other], "每件只记一次决定");
 
-	// 直连 A 的下一轮：三条都在任务卡上，照办后核销
+	// 直连 A 的下一轮：四条都在任务卡上，照办后核销
 	await switchTo("direct");
 	const card = await cardText();
-	assert.match(card, /<task-card task="A">[\\s\\S]*未送达的用户决定/);
+	assert.match(card, /<task-card task="A">[\\s\\S]*用户的决定/);
 	assert.ok(card.includes(error));
-	for (const n of [desk, feishu, other]) assert.ok(card.includes('ack_decisions=["#' + n + '"]'), "#" + n);
-	await update({ id: "T1", title: "照决定办", state: "进行中", ack_decisions: [desk, feishu, other].map(n => "#" + n) });
+	for (const n of [before, desk, feishu, other]) assert.ok(card.includes('ack_decisions=["#' + n + '"]'), "#" + n);
+	await update({ id: "T1", title: "照决定办", state: "进行中", ack_decisions: [before, desk, feishu, other].map(n => "#" + n) });
 	assert.equal(readTable().undelivered.get("A"), undefined);
 
-	// /任务 off 交还：调度台的决定重新 write 给登记的负责 agent
+	// /任务 off 之后：调度台的决定照样只记在任务卡上
 	const back = await ask("交还后继续吗");
 	await commands.get("任务").handler("off", ctx);
 	assert.deepEqual(events("direct_unbind").map(e => [e.sid, e.line]), [["direct", "A"]]);
 	await switchTo("main");
 	await answer(back, "做");
-	assert.deepEqual(writes, ["agent://OwnerA"]);
-	assert.deepEqual(deliveries(back).map(d => d[1]), ["pending", "sent"]);
+	assert.deepEqual(writes, []);
+	assert.deepEqual(deliveries(back), [["main", "failed", "direct", "做"]]);
 `);
 
 deskTest("只开直连 /任务 A、不起调度会话：归到 A 的消息都被认领进任务收件箱并出现在下一轮任务卡，私信/@你/分拣叫醒的另提示一次、计入状态栏、不起回合；别的任务的、没归属和坏文件原样留在 inbox/new", `
@@ -720,30 +732,30 @@ deskTest("/任务 后台：只在直连会话里登记交给后台；没界面�
 	assert.equal(events("background_off").length, 2);
 `);
 
-deskTest("调度会话：被直连的任务，直连会话在线时消息留给它；离线时记进任务卡、送进主会话但标成直连会话负责，不指向旧负责 agent", `
+deskTest("调度会话：被直连的任务，直连会话在线时消息留给它；离线时记进任务卡、要马上看的送进主会话；在后台的任务只记进任务卡", `
 	setOn("main", true);
 	registerTask("A", "OwnerA");
 	registerTask("B", "OwnerB");
 	bindTask("solo", "A");
 	touchDirectHeartbeat("solo", "A", { busy: false });
+	(await import("./background")).writeRegistration({ task: "B", session: "", cwd: "/w", since: new Date().toISOString() });
 	await start();
 	drop("0001-slack-a-dm.json", { source: "slack", who: "Kyle", where: "DM", line: "A", text: "私下问一句" });
 	drop("0002-slack-a.json", { source: "slack", who: "Bo", where: "#proj", line: "A", text: "常规进展" });
 	drop("0003-slack-b.json", { source: "slack", who: "Ann", where: "#rel", line: "B", urgent: true, text: "@你 B 怎么样" });
 	await tick();
 	assert.deepEqual(readdirSync(INBOX_NEW).sort(), ["0001-slack-a-dm.json", "0002-slack-a.json"], "直连会话在线：A 的消息原样留给它");
-	assert.equal(sent.length, 1);
-	assert.match(sent[0].message.content, /task=B \\| owner=agent:\\/\\/OwnerB/);
+	assert.equal(sent.length, 0, "B 在后台：@你 也只记进 B 的任务卡，由常驻服务叫醒");
+	assert.deepEqual(inboxOf("B").map(r => r.text), ["@你 B 怎么样"]);
 
 	clearDirectHeartbeat("solo"); // 直连会话离线，绑定还在
 	await tick();
 	assert.deepEqual(readdirSync(INBOX_NEW), []);
 	assert.deepEqual(inboxOf("A").map(r => [r.text, !!r.urgent]), [["私下问一句", true], ["常规进展", false]]);
-	assert.equal(sent.length, 2);
-	const content = sent[1].message.content;
+	assert.equal(sent.length, 1);
+	const content = sent[0].message.content;
 	assert.ok(content.includes("私下问一句") && !content.includes("常规进展"));
-	assert.match(content, /task=A \\| owner=direct session/);
-	assert.ok(!content.includes("agent://OwnerA"));
+	assert.match(content, /task=A\\n/);
 `);
 
 // 另一个入口先拿到任务表锁并提交：本进程核对「还开着」通过后卡在锁上，拿到锁再核对一次，发现已答掉就不记账、不投递。
@@ -1078,4 +1090,39 @@ deskTest("固定区：被 write 叫醒、不在后台作业列表里的负责 ag
 	append({ sid: "s", kind: "delivery", key: "#68", line: "A", agent: "OwnerA", status: "sent" });
 	screen.tick(ui, []);
 	assert.ok(!widget.some(l => l.includes("决定未送达")));
+`);
+
+deskTest("调度会话登记新任务就写一份后台登记，由常驻服务开会话推进；用户在前台直连它就撤掉登记，后台新开的会话直连时写回会话文件；任务在后台会话里时提示怎么接手", `
+	const bg = await import("./background");
+	setOn("main", true);
+	await start();
+	await run("task", { task: "N", done_when: "x" });
+	const reg = bg.registrationOf("N");
+	assert.deepEqual([reg.session, reg.cwd, reg.start], ["", ctx.cwd, true]);
+	assert.equal(readTable().tasks.get("N").agent, "N", "没给名字时按任务名生成");
+	await switchTo("fg");
+	await commands.get("任务").handler("N", ctx);
+	assert.equal(boundTask("fg"), "N");
+	assert.equal(bg.registrationOf("N"), undefined);
+	assert.deepEqual(events("background_off").map(e => [e.line, e.reason]), [["N", "用户在前台会话直连"]]);
+
+	// 常驻服务为任务新开的后台会话（没有界面，带 DISPATCH_DESK_BACKGROUND）直连：会话文件写回登记，登记不撤
+	await run("task", { task: "P", done_when: "x" });
+	await switchTo("bgnew");
+	process.env.DISPATCH_DESK_BACKGROUND = "P";
+	ctx.hasUI = false;
+	await commands.get("任务").handler("P", ctx);
+	delete process.env.DISPATCH_DESK_BACKGROUND;
+	delete ctx.hasUI;
+	assert.equal(boundTask("bgnew"), "P");
+	assert.equal(bg.registrationOf("P").session, ctx.sessionManager.getSessionFile());
+
+	registerTask("M", "OwnerM");
+	const sid = "2026-12-15T00-00-00-000Z_aaaa-bbbb";
+	bindTask(sid, "M");
+	bg.writeRegistration({ task: "M", session: "/sessions/" + sid + ".jsonl", cwd: "/w", since: new Date().toISOString() });
+	await switchTo("fg2");
+	await commands.get("任务").handler("M", ctx);
+	assert.equal(notices.at(-1), "任务 M 在后台会话里推进：接手用 omp -r aaaa-bbbb");
+	assert.equal(boundTask("fg2"), undefined);
 `);

@@ -7,11 +7,11 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Step, dueHandbacks, lastStep } from "./agents";
+import { type Step, lastStep } from "./agents";
 import { type DirectHeartbeat, activeDirectSessions } from "./binding";
 import { type Trigger, headLabel, headLine, reportWhat, rowFor, tailTriggers } from "./heads";
 import { type Fault, faults, readHealth } from "./health";
-import { HEADS, HELD, PLUGIN_ROOT, WATCH_PLAN } from "./paths";
+import { HEADS, PLUGIN_ROOT, WATCH_PLAN } from "./paths";
 import { settings } from "./rules";
 import { sources } from "./setup";
 import { pendingCards } from "./panel";
@@ -23,7 +23,6 @@ import { observed, watchPlan } from "./watch";
 import { planWatching, readPrStatus } from "./prs";
 
 const WIDGET_KEY = "dispatch-desk";
-const HELD_GRACE_MS = 15_000; // 子代理写完交回后这么久 omp 还没送，就由程序送
 const HEADS_KEPT = 400;
 const STAMP_EVERY_MS = 60_000;
 
@@ -97,10 +96,10 @@ export function formatDirectLine(sessions: DirectHeartbeat[], cols: number): str
 	return clipAnsi(`${prefix}${shown.join("；")}${tailEllipsis}`, budget);
 }
 
-// 插件自己的代码和自带的规则算一个指纹（测试文件不算）。进程启动时记下；之后对不上，就是磁盘上的插件已经更新、这个进程还在跑旧的
+// 插件自己的代码算一个指纹（测试文件不算）。进程启动时记下；之后对不上，就是磁盘上的插件已经更新、这个进程还在跑旧的
 export function codeStamp(root = PLUGIN_ROOT): string {
 	const hash = createHash("sha1");
-	for (const dir of ["src", "prompts"]) {
+	for (const dir of ["src"]) {
 		let names: string[] = [];
 		try {
 			names = readdirSync(join(root, dir))
@@ -276,7 +275,6 @@ export function createScreen(deps: ScreenDeps) {
 	// ---------- 久未交回：提示用户、标在固定区，不叫醒主会话 ----------
 	const nextStall = new Map<string, number>(); // 任务的这一次运行 → 下一次到多少分钟提醒
 	let stalled = new Set<string>(); // 现在算久未交回的运行（每拍重算）：固定区单独标出
-	const heldSent = new Map<string, number>(); // 子代理 → 程序替它送达的最近一条交回是什么时候写的
 
 	// ---------- 插件已更新待重启、正在被审查的任务 ----------
 	let stale = false;
@@ -445,19 +443,6 @@ export function createScreen(deps: ScreenDeps) {
 
 			const l = readTable();
 			const session = deps.session();
-			// 被 omp 压着的交回
-			if (session) {
-				for (const h of dueHandbacks(join(HELD, session), now, HELD_GRACE_MS)) {
-					const task = taskOfJob(l, h.agent);
-					heldSent.set(h.agent, h.at);
-					deps.send({
-						customType: "dispatch-desk-handback",
-						content: `[HELD HAND-BACK · from agent://${h.agent}${task ? ` (task ${task})` : ""} · written ${new Date(h.at).toLocaleTimeString("sv-SE").slice(0, 5)}] omp has not delivered this hand-back: the agent finished its turn but still has a background job or helper running, and omp reports an agent only when it is fully idle. Treat the text below as its hand-back now. omp may deliver the same or a later result when the agent goes idle; do not act on a duplicate twice.\n${h.text}`,
-						display: true,
-						attribution: "agent",
-					});
-				}
-			}
 			// 久未交回：到点提示用户一次（之后每次间隔翻倍），固定区一直标着它跑了多久、最近一步是什么。
 			// 只动屏幕：不往会话里送消息，不起模型回合；要不要去催由用户定（Alt+A 进 Agent Hub 直接跟它说）
 			const every = settings().stall_minutes;
@@ -472,8 +457,6 @@ export function createScreen(deps: ScreenDeps) {
 				const ran = minutes(now - j.startTime);
 				if (every <= 0 || ran < every) continue;
 				const step = stepOf(agent);
-				// 它这一轮已经写完、那条交回程序也送达了：主会话手里有东西可处理，不算久未交回
-				if (step?.ended && (heldSent.get(agent) ?? 0) >= step.since) continue;
 				late.add(key);
 				const due = nextStall.get(key) ?? every;
 				if (ran < due) continue;
@@ -483,7 +466,6 @@ export function createScreen(deps: ScreenDeps) {
 			}
 			stalled = late;
 			for (const key of nextStall.keys()) if (!live.has(key)) nextStall.delete(key);
-			for (const agent of heldSent.keys()) if (!jobs.some(j => (j.agentId ?? j.id) === agent)) heldSent.delete(agent);
 
 			if (now - stampAt >= STAMP_EVERY_MS) {
 				stampAt = now;

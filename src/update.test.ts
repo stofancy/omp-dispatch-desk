@@ -99,22 +99,6 @@ toolTest("tasktable_task 保留换名后的曾用名，原任务可以切回", `
 	assert.deepEqual(readTable().tasks.get("A").usedAgents, ["ProjA", "ProjA-2"]);
 `);
 
-toolTest("负责 agent 交回时停止写入 unrecorded，等待后台任务的交回仍可补送", `
-	const { readFileSync } = await import("node:fs");
-	const { join } = await import("node:path");
-	const { dueHandbacks } = await import("./agents");
-	const { HELD } = await import("./paths");
-	const { EVENTS } = await import("./table");
-	await create();
-	const sub = { ...ctx, agent: { kind: "sub", id: "A" }, sessionManager: { getSessionFile: () => "main/A.jsonl" } };
-	const text = "做完，核对结果已交回";
-	await on.get("agent_start")({}, sub);
-	await on.get("agent_end")({ awaitingAsyncWork: true, messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] }] }, sub);
-	const events = readFileSync(EVENTS, "utf8").trim().split("\\n").map(line => JSON.parse(line));
-	assert.ok(!events.some(e => e.kind === "unrecorded"));
-	assert.deepEqual(dueHandbacks(join(HELD, "main"), Date.now(), 0).map(e => e.text), [text]);
-`);
-
 toolTest("任务完成缺正式产出被拒，同次登记产出能通过，关闭后也能补登记", `
 	await create();
 	append({ sid: "main", kind: "review", line: "A", verdict: "pass" });
@@ -328,16 +312,6 @@ toolTest("外部 worker 需显式启用；只用 OMP 原生登记并返回实际
 	await assert.rejects(call(), /dispatcher mode is off/);
 `);
 
-toolTest("新派活需交付物和验收条件；既有任务的短消息直接转交", `
-	await create("A");
-	const call = (toolName, input) => on.get("tool_call")({ toolName, input }, ctx);
-	const r = await call("task", { context: "交付物：报告", tasks: [{ name: "A", task: "做" }] });
-	assert.equal(r.block, true);
-	assert.match(r.reason, /验收条件/);
-	assert.equal(await call("task", { context: "交付物：报告\\n验收条件：测试都过", tasks: [{ name: "A", task: "做" }] }), undefined);
-	assert.equal(await call("write", { path: "agent://A", content: "现在开始" }), undefined);
-	assert.equal(await call("task", { tasks: [{ name: "Other", task: "去看看" }] }), undefined);
-`);
 toolTest("模型转述的「放行」不算：tasktable_ask decide 拒记、卡片留着；用户本人的编号短答才放行", `
 	const { writeFileSync } = await import("node:fs");
 	const file = process.env.DISPATCH_DESK_HOME + "/draft.md";
@@ -362,52 +336,32 @@ toolTest("模型转述的「放行」不算：tasktable_ask decide 拒记、卡�
 	assert.equal(l.releases.get(m).hash, l.sends.get(m).send.hash);
 `);
 
-toolTest("编号决定走原生定向投递，问题关闭后重复输入不会再投一次", `
+toolTest("调度会话里答的编号决定记给任务会话（任务卡里读到），问题关闭后重复输入不会再记一次", `
 	await create();
 	await open({});
-	const sends = [];
-	const live = {
-		sessionFile: "main.jsonl",
-		getEnabledToolNames: () => ["write"],
-		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
-	};
-	install({
-		zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool() {}, getSessionName: () => "调度",
-		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/A.jsonl" } }) } },
-	});
-	await on.get("session_start")({}, ctx);
 	const n = [...readTable().asks.keys()][0];
 	assert.deepEqual(await on.get("input")({ text: n + " 做" }, ctx), { handled: true });
 	await on.get("input")({ text: n + " 做" }, ctx);
 	assert.equal(readTable().asks.size, 0);
-	assert.deepEqual(sends, [{ path: "agent://A", content: "用户决定 #" + n + "（今天上线吗）：\\n做" }]);
+	const list = readTable().undelivered.get("A") ?? [];
+	assert.deepEqual(list.map(u => [u.key, u.answer]), [["#" + n, "做"]]);
 `);
 
-toolTest("MCP 通道的发件放行：卡上写明交给负责人代发；送给负责人的是放行时核对过的正文，之后改冻结副本不影响", `
+toolTest("MCP 通道的发件放行：卡上写明交给任务会话用 MCP 代发；记给任务会话的是放行时核对过的正文，之后改冻结副本不影响", `
 	const { writeFileSync } = await import("node:fs");
+	const { taskCard } = await import("./views");
 	const draft = process.env.DISPATCH_DESK_HOME + "/draft.md";
 	writeFileSync(draft, "已复现，补丁在路上");
 	await create();
 	await send({ task: "A", file: draft, to: "DEMO-7", purpose: "回复工单" });
 	const n = readTable().lastAsk;
-	assert.equal(readTable().asks.get(n).options[0].consequence, "交给负责人用 MCP 按这一版代发");
-	const sends = [];
-	const live = {
-		sessionFile: "main.jsonl",
-		getEnabledToolNames: () => ["write"],
-		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
-	};
-	install({
-		zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool() {}, getSessionName: () => "调度",
-		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/A.jsonl" } }) } },
-	});
-	await on.get("session_start")({}, ctx);
+	assert.equal(readTable().asks.get(n).options[0].consequence, "交给任务会话用 MCP 按这一版代发");
 	await on.get("input")({ text: n + " 放行" }, ctx);
 	writeFileSync(process.env.DISPATCH_DESK_HOME + "/" + readTable().sends.get(n).send.path, "被改过的正文");
-	assert.equal(sends.length, 1);
-	assert.equal(sends[0].path, "agent://A");
-	assert.match(sends[0].content, /<released-body>\\n已复现，补丁在路上\\n<\\/released-body>/);
-	assert.doesNotMatch(sends[0].content, /被改过的正文/);
+	const l = readTable();
+	const card = taskCard(l.tasks.get("A"), l);
+	assert.match(card, /<released-body>\\n已复现，补丁在路上\\n<\\/released-body>/);
+	assert.doesNotMatch(card, /被改过的正文/);
 `);
 
 toolTest("终端纯编号短答不开主会话轮：不认领收件箱，消息留给下一轮", `
@@ -422,7 +376,7 @@ toolTest("终端纯编号短答不开主会话轮：不认领收件箱，消息�
 	assert.deepEqual(readdirSync(INBOX_NEW), ["0001-slack-a.json"]);
 `);
 
-toolTest("决定送不到负责人：记 delivery(failed)，视图与主会话/负责人任务卡均可见，无关事项更新不误清，显式 ack_decisions 按条消除；已关闭任务的提问照样投给负责人", `
+toolTest("调度会话里答的决定：视图与任务卡均可见，无关事项更新不误清，显式 ack_decisions 按条消除；已关闭任务的提问照样记给它", `
 	const { readFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { VIEWS, taskCard } = await import("./views");
@@ -430,51 +384,18 @@ toolTest("决定送不到负责人：记 delivery(failed)，视图与主会话/�
 	await open({});
 	const n = [...readTable().asks.keys()][0];
 	append({ sid: "s", kind: "task", line: "A", status: "完成" }); // 直接记账绕过关单校验：模拟任务已关、提问还开着
-	await on.get("input")({ text: n + " 做" }, ctx); // 测试宿主没有 AgentRegistry：送不到
+	await on.get("input")({ text: n + " 做" }, ctx);
 	const l = readTable();
 	assert.equal(l.undelivered.get("A")?.length, 1);
-	assert.match(taskCard(l.tasks.get("A"), l, "owner"), /未送达的用户决定.*今天上线吗.*：做/);
-	assert.match(taskCard(l.tasks.get("A"), l, "main"), /未送达的用户决定.*今天上线吗.*：做/);
+	assert.match(taskCard(l.tasks.get("A"), l, "owner"), /用户的决定.*今天上线吗.*：做/);
+	assert.match(taskCard(l.tasks.get("A"), l, "main"), /用户的决定.*今天上线吗.*：做/);
 	assert.match(readFileSync(join(VIEWS, "A.md"), "utf8"), /未送达或待核对的用户决定[\\s\\S]*今天上线吗.*：做/);
 	assert.match(readFileSync(join(VIEWS, "总览.md"), "utf8"), /未送达或待核对的用户决定[\\s\\S]*今天上线吗.*：做/);
-	// 负责人更新无关事项不清空未送达决定
+	// 更新无关事项不清空未核销的决定
 	await update({ task: "A", id: "T1", title: "无关进展", state: "进行中" });
 	assert.equal(readTable().undelivered.get("A")?.length, 1);
 	// 显式传 ack_decisions 后才消除该条
 	await task({ task: "A", ack_decisions: ["#" + n] });
-	assert.equal(readTable().undelivered.get("A"), undefined);
-`);
-
-toolTest("异步投递挂起期间：ask_close 与 delivery(pending) 已同步落盘，重启可见待核对；回执返回后写 sent 自动清除", `
-	const { readFileSync } = await import("node:fs");
-	const { join } = await import("node:path");
-	const { VIEWS, snapshot } = await import("./views");
-	await create();
-	await open({});
-	let release;
-	const inFlight = new Promise(r => { release = r; });
-	const live = {
-		sessionFile: "main.jsonl",
-		getEnabledToolNames: () => ["write"],
-		getToolByName: () => ({ execute: async () => inFlight }),
-	};
-	install({
-		zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool() {}, getSessionName: () => "调度",
-		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/A.jsonl" } }) } },
-	});
-	await on.get("session_start")({}, ctx);
-	const n = [...readTable().asks.keys()][0];
-	const pendingPromise = on.get("input")({ text: n + " 做" }, ctx);
-	// write.execute 尚未返回（模拟进程此时退出/崩溃）：账本已有 ask_close 和 delivery(pending)
-	const mid = readTable();
-	assert.equal(mid.asks.size, 0);
-	assert.equal(mid.undelivered.get("A")?.length, 1);
-	assert.equal(mid.undelivered.get("A")[0].status, "pending");
-	assert.match(readFileSync(join(VIEWS, "A.md"), "utf8"), /送达结果待核对的用户决定/);
-	assert.match(snapshot([], mid), /delivery status unknown/);
-	// 回执正常返回后写入 sent，pending 清除
-	release({});
-	await pendingPromise;
 	assert.equal(readTable().undelivered.get("A"), undefined);
 `);
 
@@ -616,7 +537,7 @@ toolTest("面板端到端：汇报文件未改、仅将提问从 A 迁移到 B �
 	assert.equal(notices.filter(m => m.includes("刚改挂或变更过")).length, 2, "pick 与 text 均触发改挂刷新提示");
 `);
 
-toolTest("面板端到端：同一无编号事项先投递失败、再更新并拍板成功，第一条失败记录保留且可按独立 decision_id 单独核销", `
+toolTest("面板端到端：同一无编号事项拍板两次，两条决定各有独立 decision_id，都记给任务会话、可按条核销", `
 	const { writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	Bun.plugin({
@@ -636,23 +557,9 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 			}));
 		},
 	});
-	let failNext = true;
-	const sends = [];
-	const live = {
-		sessionFile: "main.jsonl",
-		getEnabledToolNames: () => ["write"],
-		getToolByName: () => ({
-			execute: async (_id, p) => {
-				if (failNext) return { isError: true, content: [{ type: "text", text: "owner busy" }] };
-				sends.push(p);
-				return {};
-			},
-		}),
-	};
 	const hostCommands = new Map();
 	install({
 		zod, on: (e, f) => on.set(e, f), registerCommand: (n, c) => hostCommands.set(n, c), registerTool: t => tools.set(t.name, t), getSessionName: () => "调度",
-		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/" + id + ".jsonl" } }) } },
 	});
 	await on.get("session_start")({}, ctx);
 	await create("A");
@@ -668,7 +575,7 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 			return { t: "done" };
 		},
 	};
-	// 第 1 次拍板：投递失败
+	// 第 1 次拍板
 	await hostCommands.get("待定").handler("", ctx);
 	const afterFirst = readTable();
 	assert.equal(afterFirst.decisions.length, 1);
@@ -678,11 +585,10 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 	assert.equal(afterFirst.undelivered.get("A")[0].key, firstId);
 	assert.equal(afterFirst.undelivered.get("A")[0].label, "A/T2");
 
-	// 负责人更新同一事项 T2（新一轮「等你」），第 2 次拍板投递成功
+	// 同一事项 T2 更新成新一轮「等你」，第 2 次拍板
 	await new Promise(r => setTimeout(r, 5));
 	writeFileSync(report, "要你做：第二轮发版审批\\n在哪：发版控制台\\n不做会怎样：发不了版\\n\\n第二轮正文\\n");
 	await update({ task: "A", id: "T2", title: "发版审批", state: "等你", report });
-	failNext = false;
 	ctx.ui = {
 		notify() {},
 		async custom(factory) {
@@ -696,14 +602,10 @@ toolTest("面板端到端：同一无编号事项先投递失败、再更新并�
 	assert.equal(afterSecond.decisions.length, 2);
 	const secondId = afterSecond.decisions[1].decision_id;
 	assert.notEqual(secondId, firstId, "两次无编号决定拥有各自独立的 decision_id");
-	assert.deepEqual(sends, [{ path: "agent://A", content: "用户决定 A/T2：\\n已完成" }]);
-	// 第 1 条失败记录仍保留，未被第 2 条的 pending/sent 覆盖或清除
-	assert.equal(afterSecond.undelivered.get("A")?.length, 1);
-	assert.equal(afterSecond.undelivered.get("A")[0].key, firstId);
-	assert.equal(afterSecond.undelivered.get("A")[0].answer, "已完成");
+	assert.deepEqual((afterSecond.undelivered.get("A") ?? []).map(u => [u.key, u.answer]), [[firstId, "已完成"], [secondId, "已完成"]]);
 	// 单独核销第 1 条
 	await task({ task: "A", ack_decisions: [firstId] });
-	assert.equal(readTable().undelivered.get("A"), undefined);
+	assert.deepEqual((readTable().undelivered.get("A") ?? []).map(u => u.key), [secondId]);
 `);
 
 test("汇报投递中途异常退出后重启：已送出的第 1 条不重送，未送出的第 2 条重启后正常补送", () => {
@@ -824,15 +726,10 @@ toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台�
 			}));
 		},
 	});
-	const sends = [];
+	const lastNote = () => readTable().undelivered.get("A")?.at(-1) ?? {};
 	const userMessages = [];
 	const notices = [];
 	let nextSendUserError = null;
-	const live = {
-		sessionFile: "main.jsonl",
-		getEnabledToolNames: () => ["write"],
-		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
-	};
 	const hostCommands = new Map();
 	install({
 		zod,
@@ -848,7 +745,6 @@ toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台�
 			}
 			userMessages.push({ msg, opts });
 		},
-		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/" + id + ".jsonl" } }) } },
 	});
 	await on.get("session_start")({}, ctx);
 	await create("A");
@@ -902,7 +798,7 @@ toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台�
 	assert.equal(readTable().asks.has(askN), false, "自由文本自定义批复立刻关闭提问");
 	assert.equal(pendingList(readTable()).length, 0, "批示台已清空");
 	assert.equal(userMessages.length, 1, "自定义批复不往主会话发多余消息");
-	assert.deepEqual(sends.at(-1), { path: "agent://A", content: "用户决定 #" + askN + "（是否切灰度）：\\n先切 10% 灰度，明早再全量" });
+	assert.deepEqual([lastNote().label, lastNote().answer], ["#" + askN + "（是否切灰度）", "先切 10% 灰度，明早再全量"]);
 	assert.equal(readTable().decisions.at(-1).text, "是否切灰度 → 先切 10% 灰度，明早再全量");
 
 	// 3) 无编号事项：选 (E)自定义批复 输入自由文本 -> 立刻落账并移出批示台
@@ -923,7 +819,7 @@ toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台�
 	await hostCommands.get("批示").handler("", ctx);
 	assert.equal(pendingList(readTable()).length, 0, "无编号事项自定义批复后立刻移出批示台");
 	assert.equal(readTable().decisions.at(-1).text, "手动核对日志 → 已核对完毕并附到工单");
-	assert.equal(sends.at(-1).content, "用户决定 A/T5：\\n已核对完毕并附到工单");
+	assert.deepEqual([lastNote().label, lastNote().answer], ["A/T5", "已核对完毕并附到工单"]);
 
 	// 4) 发件箱待放行项（含 class）：(E)退回修改固定为退回重拟，输入普通意见、「放行」「发」「整类放行」均绝不写 release_hash 或 release_class；面板明确选「放行」才放行
 	for (const [idx, reply] of ["把时间改成明早 10 点再重提", "放行", "发", "整类放行"].entries()) {
@@ -948,7 +844,7 @@ toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台�
 		assert.equal(afterSend.releases.has(sendN), false, "(E)退回修改输入「" + reply + "」绝不记 release_hash");
 		assert.equal(afterSend.classReleases.size, 0, "(E)退回修改输入「" + reply + "」绝不记 release_class");
 		assert.ok(notices.slice(beforeNotice).some(n => n.m.includes("未放行")), "退回修改明确提示未放行：" + reply);
-		assert.ok(sends.at(-1).content.includes(reply));
+		assert.ok(String(lastNote().answer).includes(reply));
 	}
 
 	// 明确走面板 (1)放行 选项：照常记录 release_hash
@@ -966,29 +862,6 @@ toolTest("批示台端到端：(E)自定义批复直接落账并移出批示台�
 	await hostCommands.get("批示").handler("", ctx);
 	assert.equal(readTable().releases.has(okN), true, "面板明确选放行照常写 release_hash");
 	assert.equal(readTable().classReleases.size, 0, "单次放行不扩大为整类放行");
-`);
-
-toolTest("负责 agent 有作业但会话没打开：omp 回执「not started yet」只是进了内存队列，决定保持待核对，不记已送达", `
-	await create();
-	await open({});
-	const notes = [];
-	ctx.ui = { notify: (m, level) => notes.push([m, level]) };
-	const live = {
-		sessionFile: "main.jsonl",
-		getEnabledToolNames: () => ["write"],
-		getToolByName: () => ({ execute: async () => ({ content: [{ type: "text", text: "Queued for A (not started yet; delivered when it starts)." }] }) }),
-	};
-	install({
-		zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool() {}, getSessionName: () => "调度",
-		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/A.jsonl" } }) } },
-	});
-	await on.get("session_start")({}, ctx);
-	const n = [...readTable().asks.keys()][0];
-	await on.get("input")({ text: n + " 做" }, ctx);
-	const list = readTable().undelivered.get("A") ?? [];
-	assert.deepEqual(list.map(u => [u.key, u.status]), [["#" + n, "pending"]]);
-	assert.ok(notes.some(([m, level]) => level === "warning" && m.includes("已排队，待 A 启动后送达")), JSON.stringify(notes));
-	assert.ok(!notes.some(([m]) => m.includes("已送达")));
 `);
 
 // ---------- 12-13 请示盘点的回归场景（事件形状照当天的任务表） ----------

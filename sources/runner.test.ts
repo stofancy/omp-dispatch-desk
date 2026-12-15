@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 // 假 omp：session lease 看数据目录里有没有 held 文件；RPC 模式收到 prompt 就回一条带花费的回复，再报让出、空闲。收到的消息记进 prompts.log
 const FAKE = `#!/usr/bin/env bun
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 const home = process.env.DISPATCH_DESK_HOME;
 const args = process.argv.slice(2);
 if (args[0] === "session") {
@@ -16,15 +16,50 @@ if (args[0] === "session") {
 }
 appendFileSync(home + "/argv.log", JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
 const { rmSync } = await import("node:fs");
-// fail-once：还没就绪就退出（只这一次）；die-mid：收下叫醒消息、说一句过程话后进程退出
+// fail-once：还没就绪就退出（只这一次）；die-mid：收下叫醒消息、说一句过程话后进程退出；
+// die-silent：收下叫醒消息就退出，一条 assistant 消息都没有
 if (existsSync(home + "/fail-once")) { rmSync(home + "/fail-once"); process.exit(1); }
-const out = o => process.stdout.write(JSON.stringify(o) + "\\n");
+const write = o => process.stdout.write(JSON.stringify(o) + "\\n");
+// 像 omp 一样：新开的会话（没有 --resume）到第一条 assistant 消息才把会话文件写到磁盘
+const out = o => {
+	if (o.type === "message_end" && !args.includes("--resume")) {
+		mkdirSync(home + "/sessions", { recursive: true });
+		writeFileSync(home + "/sessions/new.jsonl", "{}\\n");
+	}
+	write(o);
+};
 out({ type: "ready" });
 for await (const line of console) {
 	const f = JSON.parse(line);
+	// 新开的会话（没有 --resume）：会话文件在数据目录的 sessions/new.jsonl
+	if (f.type === "get_state") {
+		out({ type: "response", id: f.id, command: "get_state", success: true, data: { sessionFile: args.includes("--resume") ? args.at(-1) : home + "/sessions/new.jsonl" } });
+		continue;
+	}
 	if (f.type !== "prompt") continue;
+	if (f.message.startsWith("/")) {
+		appendFileSync(home + "/commands.log", f.message + "\\n");
+		// 代替插件的 /任务：没被前台抢先（bind-refuse）就直连，并像插件那样把会话文件写回后台登记
+		const task = f.message.replace(/^\\/任务 /, "");
+		if (!existsSync(home + "/bind-refuse") && process.env.DISPATCH_DESK_BACKGROUND === task) {
+			const { bindTask } = await import(process.env.DD_SRC + "/binding.ts");
+			const bg = await import(process.env.DD_SRC + "/background.ts");
+			const file = home + "/sessions/new.jsonl";
+			bindTask("new", task);
+			bg.writeRegistration({ ...bg.registrationOf(task), session: file });
+		}
+		out({ type: "response", id: f.id, command: "prompt", success: true, data: { agentInvoked: false } });
+		out({ type: "prompt_result", id: f.id, status: "completed", agentInvoked: false, sessionSettled: true });
+		continue;
+	}
 	appendFileSync(home + "/prompts.log", f.message + "\\n=====\\n");
 	out({ type: "response", id: f.id, command: "prompt", success: true, data: { agentInvoked: true } });
+	if (existsSync(home + "/die-silent")) process.exit(1);
+	if (existsSync(home + "/die-after-result")) {
+		out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "做完了" }], usage: { cost: { total: 0.05 } } } });
+		out({ type: "prompt_result", id: f.id, status: "completed", agentInvoked: true, sessionSettled: false });
+		process.exit(1);
+	}
 	if (existsSync(home + "/die-mid")) {
 		out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "我先检查一下" }], usage: { cost: { total: 0.05 } } } });
 		process.exit(1);
@@ -65,7 +100,7 @@ function run(body: string): void {
 			const decide = n => append({ sid: "x", kind: "delivery", key: "#" + n, line: "A", agent: "A", label: "#" + n + "（用英文还是中文）", status: "failed", answer: "英文" });
 			${body}
 		`;
-		const r = Bun.spawnSync(["bun", "-e", script], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root, DISPATCH_DESK_OMP: omp } });
+		const r = Bun.spawnSync(["bun", "-e", script], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root, DISPATCH_DESK_OMP: omp, DISPATCH_DESK_SESSIONS: join(root, "omp-sessions"), DD_SRC: join(import.meta.dir, "..", "src") } });
 		expect(r.stderr.toString()).toBe("");
 		expect(r.exitCode).toBe(0);
 	} finally {
@@ -126,7 +161,7 @@ test("要马上看的外部消息：后台认领进任务收件箱并叫醒；�
 	await runner.idle();
 	assert.equal(prompts(), 1);
 	assert.match(readFileSync(HOME + "/prompts.log", "utf8"), /要马上看的外部消息：Kim @ DM Kim/);
-	assert.equal(events("inbox")[0].urgent, true);
+	assert.deepEqual([events("inbox")[0].urgent, events("inbox")[0].wake], [false, true]);
 	append({ sid: "x", kind: "task", line: "A", status: "完成" });
 	runner.tick();
 	assert.equal(bg.registrationOf("A"), undefined);
@@ -180,5 +215,192 @@ test("叫醒消息没送进去：不算叫醒过，原因留着，退避期内�
 	runner.tick();
 	await runner.idle();
 	assert.equal(prompts(), 1, "送进去过的不重跑");
+	`);
+});
+
+test("新登记的任务：开一个新会话，先 /任务 直连它再发「任务开始」，会话文件记回登记；之后有事续上这个会话", () => {
+	run(`
+	append({ sid: "desk", kind: "task", line: "B", agent: "B", done_when: "y" });
+	bg.writeRegistration({ task: "B", session: "", cwd: HOME, since: new Date().toISOString(), start: true });
+	runner.tick();
+	await runner.idle();
+	assert.equal(readFileSync(HOME + "/commands.log", "utf8"), "/任务 B\\n");
+	assert.match(readFileSync(HOME + "/prompts.log", "utf8"), /任务刚登记/);
+	const argv = readFileSync(HOME + "/argv.log", "utf8").trim().split("\\n").map(l => JSON.parse(l).args);
+	assert.deepEqual(argv, [["--mode", "rpc", "--no-ui"]]);
+	const reg = bg.registrationOf("B");
+	assert.equal(reg.session, HOME + "/sessions/new.jsonl");
+	assert.equal(reg.start, undefined);
+	assert.deepEqual(events("background_session").map(e => [e.line, e.session]), [["B", reg.session]]);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1, "「任务开始」只叫一次");
+	`);
+});
+
+test("原来由子代理负责的任务：接管时记下名单；还没核销的决定马上迁，接管前的旧消息不算，之后有新决定才迁；子代理一小时内还在动的先不接；接管后才放下的任务不捡", () => {
+	run(`
+	const { setTimeout: sleep } = await import("node:timers/promises");
+	const { utimesSync } = await import("node:fs");
+	const transcript = agent => {
+		const path = join(process.env.DISPATCH_DESK_SESSIONS, "-proj", "main", agent + ".jsonl");
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, "{}\\n");
+		const old = new Date(Date.now() - 3 * 3600_000);
+		utimesSync(path, old, old);
+		return path;
+	};
+	for (const [task, agent] of [["C", "OwnerC"], ["D", "OwnerD"], ["E", "OwnerE"], ["F", "OwnerF"]]) append({ sid: "desk", kind: "task", line: task, agent, done_when: "y" });
+	const pathC = transcript("OwnerC");
+	transcript("OwnerD");
+	transcript("OwnerE");
+	writeFileSync(join(process.env.DISPATCH_DESK_SESSIONS, "-proj", "main", "OwnerF.jsonl"), "{}\\n"); // 刚刚还在写：可能还活着
+	append({ sid: "x", kind: "inbox", line: "D", source: "slack", who: "Bo", urgent: true }); // 接管之前的私信：旧噪音
+	append({ sid: "x", kind: "delivery", key: "#7", line: "E", agent: "OwnerE", label: "#7", status: "failed", answer: "部署前答的" });
+	append({ sid: "x", kind: "delivery", key: "#6", line: "F", agent: "OwnerF", label: "#6", status: "failed", answer: "活着的" });
+	await sleep(5);
+	runner.tick();
+	await runner.idle();
+	assert.deepEqual(JSON.parse(readFileSync(HOME + "/state/background/cutover.json", "utf8")).tasks.sort(), ["D", "F", "C"].concat().sort(), "E 接管了就划掉");
+	assert.equal(bg.registrationOf("C"), undefined);
+	assert.equal(bg.registrationOf("D"), undefined, "接管之前的消息不叫醒");
+	assert.equal(bg.registrationOf("F"), undefined, "原子代理还在动：先不接");
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /F：原来的子代理 OwnerF 一小时内还在动/);
+	assert.match(readFileSync(HOME + "/prompts.log", "utf8"), /OwnerE 负责[\\s\\S]*用户的决定 #7：部署前答的/, "还没核销的决定接管时就迁");
+	const { rmSync } = await import("node:fs");
+	rmSync(HOME + "/prompts.log");
+	rmSync(HOME + "/commands.log");
+	rmSync(HOME + "/sessions/new.jsonl");
+	// 接管之后才出现、又没人负责的任务（比如 /任务 off 放下的）：不在名单里，不捡
+	append({ sid: "desk", kind: "task", line: "G", agent: "OwnerG", done_when: "y" });
+	append({ sid: "x", kind: "delivery", key: "#9", line: "G", agent: "OwnerG", label: "#9", status: "failed", answer: "放下之后答的" });
+	await sleep(5);
+	append({ sid: "x", kind: "delivery", key: "#8", line: "C", agent: "OwnerC", label: "#8", status: "failed", answer: "合并" });
+	runner.tick();
+	await runner.idle();
+	assert.equal(bg.registrationOf("G"), undefined);
+	assert.deepEqual(events("background_adopt").map(e => [e.line, e.from]), [["E", "OwnerE"], ["C", "OwnerC"]]);
+	const log = readFileSync(HOME + "/prompts.log", "utf8");
+	assert.ok(log.includes("原来由调度会话派出的子代理 OwnerC 负责"));
+	assert.ok(log.includes(pathC));
+	assert.match(log, /用户的决定 #8：合并/);
+	assert.equal(readFileSync(HOME + "/commands.log", "utf8"), "/任务 C\\n");
+	assert.equal(bg.registrationOf("C").session, HOME + "/sessions/new.jsonl");
+	`);
+});
+
+test("新会话没能直连（前台抢先）：不发叫醒消息、不做任务；前台直连在登记里看得到后撤掉后台登记", () => {
+	run(`
+	append({ sid: "desk", kind: "task", line: "B", agent: "B", done_when: "y" });
+	bg.writeRegistration({ task: "B", session: "", cwd: HOME, since: new Date().toISOString(), start: true });
+	writeFileSync(HOME + "/bind-refuse", "");
+	runner.tick();
+	await runner.idle();
+	assert.equal(readFileSync(HOME + "/commands.log", "utf8"), "/任务 B\\n");
+	assert.equal(prompts(), 0, "没直连上就不发任务");
+	assert.equal(events("background_turn")[0].status, "not_started");
+	const reg = bg.registrationOf("B");
+	assert.equal(reg.session, "");
+	bg.writeRegistration({ ...reg, retryAt: new Date(Date.now() - 1000).toISOString() });
+	bindTask("fg", "B");
+	runner.tick();
+	await runner.idle();
+	assert.equal(bg.registrationOf("B"), undefined);
+	assert.equal(boundTask("fg"), "B");
+	assert.equal(prompts(), 0);
+	`);
+});
+
+test("新会话收下任务后进程中途没了：会话文件已在登记里，不重跑，健康文件给出接手命令", () => {
+	run(`
+	append({ sid: "desk", kind: "task", line: "B", agent: "B", done_when: "y" });
+	bg.writeRegistration({ task: "B", session: "", cwd: HOME, since: new Date().toISOString(), start: true });
+	writeFileSync(HOME + "/die-mid", "");
+	runner.tick();
+	await runner.idle();
+	assert.equal(bg.registrationOf("B").session, HOME + "/sessions/new.jsonl");
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /B：后台一轮没有正常结束[\\s\\S]*omp -r new/);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1, "不重跑");
+	`);
+});
+
+test("让出了但会话没空闲进程就退出：不算正常完成，不记汇报", () => {
+	run(`
+	writeFileSync(HOME + "/die-after-result", "");
+	decide(1);
+	runner.tick();
+	await runner.idle();
+	assert.equal(events("background_turn")[0].status, "unsettled");
+	assert.equal(readTable().tasks.get("A").report, undefined);
+	`);
+});
+
+test("分拣判了叫醒、没标 urgent 的消息（调度会话认领时记 wake）也叫醒后台会话", () => {
+	run(`
+	append({ sid: "desk", kind: "inbox", line: "A", source: "slack", who: "Bo", where: "#proj", urgent: false, wake: true, filed: true });
+	append({ sid: "desk", kind: "inbox", line: "A", source: "slack", who: "Ann", where: "#proj", urgent: false, filed: true });
+	runner.tick();
+	await runner.idle();
+	const log = readFileSync(HOME + "/prompts.log", "utf8");
+	assert.match(log, /要马上看的外部消息：Bo @ #proj/);
+	assert.doesNotMatch(log, /Ann/);
+	`);
+});
+
+test("新会话收下任务、一条回复都没落盘就没了：什么都没做过，解绑、清掉会话，退避后新开一个、同样的原因再送", () => {
+	run(`
+	append({ sid: "desk", kind: "task", line: "B", agent: "B", done_when: "y" });
+	bg.writeRegistration({ task: "B", session: "", cwd: HOME, since: new Date().toISOString(), start: true });
+	writeFileSync(HOME + "/die-silent", "");
+	runner.tick();
+	await runner.idle();
+	assert.equal(events("background_turn")[0].status, "not_started");
+	let reg = bg.registrationOf("B");
+	assert.equal(reg.session, "");
+	assert.equal(reg.lastWake, undefined);
+	assert.equal(boundTask("new"), undefined, "解绑：前台可以直接接手");
+	const { rmSync } = await import("node:fs");
+	rmSync(HOME + "/die-silent");
+	bg.writeRegistration({ ...reg, retryAt: new Date(Date.now() - 1000).toISOString() });
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 2);
+	assert.match(readFileSync(HOME + "/prompts.log", "utf8").split("=====")[1], /任务刚登记/);
+	assert.equal(bg.registrationOf("B").session, HOME + "/sessions/new.jsonl");
+	`);
+});
+
+test("常驻服务在一轮中途没了：重启后那一轮算结果不明，不重放，健康文件报出", () => {
+	run(`
+	decide(1);
+	const reg = bg.registrationOf("A");
+	bg.writeRegistration({ ...reg, inflight: new Date().toISOString() });
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 0);
+	assert.equal(events("background_turn")[0].status, "interrupted");
+	assert.ok(bg.registrationOf("A").lastWake);
+	assert.equal(bg.registrationOf("A").inflight, undefined);
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /常驻服务中断了，结果不明/);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 0, "同一个决定不再送");
+	`);
+});
+
+test("跑过的会话文件不见了：不解绑、不换新会话，只在健康文件报出", () => {
+	run(`
+	const { rmSync } = await import("node:fs");
+	bg.writeRegistration({ ...bg.registrationOf("A"), lastWake: new Date(Date.now() - 1000).toISOString() });
+	rmSync(SESSION);
+	decide(1);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 0);
+	assert.equal(bg.registrationOf("A").session, SESSION);
+	assert.equal(boundTask(SID), "A");
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /A：会话文件不在了/);
 	`);
 });

@@ -34,7 +34,7 @@ test("摘要超长时省掉的是放不下的事项和用户决定：待决定�
 	expect(text).toContain("more not shown; read the full board)");
 	expect(text).not.toContain("[T29]");
 	expect(text).toContain("[7] (A) 要不要发");
-	expect(text).toContain("B | owner agent://TaskB");
+	expect(text).toContain("B | watching");
 	expect(text).toContain("slack write: hello");
 	expect(text).toContain("Agents running (1): TaskA");
 	expect(text.length).toBeLessThan(5000);
@@ -59,7 +59,7 @@ test("登记提问时列给模型看的：这个任务已有的决定和别的�
 	expect(decidedFor(l, "C", 0)).toBe("");
 });
 
-test("摘要里：坏了的接收程序分两段，新出现的让模型说一次、说过的叫它别重复；任务有几项没人盯写在任务那一行；在跑的 agent 带着跑了多久", () => {
+test("摘要里：坏了的接收程序分两段（上次回复之后新出现的、之前就有的）；任务有几项没人盯写在任务那一行；在跑的 agent 带着跑了多久", () => {
 	const l = foldEvents([ev(0, "task", "A", { agent: "TaskA", done_when: "x", watch_add: ["OPS-1", "https://github.com/o/r/pull/1"] })]);
 	const text = snapshot(['TaskA (A, running 16 min, last step "Waiting for upload" since 3 min ago)'], l, {
 		faults: [
@@ -68,8 +68,8 @@ test("摘要里：坏了的接收程序分两段，新出现的让模型说一�
 		],
 		unobserved: watch => watch.filter(w => !w.startsWith("http")).length,
 	});
-	expect(text).toContain("(NEW: tell the operator once, in your next reply; do not try to fix them):\n- Slack 实时推送已 15 小时没正常工作\nReceivers still not working");
-	expect(text).toContain("do not repeat it, except when you say you are waiting for something that arrives through one of them):\n- 提醒有一部分一直读不到（x）");
+	expect(text).toContain("Receivers that stopped working (new since your last reply; also shown on the operator's screen):\n- Slack 实时推送已 15 小时没正常工作\nReceivers still not working");
+	expect(text).toContain("(shown on the operator's screen since before your last reply):\n- 提醒有一部分一直读不到（x）");
 	expect(text).toContain("| watching 2 (1 of them no source can observe)\n");
 	expect(text).toContain('Agents running (1): TaskA (A, running 16 min, last step "Waiting for upload" since 3 min ago)');
 	expect(snapshot([], l)).not.toContain("Receivers");
@@ -86,7 +86,7 @@ test("摘要展示纠正原文，保留历史提问的等待和关闭说明", ()
 		ev(3, "ask_close", "A", { n: 6, outcome: "同意", by: "operator" }),
 	]);
 	expect(correctionLine(l, l.corrections.get(1)!)).toBe("[1] (A) 旧纠正");
-	expect(correctionLine(l, l.corrections.get(2)!)).toContain("rule proposed as question 5; it is on the operator's screen, do not repeat it");
+	expect(correctionLine(l, l.corrections.get(2)!)).toContain("rule proposed as question 5, open on the operator's screen");
 	const answered = correctionLine(l, l.corrections.get(3)!);
 	expect(answered).toContain("question 6 is closed: 规则提议：草稿写成口语（同意 / 不同意） → 同意");
 	expect(answered).toContain("tasktable_correction close n=3");
@@ -161,16 +161,14 @@ test("未送达与待核对的用户决定同时对人类任务视图、主会�
 	const mainCard = taskCard(t, l, "main");
 	const snap = snapshot([], l);
 	for (const text of [humanView, ownerCard, mainCard]) {
-		expect(text).toContain("未送达的用户决定");
-		expect(text).toContain("#1（今天上线吗）：做");
-		expect(text).toContain("送达结果待核对的用户决定");
+		expect(text).toContain("，会话离线）#1（今天上线吗）：做");
+		expect(text).toContain("可能已经送到）#2");
 		expect(text).toContain("#2（发公告吗）：先不");
 		expect(text).toContain('ack_decisions=["#1"]');
 		expect(text).toContain('ack_decisions=["#2"]');
 	}
 	expect(ownerCard.startsWith(mainCard.replace("</task-card>", ""))).toBe(true);
-	expect(snap).toContain("Operator decisions needing delivery follow-up");
-	expect(snap).toContain("[#1] (A -> agent://TaskA) delivery failed");
-	expect(snap).toContain("[#2] (A -> agent://TaskA) delivery status unknown");
+	expect(snap).toContain("[#1] (A) waiting in its task card: #1（今天上线吗） -> 做");
+	expect(snap).toContain("[#2] (A) sent without a receipt");
 });
 

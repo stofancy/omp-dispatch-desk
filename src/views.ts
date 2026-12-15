@@ -50,7 +50,7 @@ function itemLine(i: Item): string {
 
 // unobserved：这个任务登记的盯办项里，没有接收程序读得到的有几个
 const taskHead = (t: Task, unobserved = 0) =>
-	`${t.name}${t.title ? ` ${t.title}` : ""} | owner ${t.agent ? `agent://${t.agent}` : "none"} | watching ${t.watch.length}${unobserved ? ` (${unobserved} of them no source can observe)` : ""}`;
+	`${t.name}${t.title ? ` ${t.title}` : ""} | watching ${t.watch.length}${unobserved ? ` (${unobserved} of them no source can observe)` : ""}`;
 
 // 远端写入对账，只放在任务视图里供人抽查：这次写入之前 30 分钟内，用户对这个任务最近的决定（最多两条）。
 // 不放进给模型的摘要：批准常常早于 30 分钟，配不上是常态，模型会在每次汇报里解释一遍
@@ -66,9 +66,9 @@ function pairing(l: Table, a: Ev): string {
 export function correctionLine(l: Table, k: Correction): string {
 	const head = `[${k.n}] (${k.line}) ${k.text}`;
 	if (k.ask === undefined) return head;
-	if (l.asks.has(k.ask)) return `${head} — rule proposed as question ${k.ask}; it is on the operator's screen, do not repeat it`;
+	if (l.asks.has(k.ask)) return `${head} — rule proposed as question ${k.ask}, open on the operator's screen`;
 	const answer = l.decisions.findLast(d => d.n === k.ask);
-	return `${head} — question ${k.ask} is closed${answer ? `: ${tail(String(answer.text), 160)}` : ""}. If the operator agreed, write the rule into rules.md (replace a similar older line instead of adding one), then tasktable_correction close n=${k.n}; otherwise just close it`;
+	return `${head} — question ${k.ask} is closed${answer ? `: ${tail(String(answer.text), 160)}` : ""}. The operator's own rules are in rules.md in the data dir; tasktable_correction close n=${k.n} removes this line`;
 }
 
 function describeAction(l: Table, ev: Ev, paired: boolean): string {
@@ -79,16 +79,15 @@ function describeAction(l: Table, ev: Ev, paired: boolean): string {
 
 const decisionLine = (d: Ev) => `- (${d.line}) ${String(d.date ?? d.ts.slice(0, 10))}: ${d.text}`;
 const deliveryKey = (u: Ev) => (typeof u.key === "string" && u.key) || String(u.label ?? "");
-function deliveryLine(u: Ev, fallbackAgent: string): string {
+function deliveryLine(u: Ev): string {
 	const key = deliveryKey(u);
 	const label = String(u.label ?? key);
 	const answer = String(u.answer ?? "");
-	const agent = String((u.agent ?? fallbackAgent) || "（无）");
 	if (u.status === "pending") {
-		return `- [${key}] 送达结果待核对的用户决定（${when(u.ts)}，目标 agent://${agent}）${label}：${answer}。投递期间未收到回执；请先核对负责人是否已收到，勿盲重发，确认后用 tasktable_update / tasktable_task 传 ack_decisions=["${key}"] 消除`;
+		return `- [${key}] 用户的决定（${when(u.ts)}，送进会话时没收到回执，可能已经送到）${label}：${answer}。核销：tasktable_update / tasktable_task 的 ack_decisions=["${key}"]`;
 	}
-	const reason = u.error ? `，原因：${String(u.error)}` : "";
-	return `- [${key}] 未送达的用户决定（${when(u.ts)}，目标 agent://${agent}${reason}）${label}：${answer}。需手工转交或由负责人照办，确认后用 tasktable_update / tasktable_task 传 ack_decisions=["${key}"] 消除`;
+	const via = u.error ? `，${String(u.error)}` : "";
+	return `- [${key}] 用户的决定（${when(u.ts)}${via}）${label}：${answer}。核销：tasktable_update / tasktable_task 的 ack_decisions=["${key}"]`;
 }
 
 export function renderViews(): void {
@@ -99,10 +98,7 @@ export function renderViews(): void {
 	const deliveries = [...l.undelivered.entries()].sort(([a], [b]) => a.localeCompare(b));
 	if (deliveries.length) {
 		out.push("## 未送达或待核对的用户决定", "");
-		for (const [task, list] of deliveries) {
-			const fallback = l.tasks.get(task)?.agent ?? "";
-			for (const u of list) out.push(`- 〔${task}〕${deliveryLine(u, fallback).slice(2)}`);
-		}
+		for (const [task, list] of deliveries) for (const u of list) out.push(`- 〔${task}〕${deliveryLine(u).slice(2)}`);
 		out.push("");
 	}
 	for (const name of [...l.tasks.keys()].sort()) {
@@ -132,7 +128,7 @@ export function renderTask(l: Table, t: Task, all: Item[]): string {
 	out.push(...taskDetails(t));
 	const undelivered = l.undelivered.get(t.name) ?? [];
 	if (undelivered.length) {
-		out.push("## 未送达或待核对的用户决定", "", ...undelivered.map(u => deliveryLine(u, t.agent)), "");
+		out.push("## 未送达或待核对的用户决定", "", ...undelivered.map(u => deliveryLine(u)), "");
 	}
 	out.push("## 事项", "", "| # | 事项 | 状态 | 下一步 | 催办 | PR | 来源 | 产物 |", "|---|---|---|---|---|---|---|---|");
 	for (const i of all) out.push(`| ${i.id} | ${cell(i.title)} | ${itemColumns(i)} | ${cell(i.chase)} | ${cell(i.pr)} | ${cell(i.source)} | ${cell(i.artifacts?.join("；"))} |`);
@@ -188,23 +184,22 @@ export function snapshot(running: string[], l: Table = readTable(), monitoring: 
 	const writes = l.actions.filter(a => a.kind === "action");
 	const fresh = l.lastInput ? writes.filter(a => a.ts > (l.lastInput as string)).length : 0;
 	const shown = writes.slice(-Math.min(RECENT_WRITES, Math.max(5, fresh)));
-	if (shown.length) must.push("Outbound actions the program saw succeed (a receipt came back; before redoing one, check its real state first):", ...shown.map(a => `- ${describeAction(l, a, false)}`));
+	if (shown.length) must.push("Outbound actions the program saw succeed (a receipt came back):", ...shown.map(a => `- ${describeAction(l, a, false)}`));
 	if (l.corrections.size) must.push("Open corrections:", ...[...l.corrections.values()].map(k => `- ${correctionLine(l, k)}`));
 	const pendingDeliveries = [...l.undelivered.entries()].flatMap(([task, list]) =>
 		list.map(u => {
 			const key = deliveryKey(u);
-			const agent = String(u.agent ?? l.tasks.get(task)?.agent ?? "");
-			const status = u.status === "pending" ? "delivery status unknown (check before resending)" : "delivery failed";
-			return `- [${key}] (${task} -> agent://${agent}) ${status}: ${String(u.label ?? key)} -> ${clip(String(u.answer ?? ""), 120)} (ack via ack_decisions=["${key}"])`;
+			const status = u.status === "pending" ? "sent without a receipt" : "waiting in its task card";
+			return `- [${key}] (${task}) ${status}: ${String(u.label ?? key)} -> ${clip(String(u.answer ?? ""), 120)}`;
 		}),
 	);
-	if (pendingDeliveries.length) must.push("Operator decisions needing delivery follow-up (verify or hand the same decision to the owner again, never re-ask the operator; then clear with ack_decisions):", ...pendingDeliveries);
+	if (pendingDeliveries.length) must.push("Operator decisions the task's session has not acknowledged yet (it reads them in its task card; a background session is woken for them):", ...pendingDeliveries);
 	if (running.length) must.push(`Agents running (${running.length}): ${running.join("; ")}`);
-	// 故障用户在屏幕上看得到：新出现的让模型说一次，说过的不重复
+	// 故障用户在屏幕上看得到：分成上次回复之后新出现的和之前就有的
 	const unsaid = monitoring.faults?.filter(f => f.fresh) ?? [];
 	const said = monitoring.faults?.filter(f => !f.fresh) ?? [];
-	if (unsaid.length) must.push("Receivers that stopped working (NEW: tell the operator once, in your next reply; do not try to fix them):", ...unsaid.map(f => `- ${f.text}`));
-	if (said.length) must.push("Receivers still not working (the operator has been told and sees them on screen; do not repeat it, except when you say you are waiting for something that arrives through one of them):", ...said.map(f => `- ${f.text}`));
+	if (unsaid.length) must.push("Receivers that stopped working (new since your last reply; also shown on the operator's screen):", ...unsaid.map(f => `- ${f.text}`));
+	if (said.length) must.push("Receivers still not working (shown on the operator's screen since before your last reply):", ...said.map(f => `- ${f.text}`));
 
 	let budget = SNAPSHOT_MAX - size(head) - size(must) - size(heads);
 	const work = [`Open tasks (${tasks.length}):`];
@@ -227,7 +222,7 @@ export function snapshot(running: string[], l: Table = readTable(), monitoring: 
 	const text = [...head, ...work, ...must, ...decided].join("\n");
 	return [
 		`<tasktable-context source="dispatch-desk extension" from_operator="no">`,
-		"Injected automatically on every request; NOT a message from the operator. Do not acknowledge, quote or summarise it unless the request needs these items.",
+		"Injected automatically on every request; NOT a message from the operator.",
 		text,
 		"</tasktable-context>",
 	].join("\n");
@@ -255,7 +250,7 @@ export function taskCard(t: Task, l?: Table, role: CardRole = "owner"): string {
 		`盯的外部输入：${t.watch.length ? t.watch.join("；") : "（无）"}`,
 		...(role === "owner" ? recordedInbox(t.name) : []),
 		...(decided.length ? [`用户对这个任务已定的事（最近 ${decided.length} 条，原文）：`, ...decided.map(d => `- ${String(d.date ?? d.ts.slice(0, 10))}：${tail(String(d.text), DECISION_MAX)}`)] : []),
-		...(undelivered.length ? ["未送达或待核对的用户决定（确认前一直保留）：", ...undelivered.map(u => deliveryLine(u, t.agent))] : []),
+		...(undelivered.length ? ["未送达或待核对的用户决定（确认前一直保留）：", ...undelivered.map(u => deliveryLine(u))] : []),
 		...(fix.length ? [`任务表要你补写（用 tasktable_update 更新事项的 state、waiting_on、waiting_who、next、chase；不需要了就记取消）${tidy.length > TIDY_MAX ? `，另有 ${tidy.length - TIDY_MAX} 项见看板` : ""}：`, ...fix] : []),
 		"</task-card>",
 	].join("\n");
@@ -295,18 +290,6 @@ export function recordedInbox(task: string, home = HOME, now = Date.now()): stri
 
 // 交接包：原来的负责 agent 会话没了（文件被删、换了主会话），只能新派时注入给新的那个。
 // 任务卡已经在前面；这里补这个任务已定的事、最近 30 条动作，并指明原来那个的记录在哪（还读得到就先读它最后一次交回）
-export function handoff(t: Task, l: Table, now: string): string {
-	const decided = l.decisions.filter(d => d.line === t.name).slice(-15);
-	const acts = l.actions.filter(a => a.line === t.name).slice(-30);
-	return [
-		`<handoff task="${t.name}" from="${t.agent}">`,
-		`你（${now}）接手 ${t.name}：之前的负责 agent ${t.agent === now ? "和你同名" : `是 ${t.agent}`}，它的会话已经续不上了，你没有它的记忆。先读 history://${t.agent}（读得到的话），找它最后一次交回；读不到就以下面的记录和看板 ${join(VIEWS, fileOf(t.name))} 为准，不凭空补。你第一次记任务表时，程序把登记的负责 agent 改成你。`,
-		...(decided.length ? ["已定的事：", ...decided.map(d => `- ${String(d.date ?? d.ts.slice(0, 10))}：${tail(String(d.text), 200)}`)] : []),
-		...(acts.length ? ["最近动作（远端写入先核对实际状态再决定要不要重做）：", ...acts.map(a => `- ${describeAction(l, a, false)}`)] : []),
-		"</handoff>",
-	].join("\n");
-}
-
 // 登记提问时给模型看：这个任务已经定过什么、还有哪些没答的提问，免得把定过的事再问一遍
 export function decidedFor(l: Table, task: string, exceptAsk: number): string {
 	const decisions = l.decisions.filter(d => d.line === task).slice(-15);

@@ -27,7 +27,7 @@ pr_poll.gh_event = lambda *a, **k: EVENTS.append(k.get("note"))
 EVENTS = []
 URL = "https://github.com/o/r/pull/7"
 S = {"gh_me": "me", "gh": {URL: "2026-01-01T00:00:00Z"}}
-R = {"reviews": [], "comments": [], "view": {}, "view_fail": False, "t": 0}
+R = {"reviews": [], "comments": [], "view": {}, "view_fail": False, "t": 0, "ci": {"headRefOid": "s1", "statusCheckRollup": []}}
 def fake(args):
     a = " ".join(args)
     if "search prs" in a: return []
@@ -35,6 +35,7 @@ def fake(args):
     if "/issues/7/comments" in a: return R["comments"]
     if "/pulls/7/comments" in a: return []
     if "/pulls/7/reviews" in a: return R["reviews"]
+    if args[:3] == ["gh", "pr", "view"] and "statusCheckRollup" in a: return R["ci"]
     if args[:3] == ["gh", "pr", "view"]:
         if R["view_fail"]: raise RuntimeError("boom")
         return R["view"]
@@ -324,6 +325,52 @@ R["rule"]["status_check_contexts"] = ["ci/woodpecker/pr/*"]
 rnd()`);
 	expect(out.failed).toEqual([]);
 	expect(out.notes).toEqual(["review APPROVED: ready to merge"]);
+});
+
+test("gh_checks: 跑完才算 done；FAILURE、TIMED_OUT、状态 ERROR 算没过，CANCELLED、SKIPPED 不算", () => {
+	expect(py(`run = lambda n, s, c=None: {"__typename": "CheckRun", "name": n, "status": s, "conclusion": c}
+ctx = lambda n, s: {"__typename": "StatusContext", "context": n, "state": s}
+print(json.dumps([gh_checks([run("a", "COMPLETED", "SUCCESS"), run("b", "IN_PROGRESS")]), gh_checks([run("a", "COMPLETED", "FAILURE"), run("b", "COMPLETED", "CANCELLED"), run("c", "COMPLETED", "TIMED_OUT"), ctx("d", "ERROR"), ctx("e", "PENDING")]), gh_checks(None)]))`))
+		.toEqual([[false, []], [false, ["a", "c", "d"]], [true, []]]);
+});
+
+test("GitHub 检查没过：首次启用只记不推；同一次提交只推一次、叫醒级；推新提交再挂再推；没过的检查名写进正文", () => {
+	const out = py(`
+import pr_poll, glob
+H = os.environ["DISPATCH_DESK_HOME"]
+URL = "https://github.com/o/r/pull/7"
+R = {"sha": "s1", "roll": [], "t": 1}
+run = lambda n, c: {"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": c}
+def fake(args):
+    a = " ".join(args)
+    if "search prs" in a: return []
+    if args[:2] == ["gh", "api"] and args[2].endswith("/pulls/7"): return {"state": "open", "html_url": URL, "number": 7, "title": "t", "updated_at": f"2026-01-0{R['t']}T00:00:00Z"}
+    if args[:3] == ["gh", "pr", "view"]: return {"headRefOid": R["sha"], "statusCheckRollup": R["roll"]}
+    return []
+pr_poll.run_json = fake
+S = {"gh_me": "me", "gh": {}}
+PLAN = [{"repo": "o/r", "number": 7, "task": "T"}]
+out = []
+def rnd(t, sha, roll):
+    R.update(t=t, sha=sha, roll=roll)
+    pr_poll.github(S, PLAN, [])
+    out.append(sorted((json.load(open(p))["note"], json.load(open(p)).get("text", ""), p.split("/")[-2]) for p in glob.glob(H + "/inbox/*/*.json")))
+rnd(1, "s0", [run("old", "FAILURE")])
+rnd(2, "s1", [run("build", "SUCCESS")])
+rnd(3, "s1", [run("build", "SUCCESS"), run("test", "FAILURE")])
+rnd(4, "s1", [run("build", "SUCCESS"), run("test", "FAILURE")])
+rnd(5, "s2", [run("test", "FAILURE")])
+print(json.dumps(out))`) as Array<Array<[string, string, string]>>;
+	const failed = (text: string): [string, string, string] => ["checks failed", text, "new"];
+	expect(out).toEqual([[], [], [failed("没过的检查：test")], [failed("没过的检查：test")], [failed("没过的检查：test"), failed("没过的检查：test")]]);
+});
+
+test("ado_checks、gitea_checks: 只看构建策略和提交状态；没跑完不算 done，rejected、failure、error 算没过", () => {
+	expect(py(`ev = lambda t, s, name=None: {"status": s, "configuration": {"type": {"displayName": t}, "isBlocking": True}, "context": {"buildDefinitionName": name} if name else None}
+st = lambda c, s: {"context": c, "status": s}
+print(json.dumps([ado_checks([ev("Required reviewers", "rejected"), ev("Build", "approved", "CI")]), ado_checks([ev("Build", "rejected", "SOL-CI"), ev("Build", "queued", "Other")]),
+  gitea_checks({"statuses": [st("a", "success"), st("b", "failure"), st("c", "error")]}), gitea_checks({"statuses": [st("a", "pending")]}), gitea_checks({})]))`))
+		.toEqual([[true, []], [false, ["SOL-CI"]], [true, ["b", "c"]], [false, []], [true, []]]);
 });
 
 test("tea api 遇到 HTTP 4xx 仍退出 0：按 -i 打出的状态行判成错误", () => {

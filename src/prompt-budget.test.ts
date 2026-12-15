@@ -26,7 +26,7 @@ type RoleName = "dispatch" | "owner" | "direct" | "helper" | "direct-helper";
 // 占位符 {{language}} 等按默认参数展开（数据目录没有 config.json），比模板文件的 wc -m 少几十个字符。
 const BUDGET: Record<RoleName, { rules: number; chars: number; toolChars: number }> = {
 	dispatch: { rules: 80, chars: 8588, toolChars: 8291 },
-	owner: { rules: 50, chars: 4641, toolChars: 8291 },
+	owner: { rules: 50, chars: 4603, toolChars: 8291 },
 	direct: { rules: 24, chars: 2453, toolChars: 7809 },
 	helper: { rules: 6, chars: 854, toolChars: 8291 },
 	"direct-helper": { rules: 6, chars: 854, toolChars: 0 },

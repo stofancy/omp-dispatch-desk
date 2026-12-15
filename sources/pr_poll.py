@@ -80,6 +80,66 @@ def gh_event(who, where, link, *, note=None, **kw):
     return write_event("github", who, where, link, note=note, key=key, **kw)
 
 
+# ---------- CI 检查没过：三家共用 ----------
+# 每个打开的 PR 记下当前提交（head sha）的检查跑完没有、推过没有：同一次提交只推一次「检查没过」，推了新提交重新算。
+# 推的事件和「要求修改」同一级（wake=True，不过模型分拣）：归到任务的静默记进任务收件箱，归不到的叫醒主会话。
+# 某家第一次跑（state 里还没有它的 *_ci）只记下现状不推，免得上线时把所有 PR 早就挂着的失败一次全推出来。
+GH_CI_FAILED = ("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ERROR")  # CheckRun.conclusion / StatusContext.state；CANCELLED、SKIPPED、NEUTRAL 不算没过
+
+
+def gh_checks(rollup):
+    """gh pr view --json statusCheckRollup → (全部跑完了没有, 没过的检查名)。"""
+    done, bad = True, []
+    for c in rollup or []:
+        if c.get("__typename") == "StatusContext":
+            st, name = c.get("state"), c.get("context")
+            done = done and st not in ("PENDING", "EXPECTED")
+        else:
+            st, name = (c.get("conclusion") if c.get("status") == "COMPLETED" else None), c.get("name")
+            done = done and st is not None
+        if st in GH_CI_FAILED:
+            bad.append(name or "?")
+    return done, bad
+
+
+def ci_seen(ci, key, sha, done, bad, quiet):
+    """记下这个 PR 当前提交的检查结论，返回要不要推「检查没过」。quiet：这一家第一次跑，只记不推。"""
+    prev = ci.get(key) or {}
+    reported = prev.get("sha") == sha and prev.get("reported", False)
+    ci[key] = {**prev, "sha": sha, "done": done, "reported": reported or bool(bad)}
+    return bool(bad) and not reported and not quiet
+
+
+def ado_checks(evaluations):
+    """ADO 策略评估里的构建策略（Build）→ (全部跑完了没有, 没过的构建名)。rejected 算没过；queued、running 算没跑完。"""
+    done, bad = True, []
+    for e in evaluations:
+        cfg = e.get("configuration") or {}
+        if ((cfg.get("type") or {}).get("displayName")) != "Build" or not cfg.get("isEnabled", True):
+            continue
+        done = done and e.get("status") not in ("queued", "running")
+        if e.get("status") == "rejected":
+            bad.append((e.get("context") or {}).get("buildDefinitionName") or "Build")
+    return done, bad
+
+
+def gitea_checks(status):
+    """Gitea 提交状态 → (全部跑完了没有, 没过的检查名)。failure、error 算没过；pending 算没跑完。"""
+    done, bad = True, []
+    for s in status.get("statuses") or []:
+        st = s.get("status")
+        done = done and st != "pending"
+        if st in ("failure", "error"):
+            bad.append(s.get("context") or "?")
+    return done, bad
+
+
+def ci_event(source, where, link, sha, bad, line):
+    """推一次「检查没过」。key 由 PR 链接和提交决定：游标丢了重读，同一次提交也只进一次收件箱。"""
+    key = hashlib.sha1(f"{link}|{sha}".encode()).hexdigest()[:16]
+    return write_event(source, "CI", where, link, line=line, note="checks failed", text="没过的检查：" + "；".join(bad), key=key, wake=True)
+
+
 def wanted_hit(kind, body):
     """GitHub 上一条新动态要不要推：评论、改动请求照推；approve 不在这里推（凑齐可合并时才推一次，见 ready_to_merge）；
     只带行内评论的 COMMENTED 外壳（正文为空）不推，里面的评论本身已单独推过；DISMISSED 等不推。"""
@@ -163,6 +223,8 @@ def mark(state, key, pr_state, url, updated=None, mine=None, **extra):
 def github(state, watched, failed):
     me = state.get("gh_me") or state.setdefault("gh_me", run_json(["gh", "api", "user"])["login"])
     seen = state.setdefault("gh", {})
+    quiet = "gh_ci" not in state
+    ci = state.setdefault("gh_ci", {})  # PR 链接 → {sha, done, reported, updated}：见 ci_seen
     waiting = state.setdefault("gh_approved", {})  # PR 链接 → 已有人 approve、还没凑齐可合并（凑齐时推一次）
     pushed = state.setdefault("gh_ready_pushed", {})  # PR 链接 → 「可合并」已推过；reviewDecision 不再是 APPROVED 才清掉，之后重新进入等待
     prs = run_json(["gh", "search", "prs", "--author=@me", "--state=open", "--limit", "50", "--json", "url,number,repository,title,updatedAt"])
@@ -183,11 +245,21 @@ def github(state, watched, failed):
         mark(state, gh_key(pr["repository"]["nameWithOwner"], pr["number"]), "open", pr["url"], updated=pr["updatedAt"], mine=pr.get("mine", True))
         url, since = pr["url"], seen.get(pr["url"])
         line = line_of(pr["title"]) or pr.get("task")
+        repo, n = pr["repository"]["nameWithOwner"], pr["number"]
+        where = f"{repo}#{n} {pr['title'][:60]}"
+        prev_ci = ci.get(url) or {}
+        if not (prev_ci.get("done") and prev_ci.get("updated") == pr["updatedAt"]):  # 检查都跑完、PR 之后没动过（推新提交会动）就不再查
+            try:
+                v = run_json(["gh", "pr", "view", str(n), "-R", repo, "--json", "headRefOid,statusCheckRollup"])
+                done, bad = gh_checks(v.get("statusCheckRollup"))
+                if ci_seen(ci, url, v.get("headRefOid"), done, bad, quiet):
+                    ci_event("github", where, f"{url}/checks", v.get("headRefOid"), bad, line)
+                ci[url]["updated"] = pr["updatedAt"]
+            except Exception as exc:  # 读不了下一轮再查，不影响评论和别的 PR
+                failed.append(f"github {repo}#{n} checks: {exc}")
         if since is None:
             seen[url] = iso_now()
             continue
-        repo, n = pr["repository"]["nameWithOwner"], pr["number"]
-        where = f"{repo}#{n} {pr['title'][:60]}"
         newest = since
         if pr["updatedAt"] > since:
             newest = emit(collect(repo, n, since), since, me, url, where, line, repo, n, waiting, pushed)
@@ -232,6 +304,7 @@ def github(state, watched, failed):
             seen.pop(url)
             waiting.pop(url, None)
             pushed.pop(url, None)
+            ci.pop(url, None)
 
 
 def ado(state, org, watched, failed):
@@ -239,6 +312,8 @@ def ado(state, org, watched, failed):
     rest = ["az", "rest", "--resource", ADO_RESOURCE, "--url"]
     me = state.get("ado_me") or state.setdefault("ado_me", run_json([*rest, f"https://vssps.dev.azure.com/{org}/_apis/connectionData"])["authenticatedUser"]["id"])
     seen = state.setdefault("ado", {})
+    quiet = "ado_ci" not in state
+    ci = state.setdefault("ado_ci", {})  # 同 gh_ci，键是 PR 链接
     prs = run_json([*rest, f"{base}/_apis/git/pullrequests?searchCriteria.creatorId={me}&searchCriteria.status=active&api-version=7.1"])["value"]
     mine = {pr["pullRequestId"] for pr in prs}
     for w in watched:  # 任务登记的 PR：别人开的也看；不再 active 的不看
@@ -265,6 +340,15 @@ def ado(state, org, watched, failed):
         link = f"{base}/{quote(proj)}/_git/{quote(repo['name'])}/pullrequest/{pid}"  # 项目名带空格时也是一个合法链接，才能和登记的盯办项对上
         where = f"{repo['name']}!{pid} {pr['title'][:60]}"
         votes = {r["displayName"]: r.get("vote", 0) for r in pr.get("reviewers", []) if r.get("id") != me}
+        sha = (pr.get("lastMergeSourceCommit") or {}).get("commitId")
+        prev_ci = ci.get(link) or {}
+        if not (prev_ci.get("done") and prev_ci.get("sha") == sha):  # 构建都跑完、没推新提交就不再查
+            try:
+                done, bad = ado_checks(run_json([*rest, f"{base}/{repo['project']['id']}/_apis/policy/evaluations?artifactId=vstfs:///CodeReview/CodeReviewId/{repo['project']['id']}/{pid}&api-version=7.1-preview.1"])["value"])
+                if ci_seen(ci, link, sha, done, bad, quiet):
+                    ci_event("ado", where, link, sha, bad, line)
+            except Exception as exc:
+                failed.append(f"ado {repo['name']}!{pid} checks: {exc}")
         prev = seen.get(key)
         if prev is None:
             seen[key] = {"since": iso_now(), "votes": votes}
@@ -303,6 +387,7 @@ def ado(state, org, watched, failed):
             continue
         if p.get("status") != "active":
             mark(state, key, "merged" if p.get("status") == "completed" else "closed", st["url"])
+            ci.pop(st["url"], None)
 
 # ---------- Gitea（config.json 的 gitea.url / gitea.login）----------
 # 走 tea CLI 的 `tea api`：令牌由 tea 从 ~/.config/tea/config.yml 里对应 login 读，本程序不碰令牌，只发 GET。
@@ -385,6 +470,8 @@ def gitea(state, cfg, watched, failed):
     seen = state.setdefault("gitea", {})  # PR 链接 → {since: 游标, merged: 合并已推过、不再看, closed: 关闭已推过（重开后清掉）}
     waiting = state.setdefault("gitea_approved", {})
     pushed = state.setdefault("gitea_ready_pushed", {})
+    quiet = "gitea_ci" not in state
+    ci = state.setdefault("gitea_ci", {})  # 同 gh_ci，键是 PR 链接
     for w in watched:
         repo, n = w["repo"], w["number"]
         url = f"{cfg['url'].rstrip('/')}/{repo}/pulls/{n}"
@@ -401,6 +488,17 @@ def gitea(state, cfg, watched, failed):
         is_open = p.get("state") == "open"
         pr_state = "open" if is_open else "merged" if p.get("merged") else "closed"
         mark(state, gitea_key(host, repo, n), pr_state, p.get("html_url") or url, updated=utc(p.get("updated_at")), mine=(p.get("user") or {}).get("login") == me)
+        sha = (p.get("head") or {}).get("sha")
+        prev_ci = ci.get(url) or {}
+        if not is_open:
+            ci.pop(url, None)
+        elif sha and not (prev_ci.get("done") and prev_ci.get("sha") == sha):
+            try:
+                done, bad = gitea_checks(api(f"repos/{repo}/commits/{sha}/status") or {})
+                if ci_seen(ci, url, sha, done, bad, quiet):
+                    ci_event("gitea", where, p.get("html_url") or url, sha, bad, line)
+            except Exception as exc:
+                failed.append(f"gitea {repo}#{n} checks: {exc}")
         if prev is None:  # 第一次看到只记下当前位置；已经结束的只记终态不推
             seen[url] = {"since": iso_now(), **({} if is_open else {pr_state: True})}
             continue

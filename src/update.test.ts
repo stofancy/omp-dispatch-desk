@@ -383,6 +383,33 @@ toolTest("编号决定走原生定向投递，问题关闭后重复输入不会�
 	assert.deepEqual(sends, [{ path: "agent://A", content: "用户决定 #" + n + "（今天上线吗）：\\n做" }]);
 `);
 
+toolTest("MCP 通道的发件放行：卡上写明交给负责人代发；送给负责人的是放行时核对过的正文，之后改冻结副本不影响", `
+	const { writeFileSync } = await import("node:fs");
+	const draft = process.env.DISPATCH_DESK_HOME + "/draft.md";
+	writeFileSync(draft, "已复现，补丁在路上");
+	await create();
+	await send({ task: "A", file: draft, to: "DEMO-7", purpose: "回复工单" });
+	const n = readTable().lastAsk;
+	assert.equal(readTable().asks.get(n).options[0].consequence, "交给负责人用 MCP 按这一版代发");
+	const sends = [];
+	const live = {
+		sessionFile: "main.jsonl",
+		getEnabledToolNames: () => ["write"],
+		getToolByName: () => ({ execute: async (_id, p) => { sends.push(p); return {}; } }),
+	};
+	install({
+		zod, on: (e, f) => on.set(e, f), registerCommand() {}, registerTool() {}, getSessionName: () => "调度",
+		pi: { MAIN_AGENT_ID: "Main", AgentRegistry: { global: () => ({ get: id => id === "Main" ? { kind: "main", session: live } : { sessionFile: "main/A.jsonl" } }) } },
+	});
+	await on.get("session_start")({}, ctx);
+	await on.get("input")({ text: n + " 放行" }, ctx);
+	writeFileSync(process.env.DISPATCH_DESK_HOME + "/" + readTable().sends.get(n).send.path, "被改过的正文");
+	assert.equal(sends.length, 1);
+	assert.equal(sends[0].path, "agent://A");
+	assert.match(sends[0].content, /<released-body>\\n已复现，补丁在路上\\n<\\/released-body>/);
+	assert.doesNotMatch(sends[0].content, /被改过的正文/);
+`);
+
 toolTest("终端纯编号短答不开主会话轮：不认领收件箱，消息留给下一轮", `
 	const { mkdirSync, writeFileSync, readdirSync } = await import("node:fs");
 	const { INBOX_NEW } = await import("./paths");
@@ -1150,14 +1177,15 @@ toolTest("发送失败：只报错、记一笔、不重试，不当成已发", S
 `);
 
 toolTest("用户 id 发私信、replaces 改已发消息、GitHub 评审评论回复用本机 gh", SEND_PRELUDE + `
-	reply = body => body.users ? { ok: true, channel: { id: "D0123456789" } } : { ok: true, channel: body.channel ?? "D0123456789", ts: "1700000002.000300" };
+	// Slack 收到用户 id 会发进私信，回执里的 channel 是私信的 D… id
+	reply = body => ({ ok: true, channel: String(body.channel).startsWith("U") ? "D0123456789" : body.channel, ts: "1700000002.000300" });
 	await send({ task: "A", text: "私信", to: "U0123456789", purpose: "私信" });
 	await on.get("input")({ text: readTable().lastAsk + " 放行" }, ctx);
-	assert.deepEqual(posts.map(p => p.method), ["conversations.open", "chat.postMessage"]);
-	assert.equal(posts[1].body.channel, "D0123456789");
+	assert.deepEqual(posts.map(p => [p.method, p.body.channel]), [["chat.postMessage", "U0123456789"]]);
+	assert.ok(events("action").some(e => String(e.text ?? e.link ?? JSON.stringify(e)).includes("/archives/D0123456789/p1700000002000300")), "链接用回执里的私信 channel");
 	await send({ task: "A", text: "改过的话", to: "C0123456789", purpose: "改措辞", replaces: "https://acme.slack.com/archives/C0123456789/p1700000002000300" });
 	await on.get("input")({ text: readTable().lastAsk + " 放行" }, ctx);
-	assert.deepEqual(posts[2], { method: "chat.update", auth: "Bearer xoxp-test", body: { channel: "C0123456789", ts: "1700000002.000300", text: "改过的话" } });
+	assert.deepEqual(posts[1], { method: "chat.update", auth: "Bearer xoxp-test", body: { channel: "C0123456789", ts: "1700000002.000300", text: "改过的话" } });
 	const gh = join(HOME, "gh.sh");
 	writeFileSync(gh, "#!/bin/sh\\nprintf '%s\\\\n' \\"$@\\" > " + join(HOME, "gh.args") + "\\necho '{\\"html_url\\":\\"https://github.com/o/r/pull/7#discussion_r100\\"}'\\n");
 	chmodSync(gh, 0o755);
@@ -1172,41 +1200,21 @@ toolTest("用户 id 发私信、replaces 改已发消息、GitHub 评审评论�
 	server.stop(true);
 `);
 
-toolTest("闸门：调度、直连和负责 agent 里别的发消息途径被拦；MCP 通道凭一次性许可、正文一致才放行一次；普通会话和 warn 只记", SEND_PRELUDE + `
+toolTest("闸门只记不拦：调度会话和负责 agent 里的对外消息照常放行、记进 state/gate.jsonl；off 不记", SEND_PRELUDE + `
 	const call = (toolName, input, c = ctx) => on.get("tool_call")({ toolName, input }, c);
 	const slackCmd = { command: "slack-api.sh chat.postMessage channel=C0123456789 text=hi" };
-	const blocked = await call("bash", slackCmd);
-	assert.equal(blocked.block, true);
-	assert.match(blocked.reason, /desk_send/);
-	assert.equal(await call("bash", { command: "slack-api.sh reactions.add channel=C0123456789 name=eyes timestamp=1.2" }), undefined, "表情不拦");
+	assert.equal(await call("bash", slackCmd), undefined);
 	const owner = { ...ctx, agent: { kind: "sub", id: "TaskA" }, sessionManager: { getSessionFile: () => "main/TaskA.jsonl" } };
-	assert.equal((await call("bash", { command: "gh pr comment 7 --body hi" }, owner)).block, true);
-	// Jira：放行后给许可，负责 agent 用 MCP 发一次
-	await send({ task: "A", text: "已修复，见 PR #7", to: "CNP-1", purpose: "回复工单" });
-	const n = readTable().lastAsk;
-	await on.get("input")({ text: n + " 放行" }, ctx);
-	assert.equal(readTable().permits.get(n).used, false);
-	const mcp = body => call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-1", commentBody: body }, owner);
-	assert.equal((await mcp("已修复，见 PR #8")).block, true, "正文不一致不放行");
-	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-2", commentBody: "已修复，见 PR #7" }, owner)).block, true, "目标不一致不放行");
-	// 正文里提到目标不算目标：发到别的工单不放行
-	await send({ task: "A", text: "同步到 CNP-3 的结论", to: "CNP-3", purpose: "同步结论" });
-	const k = readTable().lastAsk;
-	await on.get("input")({ text: k + " 放行" }, ctx);
-	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-4", commentBody: "同步到 CNP-3 的结论" }, owner)).block, true);
-	// 放行后冻结副本被改：许可不再认
-	writeFileSync(join(HOME, "lines/A/outbox/" + k + ".md"), "被改过的结论");
-	assert.equal((await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-3", commentBody: "被改过的结论" }, owner)).block, true, "改过的副本不认");
-	assert.equal(await mcp("已修复，见 PR #7\\n"), undefined, "正文一致（只差行尾空白）放行一次");
-	assert.equal(readTable().permits.get(n).used, true);
-	assert.equal((await mcp("已修复，见 PR #7")).block, true, "许可只用一次");
-	writeFileSync(join(HOME, "config.json"), JSON.stringify({ gate: "warn" }));
-	assert.equal(await call("bash", slackCmd), undefined, "warn 只记不拦");
+	assert.equal(await call("bash", { command: "gh pr comment 7 --body hi" }, owner), undefined);
+	assert.equal(await call("mcp__atlassian_addcommenttojiraissue", { issueIdOrKey: "CNP-1", commentBody: "hi" }, owner), undefined);
+	const gate = () => readFileSync(join(HOME, "state/gate.jsonl"), "utf8").trim().split("\\n").map(l => JSON.parse(l));
+	const logged = gate();
+	assert.ok(logged.some(g => g.cls === "C" && g.mode === "dispatch") && logged.some(g => g.cls === "C" && g.mode === "owner"), JSON.stringify(logged));
+	assert.ok(logged.every(g => !("enforced" in g)));
+	writeFileSync(join(HOME, "config.json"), JSON.stringify({ gate: "off" }));
+	await call("bash", slackCmd);
+	assert.equal(gate().length, logged.length, "off 不记");
 	writeFileSync(join(HOME, "config.json"), "{}");
-	setOn("main", false);
-	assert.equal(await call("bash", slackCmd), undefined, "普通会话只记不拦");
-	const gate = readFileSync(join(HOME, "state/gate.jsonl"), "utf8").trim().split("\\n").map(l => JSON.parse(l));
-	assert.ok(gate.some(g => g.enforced === "blocked") && gate.some(g => g.enforced === "permit"));
 	server.stop(true);
 `);
 

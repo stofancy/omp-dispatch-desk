@@ -160,12 +160,19 @@ test("事项没有审查轮次字段时，任务详情页、交付行和事项�
 		document.querySelector = s => (s === "#drawer" ? drawerEl : { addEventListener() {} });
 		sel = "P/T1";
 		drawer();
-		return { page: pageTask("P", "items"), ship: shipRow({ ...snapshot.tasks[0], closed: true, status: "完成" }), drawerShown: !drawerEl.hidden };
+		return { page: pageTask("P", "items"), ship: shipRow({ ...snapshot.tasks[0], closed: true, status: "完成" }), drawerShown: !drawerEl.hidden, drawerHtml: drawerEl.innerHTML };
 	}`);
 	const out = render({ today: "2026-12-14", generated: "2026-12-14T00:00:00Z", tasks: [task], stats: { chase: [] } });
 	expect(out.page).toContain('data-item="P/T1"');
 	expect(out.ship).toContain("过程产物 0");
 	expect(out.drawerShown).toBe(true);
+	expect(out.drawerHtml).toContain('id="drawer-title"');
+	expect(out.drawerHtml).not.toContain('role="dialog"');
+});
+
+test("事项抽屉的 dialog 语义在外层，包住整份内容", () => {
+	const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+	expect(html).toContain('id="drawer" hidden role="dialog" aria-modal="true" aria-labelledby="drawer-title"');
 });
 
 test("总览先拍板后动手，推荐选项有明确标记，且不显示无汇报文件的噪音", () => {
@@ -226,13 +233,128 @@ test("专注队列按拍板先于动手排列，展示选项与只读边界提�
 	expect(out.second).toContain("核对后付款");
 });
 
-test("离开后的回顾只统计真实变化", () => {
-	const diff = loadApp("recapDiff");
-	const prev = { ts: 1000, pending: ["ask:A:1", "item:A:T1"], closed: ["Old"], blocked: [] };
-	const now = { ts: 1000 + 6 * 3600e3, pending: ["ask:A:1", "ask:B:2"], closed: ["Old", "New"], blocked: ["C/T1"] };
-	expect(diff(prev, now)).toEqual({ gapMs: 6 * 3600e3, newPending: 1, cleared: 1, newClosed: 1, newBlocked: 1 });
-	expect(diff(prev, { ...prev, ts: now.ts })).toEqual({ gapMs: 6 * 3600e3, newPending: 0, cleared: 0, newClosed: 0, newBlocked: 0 });
+test("回顾分开统计完成交付、取消、不归我们、仅关闭，并统一首页与交付页口径", () => {
+	const run = loadApp(`(openSnap, closedSnap) => {
+		const set = s => { data = s; tasks = new Map(s.tasks.map(t => [t.name, t])); };
+		set(openSnap); const prev = deskSnapshot(); prev.ts -= 3600000;
+		set(closedSnap); const diff = recapBetween(prev, collectDeskFacts());
+		recap = diff;
+		return { diff, banner: recapBanner(), today: todayDelivered().map(t => t.name), delivered: shut().map(t => t.name), all: closedAll().map(t => t.name), page: pageDone(), overview: pageNow(), shipClosed: shipRow(data.tasks.find(t => t.status === "closed")), shipCancelled: shipRow(data.tasks.find(t => t.status === "取消")) };
+	}`);
+	const mk = (name: string, status: string) => ({ name, title: name, status, closed: status !== "进行中", closedAt: "2026-12-15T01:00:00Z", updated: "2026-12-15T01:00:00Z", born: "2026-12-14T00:00:00Z", daily: false, ball: "you", items: [], askLog: [], outputs: [], prs: [], links: [], watch: [], proc: [], lacksOutput: false, counts: {}, progress: { closed: 0 }, mine: { n: 0, asks: [], items: [] }, hold: [], tidy: [], gate: { asks: [], items: [], outputs: 0 }, files: [], history: {}, timeline: [] });
+	const open = { today: "2026-12-15", generated: "2026-12-15T01:00:00Z", answered: [], actions: [], monitors: { tasks: {}, health: [] }, tasks: [mk("Open", "进行中")], stats: { open: 1, shut: 0, today: [], blocked: [], chase: [], odd: [], prs: [], balls: { you: ["Open"], us: [], them: [], none: [] }, you: { n: 0, asks: 0, items: 0, tasks: [] }, holds: { you: { d: 0, v: 0 }, others: [], idle: 0 } } };
+	const tasks = [mk("Done", "完成"), mk("Cancel", "取消"), mk("Else", "不归我们"), mk("Shut", "closed")];
+	const closed = { ...open, tasks, stats: { ...open.stats, open: 0, shut: 4, today: tasks.map(t => t.name), balls: { you: [], us: [], them: [], none: [] }, holds: open.stats.holds } };
+	const out = run(open, closed);
+	expect(out.diff.delivered.map((x: any) => x.name)).toEqual(["Done"]);
+	expect(out.diff.otherClosed.map((x: any) => x.kind).sort()).toEqual(["cancelled", "closed", "notours"]);
+	expect(out.banner).toContain("<b>+1</b> 个交付");
+	expect(out.banner).toContain("3</b> 个其他关闭");
+	expect(out.banner).toContain("仅关闭");
+	expect(out.banner).not.toContain("+4");
+	expect(out.today).toEqual(["Done"]);
+	expect(out.delivered).toEqual(["Done"]);
+	expect(out.all.length).toBe(4);
+	expect(out.overview).toContain("已交付 1 个");
+	expect(out.overview).not.toContain("已交付 4 个");
+	expect(out.page).toContain("已关闭 4 个任务");
+	expect(out.page).toContain("只有明确“完成”的 1 个计入交付");
+	expect(out.page).toContain("取消、不归我们和仅关闭共 3 个");
+	expect(out.shipClosed).toContain("仅关闭");
+	expect(out.shipCancelled).toContain("取消");
 });
+
+test("回顾以任务和标题识别正式产出，PR 区分状态变化、updated 动态和实际合并", () => {
+	const make = (status: string, outputRef: string, pr: any[], seen = "2026-12-14T01:00:00Z") => ({
+		name: "Live", title: "进行中的任务", status, closed: false, daily: false, updated: "2026-12-15T01:00:00Z", born: "2026-12-14T00:00:00Z", ball: "us",
+		items: [], askLog: [], links: [], watch: [], proc: [], outputs: [{ kind: "文档", title: "方案", ref: outputRef }],
+		prs: [{ url: "https://github.com/o/r/pull/7", label: "o/r#7", from: ["T1"], state: "open", updated: "2026-12-14T02:00:00Z", seen, ...pr[0] }],
+		counts: {}, progress: { closed: 0 }, mine: { n: 0, asks: [], items: [] },
+	});
+	const snap = (task: any) => ({ today: "2026-12-15", generated: "2026-12-15T01:00:00Z", answered: [], actions: [], monitors: { tasks: {} }, tasks: [task], stats: { open: 1, shut: 0, today: [], blocked: [], chase: [], odd: [], prs: [], balls: { you: [], us: ["Live"], them: [], none: [] }, you: { n: 0, asks: 0, items: 0, tasks: [] }, holds: { you: { d: 0, v: 0 }, others: [], idle: 0 } } });
+	const run = loadApp(`(seq) => {
+		const set = s => { data = s; tasks = new Map(s.tasks.map(t => [t.name, t])); };
+		set(seq[0]); const base = deskSnapshot(); base.ts -= 3600000;
+		const out = [];
+		for (let i = 1; i < seq.length; i++) { set(seq[i]); out.push(recapBetween(base, collectDeskFacts())); }
+		// seen 单独变化：与当前状态相同的快照比较必须无变化
+		set(seq[1]); const baseline2 = deskSnapshot(); baseline2.ts -= 3600000;
+		set(seq[2]); out.push({ seenOnly: recapBetween(baseline2, collectDeskFacts()) });
+		// 消失不推断合并：拔掉 PR 行，其余不变
+		const removed = JSON.parse(JSON.stringify(seq[1])); removed.tasks[0].prs = [];
+		const keep = deskSnapshot(); keep.ts -= 3600000; set(removed); out.push({ disappeared: recapBetween(keep, collectDeskFacts()) });
+		return { out, storage: JSON.stringify(base) };
+	}`);
+	const liveOpen = snap(make("进行中", "lines/Live/v1.md", []));
+	const liveRefUpdated = snap(make("进行中", "lines/Live/v2.md", [{ updated: "2026-12-14T03:00:00Z" }], "2026-12-14T09:00:00Z"));
+	const liveClosed = snap(make("进行中", "lines/Live/v2.md", [{ state: "closed", updated: "2026-12-14T03:00:00Z" }]));
+	const liveMerged = snap(make("进行中", "lines/Live/v2.md", [{ state: "merged", updated: "2026-12-14T03:00:00Z" }]));
+	const liveSeenOnly = snap(make("进行中", "lines/Live/v2.md", [{ updated: "2026-12-14T03:00:00Z" }], "2026-12-15T08:00:00Z"));
+	const out = run([liveOpen, liveRefUpdated, liveSeenOnly, liveClosed, liveMerged]);
+	// 同标题换 ref 是更新，不是新增；PR updated 变化给「有动态」
+	expect(out.out[0].outputs.map((x: any) => [x.title, x.change])).toEqual([["方案", "updated"]]);
+	expect(out.out[0].prs.map((x: any) => [x.change, x.detail])).toEqual([["activity", "PR 更新时间有变化（不等于新提交）"]]);
+	// seen 变化不算变化；状态变为 closed 是状态变化，不是合并
+	expect(out.out[4].seenOnly).toBeNull();
+	expect(out.out[0].outputs.some((x: any) => x.change === "added")).toBe(false);
+	expect(out.out[2].prs.map((x: any) => x.change)).toEqual(["state"]);
+	// 只有 state=merged 才叫实际合并
+	expect(out.out[3].prs.map((x: any) => [x.change, x.label])).toEqual([["merged", "o/r#7"]]);
+	expect(out.out[5].disappeared).toBeNull();
+	// 本机快照不含标题、ref 或 PR URL
+	expect(out.storage).not.toContain("github.com");
+	expect(out.storage).not.toContain("方案");
+	expect(out.storage).not.toContain("lines/Live");
+	expect(JSON.parse(out.storage).v).toBe(3);
+});
+
+test("旧快照与坏行兼容：不崩溃，也不把旧快照里的当前 PR 猜成新增或合并", () => {
+	const prev = { ts: Date.now() - 3600e3, pending: ["ask:A:1"], closed: ["OldDone"], blocked: [] };
+	const facts = {
+		ts: Date.now(), pending: [{ key: "ask:A:1" }, { key: "item:B:T1" }], blocked: [],
+		ended: [{ name: "OldDone", kind: "done" }, { name: "NewCancel", kind: "cancelled" }, { name: "NewDone", kind: "done" }],
+		prs: [{ url: "https://github.com/o/r/pull/1", hash: "h", task: "T", taskName: "任务", title: "PR", label: "o/r#1", sources: [], state: "merged", updated: "", fp: "x" }],
+		outputs: [],
+	};
+	const diff = loadApp("recapBetween")(prev, facts);
+	expect(diff.limited).toBe(true);
+	expect(diff.newPending.length).toBe(1);
+	expect(diff.delivered.map((x: any) => x.name)).toEqual(["NewDone"]);
+	expect(diff.otherClosed.map((x: any) => x.name)).toEqual(["NewCancel"]);
+	expect(diff.prs).toEqual([]);
+	expect(diff.legacyPrs.map((x: any) => [x.label, x.change])).toEqual([["o/r#1", "merged"]]);
+	const run = loadApp(`(bad) => {
+		data = { today: "2026-12-15", generated: "2026-12-15T00:00:00Z", tasks: [], stats: { blocked: [], prs: [], you: { n: 0, tasks: [] } }, answered: [], actions: [] };
+		tasks = new Map(); replyTray = [];
+		const prev = { v: 3, ts: "bad", pending: [null, 7, "x"], blocked: "bad", ended: [null, ["x"], ["Good", "done"], "junk"], prs: [null, ["only"], ["T", "h", "open", "u", "fp"], "x"], outputs: [null, ["T"]] };
+		const d = recapBetween(prev, collectDeskFacts());
+		return { ok: !!d || d === null, bad };
+	}`, {});
+	expect(() => run("x")).not.toThrow();
+});
+
+test("总览与专注队列都先跨任务列拍板，再列动手，且归属与筛选不变", () => {
+	const opened = "2026-12-14T10:00:00Z", updated = "2026-12-14T12:00:00Z";
+	const item = { id: "T1", title: "A 的动手项", status: "等你", kind: "you", waitingOn: "", artifacts: [], updated, segs: [], after: [], who: [], hold: { d: [], v: [] }, idle: false };
+	const a = { name: "A", title: "任务 A", status: "进行中", closed: false, daily: false, ball: "you", updated, born: opened, items: [item], askLog: [{ n: 101, text: "A 要拍板", opened, item: "T1", options: [{ option: "行", consequence: "继续" }], recommend: "行", state: "open" }], outputs: [], proc: [], counts: {}, progress: { closed: 0 }, mine: { n: 2, asks: [101], items: ["T1"] } };
+	const b = { name: "B", title: "任务 B", status: "进行中", closed: false, daily: false, ball: "you", updated, born: opened, items: [], askLog: [{ n: 102, text: "B 要拍板", opened: "2026-12-14T11:00:00Z", options: [{ option: "好", consequence: "继续" }], recommend: "好", state: "open" }], outputs: [], proc: [], counts: {}, progress: { closed: 0 }, mine: { n: 1, asks: [102], items: [] } };
+	const snapshot = { today: "2026-12-15", generated: "2026-12-15T01:00:00Z", answered: [], actions: [], monitors: { tasks: {} }, tasks: [a, b], stats: { open: 2, shut: 0, today: [], blocked: [], chase: [], odd: [], prs: [], balls: { you: ["A", "B"], us: [], them: [], none: [] }, you: { n: 3, asks: 2, items: 1, oldest: opened, tasks: [{ task: "A", asks: [101], items: ["T1"] }, { task: "B", asks: [102], items: [] }] }, holds: { you: { d: 3, v: 0 }, others: [], idle: 0 } } };
+	const run = loadApp(`(snap, filter) => { data = snap; tasks = new Map(snap.tasks.map(t => [t.name, t])); flt = filter; return { html: pageNow(), list: pendingTickets().map(x => x.key) }; }`);
+	const all = run(snapshot, null);
+	const pos = (s: string) => all.html.indexOf(s);
+	expect(pos('data-scroll-ask="101"')).toBeGreaterThan(-1);
+	expect(pos('data-scroll-ask="102"')).toBeGreaterThan(pos('data-scroll-ask="101"'));
+	expect(pos('data-scroll-item="A/T1"')).toBeGreaterThan(pos('data-scroll-ask="102"'));
+	expect(all.html).toContain("3<span class=\"u\">件</span>");
+	expect(all.html).toContain("2 个任务");
+	expect(all.html.indexOf("先拍板 · 2")).toBeLessThan(all.html.indexOf("再动手 · 1"));
+	expect(all.html).toContain("data-scroll-item=\"A/T1\"");
+	expect(all.list).toEqual(["ask:A:101", "ask:B:102", "item:A:T1"]);
+	const none = run(snapshot, "none");
+	expect(none.html).not.toContain('data-scroll-ask="101"');
+	expect(none.html).not.toContain("先拍板 · 2");
+});
+
 
 test("待发送托盘记住复制过的回复，待办离开后自动清理", () => {
 	const store = new Map<string, string>();

@@ -43,7 +43,7 @@
     <div id="stale" role="status" hidden>看板服务在跑旧程序，重启常驻服务后生效</div>
     <main id="main" tabindex="-1"><div class="body"><p class="loading-line"><span class="spinner" aria-hidden="true"></span>正在读取任务表…</p><noscript>这个页面要开 JavaScript 才能显示。</noscript></div></main>
   </div>
-  <aside id="drawer" hidden aria-label="事项详情"></aside>
+  <aside id="drawer" hidden role="dialog" aria-modal="true" aria-labelledby="drawer-title"></aside>
   <div id="drawer-backdrop" class="backdrop" data-act="close" hidden></div>
 </div>
 <div id="focus" tabindex="-1" hidden role="dialog" aria-modal="true" aria-label="专注处理待办"></div>

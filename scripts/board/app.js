@@ -8,7 +8,8 @@ let data, costData, costLoading = false, costError = "", costFetchedAt = 0, rt, 
 // 注意力工具状态：专注队列、待发送回复托盘、离开后的变化回顾。都只在浏览器本地，不改任务表。
 let focusOpen = false, focusKey = null, focusLast = 0, focusDone = false;
 let replyTray = [], trayOpen = false;
-let recap = null, recapSeen = false;
+let recap = null, recapSeen = false, recapBase = null;
+let drawerOpener = null, popReturnFocus = null;
 const TRAY_KEY = "dispatch-desk-replies-v1", RECAP_KEY = "dispatch-desk-seen-v1";
 const folds = new Map();
 const STALE = "看板服务在跑旧程序，重启常驻服务后生效";
@@ -43,12 +44,17 @@ function fileLink(f, text = f.name) {
   return `<span class="dead" title="文件已不在任务材料里">${esc(text)}</span>`;
 }
 const outLink = o => o.ref ? fileLink(o, o.title) : `<span class="noref">${esc(o.title)}</span>`;
-const noOutput = (t, full = false) => t.lacksOutput
-  ? `<b>${full ? "已记完成，" : ""}还没登记正式产出</b>，等主会话补登记`
-  : /^完成/.test(t.status) ? "早于规则，没登记正式产出" : "未登记正式产出";
+const noOutput = (t, full = false) => endKind(t) !== "done"
+  ? "未登记正式产出"
+  : t.lacksOutput
+    ? `<b>${full ? "已记完成，" : ""}还没登记正式产出</b>，等主会话补登记`
+    : /^完成/.test(t.status) ? "早于规则，没登记正式产出" : "未登记正式产出";
 const BALL = { you: "等你", us: "在做", them: "等别人", none: "没人推" };
 const BALLS = Object.keys(BALL);
-const shut = () => data.tasks.filter(t => t.closed && !t.daily).sort((a, b) => (b.closedAt ?? b.updated).localeCompare(a.closedAt ?? a.updated));
+// 完成口径统一：只有明确记“完成/done”的任务才算交付；取消、不归我们、仅关闭仍算关闭，但不算交付。
+const closedAll = () => data.tasks.filter(t => t.closed && !t.daily).sort((a, b) => (b.closedAt ?? b.updated).localeCompare(a.closedAt ?? a.updated));
+const shut = () => closedAll().filter(t => endKind(t) === "done");
+const todayDelivered = () => { const names = new Set(data.stats?.today ?? []); return shut().filter(t => names.has(t.name)); };
 const pick = (ids, list, key) => ids.map(id => list.find(x => x[key] === id));
 const mineOf = (t, m = t.mine) => ({ asks: pick(m.asks, t.askLog, "n"), items: pick(m.items, t.items, "id"), n: t.mine.n });
 const SEG = ORDER.slice(0, 6);
@@ -99,6 +105,7 @@ function setSide(open) {
 // ---------- 骨架 ----------
 function chrome(r) {
   const st = data.stats, n = st.you.n;
+  const doneN = shut().length;
   const bad = sick(data), warn = data.monitors.health.some(h => h.state === "partial");
   const nav = (mobile) => {
     const item = (page, href, label, icon, badge = "", alert = false, title = "") => {
@@ -110,7 +117,7 @@ function chrome(r) {
     const feedsBadge = mobile ? (feedsAlert ? "!" : "") : "";
     return item("now", "#/", "总览", "home", n ? String(n) : "", !!n, n ? `等你 ${n} 件` : "") +
       item("map", "#/map", mobile ? "进度" : "进度图", "map") +
-      item("done", "#/done", "交付", "done", String(st.shut)) +
+      item("done", "#/done", "交付", "done", String(doneN)) +
       item("cost", "#/cost", "开销", "cost") +
       (mobile ? item("feeds", "#/feeds", "接收", "inbox", feedsBadge, feedsAlert, "接收与分拣") : "");
   };
@@ -149,7 +156,7 @@ function side(r) {
   if (count) count.textContent = `${st.open} 个未关`;
   return `<div class="sh"><span>按轮到谁</span></div>`
     + BALLS.map(sec).join("")
-    + `<div class="sh"><span>已交付 · ${st.shut} 个</span><button data-fold="side" aria-expanded="${so}">${so ? "收起" : "展开"}</button></div>${so ? closed.map(row).join("") : ""}`;
+    + `<div class="sh"><span>已交付 · ${closed.length} 个</span><button data-fold="side" aria-expanded="${so}">${so ? "收起" : "展开"}</button></div>${so ? closed.map(row).join("") : ""}`;
 }
 
 // ---------- 总览 ----------
@@ -249,9 +256,10 @@ const ledgerRow = (t, b) => {
 const shipRow = t => {
   const tc = taskCostOf(t.name);
   const m = tc?.byModel?.[0]?.model;
+  const kind = endKind(t);
   return `<article class="srow" data-go="${enc(t.name)}" tabindex="0" role="link" aria-label="打开任务：${esc(labelOf(t))}"><div><div class="nm">${esc(labelOf(t))}</div>${codeOf(t) ? `<span class="ti mono">${esc(codeOf(t))}</span>` : ""}</div>
   <div>${(t.outputs ?? []).length ? t.outputs.map(o => `<div class="out"><span class="k">${esc(o.kind)}</span>${outLink(o)}</div>`).join("") : `<span class="miss">${noOutput(t)}</span>`}</div>
-  <div class="meta">${esc(t.status)} · ${hm(t.closedAt ?? t.updated).slice(6)}${tc?.total.calls ? ` · <b class="cost-inline">${m ? `${esc(shortModel(m))} ` : ""}${fmtUsd(tc.total.usd)}</b>` : ""}<br>${[t.reopens && `重开过 ${t.reopens} 次`, `过程产物 ${t.proc?.length ?? 0}`].filter(Boolean).join(" · ")}</div></article>`;
+  <div class="meta"><b class="ship-tag ${kind}">${END_TAG[kind] || END_TAG.closed}</b> · ${esc(t.status)} · ${hm(t.closedAt ?? t.updated).slice(6)}${tc?.total.calls ? ` · <b class="cost-inline">${m ? `${esc(shortModel(m))} ` : ""}${fmtUsd(tc.total.usd)}</b>` : ""}<br>${[t.reopens && `重开过 ${t.reopens} 次`, `过程产物 ${t.proc?.length ?? 0}`].filter(Boolean).join(" · ")}</div></article>`;
 };
 
 const FLT = { you: "等你的事", blocked: "有事项卡住的任务", chase: "催办到期的任务", us: "在做的任务", them: "等别人的任务", none: "没人推的任务", today: "今天交付的任务" };
@@ -262,28 +270,25 @@ function moreOn(t) {
   return [...t.items.filter(i => refs.has(i.id)), ...chase.filter(r => r.task === t.name && r.url).map(r => ({ id: r.id, title: "PR 没有事项在追", kind: "waiting", url: r.url }))];
 }
 // ---------- 专注队列：一次只处理一件非你不可的事 ----------
-function orderedYouGroups(st = data.stats) {
-  const groups = (st?.you?.tasks ?? []).map(m => ({ t: T(m.task), ids: m })).filter(({ t }) => t);
-  // 先拍板、后动手：拍板在等一个人回话，会挡住负责 agent；动手是用户自己的事。
-  const ticketOrder = ({ t, ids }) => {
-    const ask = ids.asks.map(n => t.askLog.find(a => a.n === n && a.state === "open")).filter(Boolean).sort((a, b) => String(a.opened ?? "").localeCompare(String(b.opened ?? "")))[0];
-    if (ask) return [0, String(ask.opened ?? "")];
-    const it = ids.items.map(id => t.items.find(i => i.id === id)).filter(Boolean).sort((a, b) => String(a.updated ?? "").localeCompare(String(b.updated ?? "")))[0];
-    return [1, String(it?.updated ?? "")];
-  };
-  groups.sort((a, b) => { const [ra, ta] = ticketOrder(a), [rb, tb] = ticketOrder(b); return ra - rb || String(ta).localeCompare(String(tb)); });
-  return groups;
+// 先跨所有任务列拍板，再跨所有任务列动手；每组仍带着自己的任务，归属、任务数和筛选都不会乱。
+function pendingByTask(st = data.stats) {
+  const buckets = (st?.you?.tasks ?? []).map(m => {
+    const t = T(m.task);
+    const asks = (m.asks ?? []).map(n => t?.askLog.find(a => a.n === n && a.state === "open")).filter(Boolean).sort((a, b) => String(a.opened ?? "").localeCompare(String(b.opened ?? "")));
+    const items = (m.items ?? []).map(id => t?.items.find(i => i.id === id)).filter(Boolean).sort((a, b) => String(a.updated ?? "").localeCompare(String(b.updated ?? "")));
+    return t ? { t, asks, items } : null;
+  }).filter(Boolean);
+  const askGroups = buckets.filter(g => g.asks.length).sort((a, b) => String(a.asks[0].opened ?? "").localeCompare(String(b.asks[0].opened ?? "")) || a.t.name.localeCompare(b.t.name));
+  const itemGroups = buckets.filter(g => g.items.length).sort((a, b) => String(a.items[0].updated ?? "").localeCompare(String(b.items[0].updated ?? "")) || a.t.name.localeCompare(b.t.name));
+  return { askGroups, itemGroups };
 }
 function pendingTickets() {
   const st = data?.stats;
   if (!st?.you) return [];
   const out = [];
-  for (const { t, ids } of orderedYouGroups(st)) {
-    const asks = ids.asks.map(n => t.askLog.find(a => a.n === n && a.state === "open")).filter(Boolean).sort((a, b) => String(a.opened ?? "").localeCompare(String(b.opened ?? "")));
-    const items = ids.items.map(id => t.items.find(i => i.id === id)).filter(Boolean).sort((a, b) => String(a.updated ?? "").localeCompare(String(b.updated ?? "")));
-    for (const a of asks) out.push({ type: "ask", t, a, key: `ask:${t.name}:${a.n}` });
-    for (const i of items) out.push({ type: "item", t, i, key: `item:${t.name}:${i.id}` });
-  }
+  const { askGroups, itemGroups } = pendingByTask(st);
+  for (const { t, asks } of askGroups) for (const a of asks) out.push({ type: "ask", t, a, key: `ask:${t.name}:${a.n}` });
+  for (const { t, items } of itemGroups) for (const i of items) out.push({ type: "item", t, i, key: `item:${t.name}:${i.id}` });
   return out;
 }
 
@@ -408,45 +413,146 @@ function advanceAfterCopy(fromKey) {
   }
   focusDone = true; renderFocus();
 }
-function handleFocusCopy(text, el, advance) {
+async function handleFocusCopy(text, el, advance) {
   const cur = focusModel().cur;
-  if (!cur) return;
-  void copy(text, el);
+  if (!cur) return false;
+  const ok = await copy(text, el);
+  if (!ok) return false;
   if (cur.type === "ask") addReply(cur.key, cur.t.name, labelOf(cur.t), cur.a.n, cut(cur.a.pend?.title ?? cur.a.text, 140), text);
   if (advance) setTimeout(() => advanceAfterCopy(cur.key), 300);
   else setTimeout(() => { if (focusOpen) renderFocus(); }, 700);
+  return true;
 }
 
-// ---------- 离开后的变化回顾：只在浏览器本地记住上次离开时的状态 ----------
-function deskSnapshot() {
+// ---------- 离开后的变化回顾：只存最小快照；旧快照兼容 ----------
+const END_LABEL = { done: "完成", cancelled: "取消", notours: "不归我们", closed: "仅关闭" };
+const END_TAG = { done: "完成 · 交付", cancelled: "取消", notours: "不归我们", closed: "仅关闭" };
+const PR_STATE_LABEL = { open: "在途", merged: "已合并", closed: "已关闭" };
+const PR_CHANGE = { merged: ["实际合并", "green"], recorded: ["已记录", "cool"], state: ["状态有变化", "amber"], activity: ["有动态", "warm"], updated: ["有更新", "cool"] };
+const linksIn = s => [...String(s ?? "").matchAll(/https?:\/\/(?:(?:www\.)?github\.com\/[^/\s?#]+\/[^/\s?#]+\/pull\/\d+|dev\.azure\.com\/[^/\s?#]+\/[^/\s?#]+\/_git\/[^/\s?#]+\/pullrequest\/\d+|[^/\s?#]+\/[^/\s?#]+\/[^/\s?#]+\/pulls\/\d+)/gi)].map(m => m[0]);
+function sig(s) { let a = 2166136261 >>> 0, b = 5381 >>> 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 16777619) >>> 0; b = (Math.imul(b, 33) + c) >>> 0; } return a.toString(36) + b.toString(36); }
+function normPrUrl(raw) { const s = String(raw ?? "").trim(); if (!/^https?:\/\//i.test(s)) return ""; const clean = s.replace(/[?#].*$/, "").replace(/\/+$/, ""); const m = /^(https?:\/\/)([^/]+)(.*)$/i.exec(clean); return m ? `${m[1].toLowerCase()}${m[2].toLowerCase()}${m[3]}` : ""; }
+function prShort(url) { const u = String(url ?? ""); const gh = /github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/i.exec(u); if (gh) return `${gh[1]}#${gh[2]}`; const gt = /^https?:\/\/[^/]+\/[^/]+\/([^/]+)\/pulls\/(\d+)/i.exec(u); if (gt) return `${gt[1]}#${gt[2]}`; const ado = /dev\.azure\.com\/[^/]+\/[^/]+\/_git\/([^/]+)\/pullrequest\/(\d+)/i.exec(u); if (ado) return `${ado[1]}!${ado[2]}`; try { const p = new URL(u); return `${p.hostname}${p.pathname}`.replace(/\/$/, ""); } catch { return u; } }
+// 关闭不等于交付：只有明确记完成的任务才算交付；取消、不归我们、仅关闭分开数。
+function endKind(t) { if (!t?.closed) return "open"; const s = String(t.status ?? "").trim(); if (/^(完成|已完成|done)/i.test(s)) return "done"; if (/^(取消|cancelled|canceled)/i.test(s)) return "cancelled"; if (/^不归我们/.test(s)) return "notours"; return "closed"; }
+function fallbackTaskPrs(t) {
+  const rows = new Map();
+  const add = (raw, source) => { for (const link of linksIn(raw)) { const url = normPrUrl(link); if (!url) continue; const k = source === "watch" || source === "产出" ? source : source; if (!rows.has(url)) rows.set(url, { key: url, url, label: prShort(url), from: [] }); const e = rows.get(url); if (source && !e.from.includes(source)) e.from.push(source); } };
+  for (const w of t.watch ?? []) add(w, "watch");
+  for (const o of t.outputs ?? []) add(o.url || o.ref || "", "产出");
+  for (const i of t.items ?? []) { add(i.pr, i.id); add(i.source, i.id); for (const a of i.artifacts ?? []) if (a.url) add(a.url, i.id); }
+  return [...rows.values()];
+}
+function collectDeskFacts() {
+  const ts = Date.now();
+  const pending = pendingTickets();
+  const blocked = (data?.stats?.blocked ?? []).map(r => { const t = T(r.task), i = t?.items.find(x => x.id === r.id); return { key: `${r.task}/${r.id}`, task: r.task, taskName: labelOf(t) || r.task, id: r.id, title: i?.title ?? r.id }; });
+  const ended = (data?.tasks ?? []).filter(t => t.closed && !t.daily).map(t => ({ name: t.name, kind: endKind(t), title: labelOf(t) || t.name, status: t.status || "", t }));
+  const prs = [];
+  for (const t of data?.tasks ?? []) {
+    const rows = Array.isArray(t.prs) ? t.prs : fallbackTaskPrs(t);
+    for (const p of rows) {
+      const url = normPrUrl(p.url); if (!url) continue;
+      const out = (t.outputs ?? []).find(o => o.kind === "PR" && linksIn(`${o.url ?? ""} ${o.ref ?? ""}`).some(x => normPrUrl(x) === url));
+      const sources = [...new Set([...(Array.isArray(p.from) ? p.from : []).map(String), ...(out ? ["产出"] : [])])].sort();
+      const label = p.label || prShort(url);
+      const title = out?.title || "";
+      const state = ["open", "merged", "closed"].includes(p.state) ? p.state : "";
+      const updated = typeof p.updated === "string" ? p.updated : "";
+      // 故意不取 seen：轮询时间不是 PR 的变化。
+      const fp = sig([label, title, sources.join(",")].join("|"));
+      prs.push({ url, hash: sig(`pr|${url}`), task: t.name, taskName: labelOf(t) || t.name, title: title || label, label, sources, state, updated, fp });
+    }
+  }
+  const outputs = [];
+  for (const t of data?.tasks ?? []) for (const o of t.outputs ?? []) {
+    // 正式产出与 src/table.ts 的 changedOutputs 一样以标题为身份：同任务同标题换 ref/kind 算更新，不算新增。
+    const title = String(o.title ?? "");
+    const id = sig(title || `${o.kind || ""}|${o.path || o.url || o.ref || ""}`);
+    const fp = sig([o.kind, o.title || "", o.path || o.url || o.ref || ""].join("|"));
+    const p = linksIn(`${o.url ?? ""} ${o.ref ?? ""}`)[0];
+    outputs.push({ ...o, task: t.name, taskName: labelOf(t) || t.name, id, fp, prUrl: p ? normPrUrl(p) : "" });
+  }
+  return { ts, pending, blocked, ended, prs, outputs };
+}
+function snapshotFromFacts(f) {
   return {
-    ts: Date.now(),
-    pending: pendingTickets().map(x => x.key).sort(),
-    closed: (data?.tasks ?? []).filter(t => t.closed && !t.daily).map(t => t.name).sort(),
-    blocked: (data?.stats?.blocked ?? []).map(r => `${r.task}/${r.id}`).sort(),
+    v: 3, ts: f.ts,
+    pending: f.pending.map(x => x.key).sort(),
+    blocked: f.blocked.map(x => x.key).sort(),
+    ended: f.ended.map(x => [x.name, x.kind]).sort((a, b) => a[0].localeCompare(b[0])),
+    prs: f.prs.map(x => [x.task, x.hash, x.state, x.updated, x.fp]).sort(),
+    outputs: f.outputs.map(x => [x.task, x.id, x.fp]).sort(),
   };
 }
-function recapDiff(prev, now) {
-  const prevPending = new Set(prev?.pending ?? []), nowPending = new Set(now?.pending ?? []);
-  const prevClosed = new Set(prev?.closed ?? []), prevBlocked = new Set(prev?.blocked ?? []);
-  return {
-    gapMs: Math.max(0, (now?.ts ?? 0) - (prev?.ts ?? 0)),
-    newPending: (now?.pending ?? []).filter(k => !prevPending.has(k)).length,
-    cleared: (prev?.pending ?? []).filter(k => !nowPending.has(k)).length,
-    newClosed: (now?.closed ?? []).filter(n => !prevClosed.has(n)).length,
-    newBlocked: (now?.blocked ?? []).filter(n => !prevBlocked.has(n)).length,
-  };
+function deskSnapshot() { return snapshotFromFacts(collectDeskFacts()); }
+function recapBetween(prev, facts) {
+  if (!prev || typeof prev !== "object" || Array.isArray(prev)) return null;
+  const prevTs = Number.isFinite(Number(prev.ts)) ? Number(prev.ts) : 0;
+  const isV3 = Number(prev.v) === 3;
+  const strings = v => Array.isArray(v) ? v.filter(x => typeof x === "string") : [];
+  const prevPending = new Set(strings(prev.pending));
+  const nowKeys = new Set(facts.pending.map(x => x.key));
+  const newPending = facts.pending.filter(x => !prevPending.has(x.key));
+  const cleared = [...prevPending].filter(k => !nowKeys.has(k)).length;
+  const prevEndedRows = Array.isArray(prev.ended) ? prev.ended.filter(e => Array.isArray(e) && typeof e[0] === "string") : [];
+  const prevLegacyClosed = Array.isArray(prev.closed) ? strings(prev.closed) : [];
+  const hasEnded = Array.isArray(prev.ended) || Array.isArray(prev.closed);
+  const prevEndedNames = new Set([...prevEndedRows.map(e => e[0]), ...prevLegacyClosed]);
+  const newEnded = hasEnded ? facts.ended.filter(x => !prevEndedNames.has(x.name)) : [];
+  const delivered = newEnded.filter(x => x.kind === "done");
+  const otherClosed = newEnded.filter(x => x.kind !== "done");
+  const prevBlocked = new Set(strings(prev.blocked));
+  const blocked = facts.blocked.filter(x => !prevBlocked.has(x.key));
+  const prevPrRows = isV3 && Array.isArray(prev.prs) ? prev.prs.filter(e => Array.isArray(e) && typeof e[0] === "string" && typeof e[1] === "string") : [];
+  const prevOutRows = isV3 && Array.isArray(prev.outputs) ? prev.outputs.filter(e => Array.isArray(e) && typeof e[0] === "string" && typeof e[1] === "string") : [];
+  const hasPrs = isV3 && Array.isArray(prev.prs) && !(prev.prs.length > 0 && prevPrRows.length === 0);
+  const hasOutputs = isV3 && Array.isArray(prev.outputs) && !(prev.outputs.length > 0 && prevOutRows.length === 0);
+  const limited = !hasPrs || !hasOutputs || !hasEnded;
+  const prChanges = [], legacyPrs = [];
+  if (hasPrs) {
+    // v3: [task, hash, state, updated, fp]，只存状态与动态时间，不存轮询时间 seen。
+    const prevPr = new Map(prevPrRows.map(e => [`${e[0]}|${e[1]}`, { state: typeof e[2] === "string" ? e[2] : "", updated: typeof e[3] === "string" ? e[3] : "", fp: typeof e[4] === "string" ? e[4] : "" }]));
+    for (const p of facts.prs) {
+      const old = prevPr.get(`${p.task}|${p.hash}`);
+      if (!old) {
+        if (p.state === "merged") prChanges.push({ ...p, change: "merged", detail: "新增记录 · 当前状态已合并" });
+        else prChanges.push({ ...p, change: "recorded", detail: p.state ? `新增记录 · 当前状态：${PR_STATE_LABEL[p.state]}` : "新增记录 · 状态未读到" });
+      } else if (p.state === "merged" && old.state !== "merged") {
+        prChanges.push({ ...p, change: "merged", detail: old.state ? `状态：${PR_STATE_LABEL[old.state] || old.state} → 已合并` : "当前状态已合并" });
+      } else if (old.state && p.state && old.state !== p.state) {
+        prChanges.push({ ...p, change: "state", detail: `状态：${PR_STATE_LABEL[old.state] || old.state} → ${PR_STATE_LABEL[p.state] || p.state}` });
+      } else if (old.updated && p.updated && old.updated !== p.updated) {
+        prChanges.push({ ...p, change: "activity", detail: "PR 更新时间有变化（不等于新提交）" });
+      } else if (old.fp !== p.fp) {
+        prChanges.push({ ...p, change: "updated", detail: "PR 登记信息有更新" });
+      }
+    }
+  } else {
+    // 旧快照没有 PR 历史：只展示当前可核实的登记与状态，绝不判断新增或状态变化。
+    for (const p of facts.prs) legacyPrs.push({ ...p, change: p.state === "merged" ? "merged" : "recorded", detail: p.state ? `当前状态：${PR_STATE_LABEL[p.state]}` : "当前状态未读到" });
+  }
+  let outputChanges = [];
+  if (hasOutputs) {
+    const prevOut = new Map(prevOutRows.map(e => [`${e[0]}|${e[1]}`, typeof e[2] === "string" ? e[2] : ""]));
+    outputChanges = facts.outputs.map(o => { const old = prevOut.get(`${o.task}|${o.id}`); if (old === undefined) return { ...o, change: "added", detail: "新增" }; if (old !== o.fp) return { ...o, change: "updated", detail: "更新" }; return null; }).filter(Boolean);
+    outputChanges = outputChanges.filter(o => !(o.kind === "PR" && o.prUrl && facts.prs.some(p => p.url === o.prUrl)));
+  }
+  const total = newPending.length + cleared + delivered.length + otherClosed.length + blocked.length + prChanges.length + outputChanges.length;
+  if (!total) return null;
+  return { gapMs: Math.max(0, facts.ts - prevTs), newPending, cleared, delivered, otherClosed, blocked, prs: prChanges, legacyPrs, outputs: outputChanges, limited };
 }
-function readRecap(now) {
+function initRecap() {
   const raw = safeGet(RECAP_KEY);
   let prev = null;
   try { prev = raw ? JSON.parse(raw) : null; } catch {}
-  if (!prev || typeof prev !== "object") { safeSet(RECAP_KEY, JSON.stringify(now)); return null; }
-  const diff = recapDiff(prev, now);
-  if (!diff.newPending && !diff.cleared && !diff.newClosed && !diff.newBlocked) return null;
-  return diff;
+  const facts = collectDeskFacts();
+  if (!prev || typeof prev !== "object" || Array.isArray(prev)) { recapBase = snapshotFromFacts(facts); safeSet(RECAP_KEY, JSON.stringify(recapBase)); recap = null; return; }
+  recapBase = prev; recap = recapBetween(prev, facts);
 }
-function saveSeen() { if (data?.stats) safeSet(RECAP_KEY, JSON.stringify(deskSnapshot())); }
+function refreshRecap() { if (recapSeen && recapBase) recap = recapBetween(recapBase, collectDeskFacts()); }
+function acknowledgeRecap() { recap = null; recapBase = deskSnapshot(); safeSet(RECAP_KEY, JSON.stringify(recapBase)); folds.delete("recap"); }
+function saveSeen(force = false) { if (!data?.stats) return; if (recap && !force) return; safeSet(RECAP_KEY, JSON.stringify(deskSnapshot())); }
 function recapGap(ms) {
   if (ms < 60e3) return "一小会儿";
   if (ms < 3600e3) return `${Math.max(1, Math.round(ms / 60e3))} 分钟`;
@@ -455,32 +561,63 @@ function recapGap(ms) {
 }
 function recapBanner() {
   if (!recap) return "";
-  const gap = recapGap(recap.gapMs);
+  const r = recap, gap = recapGap(r.gapMs);
   const chips = [
-    recap.newPending ? `<button class="rc-chip warm" data-flt="you" title="只看需要你的事"><b>+${recap.newPending}</b> 件新待办</button>` : "",
-    recap.cleared ? `<span class="rc-chip muted"><b>−${recap.cleared}</b> 件离开待办</span>` : "",
-    recap.newClosed ? `<a class="rc-chip green" href="#/done"><b>+${recap.newClosed}</b> 个交付</a>` : "",
-    recap.newBlocked ? `<button class="rc-chip red" data-flt="blocked" title="只看有卡住事项的任务"><b>+${recap.newBlocked}</b> 处新卡住</button>` : "",
+    r.prs.length ? `<span class="rc-chip cool"><b>${r.prs.length}</b> 项 PR 变化</span>` : "",
+    r.outputs.length ? `<span class="rc-chip"><b>${r.outputs.length}</b> 份产出变化</span>` : "",
+    r.newPending.length ? `<span class="rc-chip warm"><b>+${r.newPending.length}</b> 件新待办</span>` : "",
+    r.blocked.length ? `<span class="rc-chip red"><b>+${r.blocked.length}</b> 处新卡住</span>` : "",
+    r.delivered.length ? `<span class="rc-chip green"><b>+${r.delivered.length}</b> 个交付</span>` : "",
+    r.otherClosed.length ? `<span class="rc-chip muted"><b>${r.otherClosed.length}</b> 个其他关闭</span>` : "",
+    r.cleared ? `<span class="rc-chip muted"><b>−${r.cleared}</b> 件离开待办</span>` : "",
   ].filter(Boolean).join("");
-  return `<div class="recap" role="status"><span class="recap-spark">${ic("spark", 17)}</span><div class="recap-main"><div class="recap-title">${gap === "一小会儿" ? "刚刚这一小会儿，调度台有新变化" : `你离开的 ${gap}里，调度台有新变化`}</div><div class="recap-chips">${chips}</div></div><button class="recap-ok" data-act="recap-ok" title="收起这次回顾">知道了</button></div>`;
+  const taskLink = name => name ? `<a class="lk" href="#/t/${enc(name)}">任务 →</a>` : "";
+  const prRow = p => {
+    const [tag, cls] = PR_CHANGE[p.change] || PR_CHANGE.recorded;
+    const main = p.title && p.title !== p.label ? p.title : p.label;
+    const meta = [p.title && p.title !== p.label ? p.label : "", p.taskName, p.detail].filter(Boolean).join(" · ");
+    return `<li class="rc-item"><span class="rc-tag ${cls}">${tag}</span><div class="rc-item-main"><b>${esc(main)}</b><span class="rc-meta">${esc(meta)}</span></div><span class="rc-links"><a class="lk" href="${esc(p.url)}" target="_blank" rel="noopener">打开 PR ↗</a>${taskLink(p.task)}</span></li>`;
+  };
+  const prRows = r.prs.map(prRow).join("");
+  const legacyRows = (r.legacyPrs || []).map(prRow).join("");
+  const outRows = r.outputs.map(o => { const target = o.url || o.path; const link = target ? fileLink({ path: o.path, url: o.url, name: o.title || o.kind }, o.title || o.kind) : (o.ref && /^https?:\/\//.test(o.ref) ? `<a class="lk" href="${esc(o.ref)}" target="_blank" rel="noopener">${esc(o.title || o.kind)} ↗</a>` : esc(o.title || o.kind)); return `<li class="rc-item"><span class="rc-tag ${o.change === "added" ? "cool" : "amber"}">${o.change === "added" ? "新增" : "更新"}</span><div class="rc-item-main"><b>${esc(o.kind)} · ${link}</b><span class="rc-meta">${esc(o.taskName)}${o.detail ? ` · ${esc(o.detail)}` : ""}</span></div><span class="rc-links">${taskLink(o.task)}</span></li>`; }).join("");
+  const pendingRows = r.newPending.map(x => { const isAsk = x.type === "ask"; const title = isAsk ? (x.a.pend?.title ?? x.a.text) : (x.i.pend?.title ?? x.i.title); const href = isAsk ? `#/t/${enc(x.t.name)}/asks` : `#/t/${enc(x.t.name)}`; return `<li class="rc-item"><span class="rc-tag warm">${isAsk ? "拍板" : "动手"}</span><div class="rc-item-main"><b>${esc(title)}</b><span class="rc-meta">${esc(labelOf(x.t))}${isAsk ? ` · #${x.a.n}` : ` · ${esc(x.i.id)}`}</span></div><span class="rc-links"><a class="lk" href="${href}">去任务 →</a></span></li>`; }).join("");
+  const blockRows = r.blocked.map(b => `<li class="rc-item"><span class="rc-tag red">卡住</span><div class="rc-item-main"><b>${esc(b.title)}</b><span class="rc-meta">${esc(b.taskName)} · ${esc(b.id)}</span></div><span class="rc-links"><a class="lk" href="#/t/${enc(b.task)}">去任务 →</a></span></li>`).join("");
+  const endedMeta = x => { const s = String(x.status ?? "").trim(); const badge = END_TAG[x.kind] || END_LABEL[x.kind] || x.kind; if (!s || s === x.title || s === badge || s === END_LABEL[x.kind] || (x.kind === "closed" && /^closed$/i.test(s)) || (x.kind === "done" && /^(完成|已完成|done)$/i.test(s))) return ""; return `<span class="rc-meta">${esc(s)}</span>`; };
+  const doneRows = r.delivered.map(x => `<li class="rc-item"><span class="rc-tag green">${END_TAG.done}</span><div class="rc-item-main"><b>${esc(x.title)}</b>${endedMeta(x)}</div><span class="rc-links">${taskLink(x.name)}</span></li>`).join("");
+  const otherRows = r.otherClosed.map(x => `<li class="rc-item"><span class="rc-tag muted">${END_TAG[x.kind] || END_LABEL[x.kind] || "仅关闭"}</span><div class="rc-item-main"><b>${esc(x.title)}</b>${endedMeta(x)}</div><span class="rc-links">${taskLink(x.name)}</span></li>`).join("");
+  const section = (title, rows, note = "") => rows ? `<section class="rc-section"><h4>${title}${note ? `<small>${note}</small>` : ""}</h4><ul class="rc-list">${rows}</ul></section>` : "";
+  const left = [section("PR 变化", prRows), section("PR（旧快照无历史，仅列当前可核实记录）", legacyRows), section("正式产出", outRows)].filter(Boolean).join("");
+  const right = [section("新增待办", pendingRows), section("新增卡点", blockRows), section("已完成 · 计入交付", doneRows), section("其他关闭（不算交付）", otherRows)].filter(Boolean).join("");
+  const open = folds.get("recap") ?? false;
+  return `<details class="recap" data-g="recap"${open ? " open" : ""}><summary class="recap-summary"><span class="recap-spark">${ic("spark", 17)}</span><span class="recap-main"><span class="recap-title">${gap === "一小会儿" ? "刚刚这一小会儿，调度台有新变化" : `你离开的 ${gap}里，调度台有新变化`}</span><span class="recap-chips">${chips}</span></span><span class="recap-toggle"><span class="recap-toggle-text">${open ? "收起明细" : "展开明细"}</span><i aria-hidden="true">▾</i></span></summary><div class="recap-body"><div class="rc-cols"><div class="rc-col">${left}</div><div class="rc-col">${right}</div></div>${r.limited ? `<p class="rc-note">旧版快照没有完整的 PR / 产出历史；本次只把当前可核实的记录和能确定的关闭变化列出，不推测新增、状态变化或合并。PR 与产出变化从现在起开始追踪。</p>` : ""}<div class="rc-foot"><span>PR 状态来自任务表轮询记录；「有动态」只表示 updated 时间变化，不等于新提交；没有状态记录不等于合并。</span><button class="btn small" data-act="recap-ok">知道了</button></div></div></details>`;
 }
+
+
 
 function pageNow() {
   const st = data.stats, { n, asks: na, items: ni, oldest } = st.you;
   const { balls } = st;
   const filtered = st[flt];
   const hit = t => !flt || flt === t.ball || (Array.isArray(filtered) && filtered.some(ref => ref.task === t.name));
-  const groups = orderedYouGroups(st).filter(({ t }) => hit(t));
+  const buckets = pendingByTask(st);
+  const askGroups = buckets.askGroups.filter(({ t }) => hit(t));
+  const itemGroups = buckets.itemGroups.filter(({ t }) => hit(t));
+  const pendingTaskCount = new Set([...askGroups, ...itemGroups].map(g => g.t.name)).size;
+  const askCount = askGroups.reduce((s, g) => s + g.asks.length, 0);
+  const itemCount = itemGroups.reduce((s, g) => s + g.items.length, 0);
+  const pendingTicketCount = askCount + itemCount;
   const by = k => balls[k].map(T).filter(hit).sort((a, b) => b.updated.localeCompare(a.updated));
   const us = by("us"), them = by("them"), none = by("none");
-  const td = !flt || flt === "today" ? st.today.map(T) : [];
+  const todayDone = todayDelivered();
+  const td = !flt || flt === "today" ? todayDone : [];
   const names = l => [...new Set(l.map(x => labelOf(T(x.task)) || x.task))].join("、");
   const calm = [balls.us.length && `${balls.us.length} 个在做`, balls.them.length && `${balls.them.length} 个等别人`, balls.none.length && `${balls.none.length} 个没人推`].filter(Boolean).join("，");
   const tile = (k, label, num, unit, sub, cls) => `<button class="tile${num ? ` hot ${cls}` : ""}${flt === k ? " on" : ""}" data-flt="${k}" title="点一下只看这些"><span class="lb">${label}</span><span class="n"><b>${num}</b><i>${unit}</i></span><span class="ds">${esc(sub)}</span></button>`;
   const tiles = tile("blocked", "卡住", st.blocked.length, "项", st.blocked.length ? `在 ${names(st.blocked)}` : "无阻塞", "red")
     + tile("chase", "催办到期", st.chase.length, "项", st.chase.length ? `归主会话催` : "无到期", "amber")
     + tile("none", "没人推", balls.none.length, "个", balls.none.length ? "未开工或搁置" : "都在推进", "")
-    + tile("today", "今天交付", st.today.length, "个", `已关闭 ${st.shut} 个`, "cold");
+    + tile("today", "今天交付", todayDone.length, "个", `已交付 ${shut().length} 个`, "cold");
   const sn = (k, label, num, unit = "个") => `<button class="sn${num ? "" : " zero"}${flt === k ? " on" : ""}" data-flt="${k}" aria-pressed="${flt === k}">${label}<b>${num}</b>${unit}</button>`;
   const mix = BALLS.map(k => {
     const count = balls[k].length;
@@ -491,24 +628,28 @@ function pageNow() {
     <span class="sep"></span>
     <button class="sn${st.odd.length ? "" : " zero"}" data-jump="odd"${st.odd.length ? "" : " disabled"}>账面要整理<b>${st.odd.length}</b>处</button></div></div>`;
   const band = (k, title, num, unit, sub, body) => `<section class="band b-${k}"><div class="gut"><b>${title}</b><span class="n">${num}<span class="u">${unit}</span></span><small>${sub}</small></div><div>${body}</div></section>`;
-  const gn = flt && flt !== "you" ? groups.reduce((s, { t }) => s + t.mine.n, 0) : n;
+  const gn = pendingTicketCount;
   const oo = folds.get("odd") ?? false, fo = folds.get("foot") ?? false;
   const ans = (data.answered ?? []).filter(a => a.by === "operator");
   const actions = data.actions ?? [];
-  const shown = groups.length + us.length + them.length + none.length + td.length;
+  const shown = pendingTaskCount + us.length + them.length + none.length + td.length;
   const headline = flt ? FLT[flt] : n ? (na && ni ? `${na} 件拍板，${ni} 件动手` : na ? `${na} 件拍板` : `${ni} 件动手`) : "目前没有需要你处理的事";
   const lede = flt
     ? (shown ? `当前列出 ${shown} 个任务；点下面的分类可以换一个视角。` : "这个视角下现在没有任务。")
     : n
       ? `最久等了 <b>${ago(oldest).replace("前", "")}</b>。${st.chase.length ? `另有 <b>${st.chase.length}</b> 项催办到期，归主会话跟进。` : ""}`
       : `${calm ? `${calm}。` : "没有未关闭的任务。"}${st.chase.length ? `另有 <b>${st.chase.length}</b> 项催办到期，归主会话跟进。` : ""}`;
-  const overviewCopy = `<div class="overview-copy">${recapBanner()}<div class="eye">${esc(data.today)} · 总览 · 数据截至 ${hm(data.generated)}</div>
+  const overviewCopy = `<div class="overview-copy"><div class="eye">${esc(data.today)} · 总览 · 数据截至 ${hm(data.generated)}</div>
       <h1>${esc(headline)}</h1><p class="lede">${lede}</p>
       ${!flt && n ? `<div class="overview-actions"><button class="btn primary focus-enter" data-act="focus-open">${ic("focus", 14)} 进入专注队列 <b>${n}</b></button><button class="btn" data-flt="you">只看需要你的</button><span class="pill-note">${ni ? `${ni} 件要你动手` : "全部是拍板"}${na && ni ? ` · ${na} 件要你拍板` : ""}</span></div>` : ""}
     </div>`;
   const control = `<div class="control-bar">${dist}${flt ? "" : holdChips(true)}</div>`;
-  const ticketBand = `${groups.length ? band("you", flt && flt !== "you" ? "相关待办" : "需要你处理", gn, "件", `${groups.length} 个任务`, groups.map(({ t, ids }) => { const m = mineOf(t, ids), more = moreOn(t); return `<div class="grp" id="g-${enc(t.name)}"><div class="gh"><a href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${codeOf(t) ? `<span class="code">${esc(codeOf(t))}</span>` : ""}${t.closed ? "<span>任务已关闭</span>" : ""}</div>${more.length ? `<div class="tk-more"><span>这个任务另有：</span>${more.map(i => `${i.url ? `<a class="lk" href="${esc(i.url)}" target="_blank" rel="noopener">${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</a>` : `<button class="lk" data-item="${enc(t.name)}/${enc(i.id)}">${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</button>`}<span class="tagl">${i.kind === "blocked" ? "卡住" : "催办日已到"}</span>`).join("")}</div>` : ""}${m.asks.map(a => askTicket(t, a)).join("")}${m.items.map(i => itemTicket(t, i)).join("")}</div>`; }).join("")) : ""}`;
-  return `<div class="now-page${!flt && n ? " attention" : ""}">${overviewCopy}<div class="tiles">${tiles}</div>${ticketBand}<div class="now-control">${flt ? `<div class="fnote"><span>只看：<b>${FLT[flt]}</b>${shown ? "" : "　现在没有"}</span><button class="btn small" data-flt="">看全部</button></div>` : ""}${control}</div><div class="now-rest">
+  const taskHead = t => `<div class="gh"><a href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${codeOf(t) ? `<span class="code">${esc(codeOf(t))}</span>` : ""}${t.closed ? "<span>任务已关闭</span>" : ""}</div>`;
+  const moreLine = t => { const more = moreOn(t); return more.length ? `<div class="tk-more"><span>这个任务另有：</span>${more.map(i => `${i.url ? `<a class="lk" href="${esc(i.url)}" target="_blank" rel="noopener">${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</a>` : `<button class="lk" data-item="${enc(t.name)}/${enc(i.id)}">${g(i.kind)} ${esc(i.id)} ${esc(i.title)}</button>`}<span class="tagl">${i.kind === "blocked" ? "卡住" : "催办日已到"}</span>`).join("")}</div>` : ""; };
+  const askHtml = askGroups.map(({ t, asks }) => `<div class="grp" id="g-${enc(t.name)}">${taskHead(t)}${moreLine(t)}${asks.map(a => askTicket(t, a)).join("")}</div>`).join("");
+  const itemHtml = itemGroups.map(({ t, items }) => `<div class="grp" id="g-${enc(t.name)}-items">${taskHead(t)}${askGroups.some(g => g.t.name === t.name) ? "" : moreLine(t)}${items.map(i => itemTicket(t, i)).join("")}</div>`).join("");
+  const ticketBand = pendingTaskCount ? band("you", flt && flt !== "you" ? "相关待办" : "需要你处理", gn, "件", `${pendingTaskCount} 个任务`, `${askCount ? `<div class="need-phase"><div class="need-phase-title">先拍板 · ${askCount}</div>${askHtml}</div>` : ""}${itemCount ? `<div class="need-phase"><div class="need-phase-title">再动手 · ${itemCount}</div>${itemHtml}</div>` : ""}`) : "";
+  return `${recapBanner()}<div class="now-page${!flt && n ? " attention" : ""}">${overviewCopy}<div class="tiles">${tiles}</div>${ticketBand}<div class="now-control">${flt ? `<div class="fnote"><span>只看：<b>${FLT[flt]}</b>${shown ? "" : "　现在没有"}</span><button class="btn small" data-flt="">看全部</button></div>` : ""}${control}</div><div class="now-rest">
     ${us.length ? band("us", "在做", us.length, "个任务", "负责 agent、审查者或主会话在推", us.map(t => ledgerRow(t, "us")).join("")) : ""}
     ${them.length ? band("them", "等别人", them.length, "个任务", "催办归主会话；到期没提，你说一声", them.map(t => ledgerRow(t, "them")).join("")) : ""}
     ${none.length ? band("none", "没人推", none.length, "个任务", "没开工、搁置，或等记完成", none.map(t => ledgerRow(t, "none")).join("")) : ""}
@@ -651,15 +792,19 @@ function pageMap() {
 
 // ---------- 交付 ----------
 function pageDone() {
-  const all = shut(), miss = all.filter(t => t.lacksOutput), td = all.filter(t => data.stats.today.includes(t.name));
-  const list = shelf === "miss" ? miss : shelf === "today" ? td : all;
-  const total = data.stats.shut;
+  const all = closedAll();
+  const done = all.filter(t => endKind(t) === "done");
+  const other = all.filter(t => endKind(t) !== "done");
+  const miss = done.filter(t => t.lacksOutput);
+  const td = todayDelivered();
+  const list = shelf === "miss" ? miss : shelf === "today" ? td : shelf === "done" ? done : shelf === "other" ? other : all;
+  const total = all.length;
   const groups = new Map();
   for (const t of list) { const d = day(t.closedAt ?? t.updated); (groups.get(d) ?? groups.set(d, []).get(d)).push(t); }
   const chip = (k, label, num) => `<button class="chip${shelf === k ? " on" : ""}" data-filter="${k}">${label}<small>${num}</small></button>`;
-  return `<div class="eye">${esc(data.today)} · 交付</div><div class="phead"><div><h1>已关闭 ${total} 个任务${td.length ? `，今天交付 ${td.length} 个` : ""}</h1><p class="lede">这里只保留已经交付的结果。先看正式产出；缺产出的任务会单独标出来。</p></div></div>
-    <div class="chips">${chip("all", "全部", total)}${chip("today", "今天", td.length)}${chip("miss", "缺正式产出", miss.length)}</div>
-    ${[...groups].map(([d, l]) => `<section class="band"><div class="gut"><b class="mono" style="font-size:13px;letter-spacing:0">${d.slice(5)}</b><span class="n">${l.length}<span class="u">个</span></span><small>关闭于 ${d}</small></div><div>${l.map(shipRow).join("")}</div></section>`).join("") || `<p class="quiet" style="margin-top:20px">${shelf === "today" ? "今天还没有任务记完成。" : shelf === "miss" ? "没有缺正式产出的任务。" : "还没有关闭的任务。"}</p>`}`;
+  return `<div class="eye">${esc(data.today)} · 交付与关闭</div><div class="phead"><div><h1>已关闭 ${total} 个任务${td.length ? `，今天交付 ${td.length} 个` : ""}</h1><p class="lede">全部关闭都保留并标清状态：只有明确“完成”的 ${done.length} 个计入交付；取消、不归我们和仅关闭共 ${other.length} 个，不算交付。</p></div></div>
+    <div class="chips">${chip("all", "全部关闭", total)}${chip("done", "已完成 · 交付", done.length)}${chip("today", "今天交付", td.length)}${chip("miss", "缺正式产出", miss.length)}${chip("other", "其他关闭", other.length)}</div>
+    ${[...groups].map(([d, l]) => `<section class="band"><div class="gut"><b class="mono" style="font-size:13px;letter-spacing:0">${d.slice(5)}</b><span class="n">${l.length}<span class="u">个</span></span><small>关闭于 ${d}</small></div><div>${l.map(shipRow).join("")}</div></section>`).join("") || `<p class="quiet" style="margin-top:20px">${shelf === "today" ? "今天还没有任务记完成交付。" : shelf === "miss" ? "没有缺正式产出的已完成任务。" : shelf === "done" ? "还没有已完成的交付。" : shelf === "other" ? "没有取消、不归我们或仅关闭的任务。" : "还没有已关闭的任务。"}</p>`}`;
 }
 
 // ---------- 任务页 ----------
@@ -750,17 +895,37 @@ function pageSearch() {
 
 // ---------- 抽屉、浮层 ----------
 const sameFile = (a, b) => (a.path && a.path === b.path) || (a.url && a.url === b.url);
+function focusEl(el) { if (el && el.focus) el.focus({ preventScroll: true }); }
+function setBackgroundInert(on) {
+  for (const s of ["#sidebar", ".workspace", "#mobile-nav", "#tray", "#tray-panel", "#side-backdrop"]) { const el = $(s); if (el) el.inert = !!on; }
+}
+function trapTab(e, root) {
+  const items = $$("button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])", root).filter(el => el.getClientRects && el.getClientRects().length > 0);
+  if (!items.length) { e.preventDefault(); return; }
+  const first = items[0], last = items[items.length - 1], active = document.activeElement;
+  if (e.shiftKey) { if (active === first || !root.contains(active)) { e.preventDefault(); focusEl(last); } }
+  else if (active === last || !root.contains(active)) { e.preventDefault(); focusEl(first); }
+}
 function drawer() {
   const el = $("#drawer");
   const y = sel === drawerSelection ? el.scrollTop : 0;
   drawerSelection = sel;
   const [tn, id] = (sel ?? "").split("/").map(dec);
   const t = sel ? T(tn) : undefined, i = t?.items.find(x => x.id === id);
+  const wasOpen = !el.hidden;
   el.hidden = !i;
   const bd = $("#drawer-backdrop");
   if (bd) bd.hidden = !i;
   if (document.body) document.body.classList.toggle("drawer-open", !!i);
-  if (!i) { setMarkup(el, ""); return; }
+  setBackgroundInert(!!i);
+  if (!i) {
+    setMarkup(el, "");
+    if (wasOpen) {
+      const active = typeof document.activeElement !== "undefined" ? document.activeElement : null;
+      if (!active || active === document.body || el.contains?.(active)) focusEl($("#main"));
+    }
+    return;
+  }
   const asks = t.askLog.filter(a => a.item === i.id);
   const hist = t.history[i.id] ?? [];
   const kv = [["任务", `<a class="lk" href="#/t/${enc(t.name)}">${esc(labelOf(t))}</a>${t.closed ? " · 已完成" : ""}`], i.waitingOn && ["等谁", esc(i.waitingOn)], i.chase && ["催办", `${esc(i.chase)}${due(i) ? " · 已到" : ""}`], i.pr && ["PR", link(i.pr)], ["更新", `${hm(i.updated)}${i.by ? ` · ${esc(i.by)}` : ""}`]].filter(Boolean);
@@ -774,7 +939,7 @@ function drawer() {
   const pre = predsI(t, i), hh = i.hold;
   if (pre.length) kv.splice(1, 0, ["排在", `${pre.map(p => `${esc(p.t === t ? p.i.id : `${p.t.name} ${p.i.id}`)}（${L[p.i.kind]}）`).join("、")} 之后`]);
   if (hh.d.length || hh.v.length) kv.splice(1, 0, ["卡在", `${esc([...hh.d, ...hh.v].join("、"))}${hh.v.length ? " 手里（间接：前面的事项在等）" : " 手里"}`]);
-  const html = `<div class="dh" role="dialog" aria-modal="true" aria-label="事项 ${esc(t.name)} ${esc(i.id)}"><span>${esc(t.name)} / ${esc(i.id)} · ${g(i.kind)} ${esc(i.status)}</span><button class="ghost" data-act="close" title="关闭 (Esc)" aria-label="关闭事项详情">×</button></div><div class="db"><h3>${esc(i.title)}</h3>
+  const html = `<div class="dh"><span>${esc(t.name)} / ${esc(i.id)} · ${g(i.kind)} ${esc(i.status)}</span><button class="ghost" data-act="close" title="关闭 (Esc)" aria-label="关闭事项详情">×</button></div><div class="db"><h3 id="drawer-title">${esc(i.title)}</h3>
     <dl class="kv">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
     ${i.next ? `<h4>下一步 / 现状</h4><div>${pathLinks(i.next)}</div>` : ""}
     <h4>挂在这个事项上的文件 · ${i.artifacts.length}</h4>${i.artifacts.map(a => { const f = t.proc.find(p => sameFile(a, p)); const also = (a.output ? t.items.filter(other => other.artifacts.some(x => sameFile(a, x))).map(x => x.id) : f?.items ?? []).filter(x => x !== i.id); return `<div class="prow"><span>${fileLink(a)}</span><span class="on">${[a.output && "正式产出", also.length && `也挂在 ${esc(also.join("、"))}`].filter(Boolean).join(" · ")}</span></div>`; }).join("") || `<div class="dim">（无）</div>`}
@@ -1184,10 +1349,10 @@ async function load(keep) {
   }
   tasks = new Map(data.tasks.map(t => [t.name, t]));
   reconcileTray();
-  if (!recapSeen) { recap = readRecap(deskSnapshot()); recapSeen = true; }
+  if (!recapSeen) { initRecap(); recapSeen = true; } else refreshRecap();
   if (sel) {
     const [name, id] = sel.split("/").map(dec);
-    if (!T(name)?.items.some(i => i.id === id)) sel = null;
+    if (!T(name)?.items.some(i => i.id === id)) { sel = null; drawerOpener = null; }
   }
   paint(keep);
   void loadCost(keep && (rt.page === "cost" || (rt.page === "t" && rt.tab === "cost")));
@@ -1197,9 +1362,21 @@ async function load(keep) {
 
 // ---------- 交互 ----------
 async function copy(text, el) {
-  try { await navigator.clipboard.writeText(text); } catch {
-    const ta = Object.assign(document.createElement("textarea"), { value: text });
-    document.body.append(ta); ta.select(); document.execCommand("copy"); ta.remove();
+  let ok = false;
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") { await navigator.clipboard.writeText(text); ok = true; }
+  } catch {}
+  if (!ok) {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.left = "-9999px"; ta.style.top = "0";
+    document.body.append(ta);
+    try { ta.focus(); ta.select(); ok = document.execCommand("copy") === true; } catch { ok = false; }
+    ta.remove();
+  }
+  if (!ok) {
+    showManualCopy(text);
+    toast("复制失败：请手动复制");
+    return false;
   }
   if (el) {
     el.classList.add("copied");
@@ -1207,8 +1384,25 @@ async function copy(text, el) {
     el._copied = setTimeout(() => el.classList.remove("copied"), 1600);
   }
   toast(`已复制：${cut(text, 28)}`);
+  return true;
 }
-function pop(html) { const p = $("#pop"); p.hidden = !html; p.innerHTML = html ? `<div class="in">${html}</div>` : ""; }
+function pop(html) {
+  const p = $("#pop");
+  const wasOpen = !p.hidden;
+  if (html && !wasOpen) popReturnFocus = typeof document.activeElement !== "undefined" ? document.activeElement : null;
+  p.hidden = !html; p.innerHTML = html ? `<div class="in">${html}</div>` : "";
+  if (!html) {
+    const back = popReturnFocus; popReturnFocus = null;
+    if (back && back !== document.body && back.isConnected !== false) focusEl(back);
+    else if (focusOpen) focusEl($("#focus"));
+    else if (sel) focusEl($("#drawer [data-act='close']"));
+  }
+}
+function showManualCopy(text) {
+  pop(`<h3>复制没有成功</h3><p class="note" style="margin:0 0 10px">浏览器拒绝了自动复制。请按 <kbd>Ctrl/⌘ + C</kbd> 复制下面这段回复，或长按选择：</p><textarea id="manual-copy-text" class="manual-copy" readonly rows="3" spellcheck="false">${esc(text)}</textarea><div class="manual-copy-actions"><button class="btn primary" data-act="manual-select">全选</button><button class="btn" data-act="manual-close">关闭</button></div>`);
+  const ta = $("#manual-copy-text");
+  if (ta && ta.focus) { ta.focus(); if (ta.select) ta.select(); if (ta.setSelectionRange) ta.setSelectionRange(0, ta.value.length); }
+}
 const help = () => `<h3>快捷键与说明</h3><dl><dt><kbd>/</kbd> 或 <kbd>⌘K</kbd></dt><dd>搜索任务、正式产出、事项、提问、过程产物</dd><dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>总览 / 进度图 / 交付 / 开销</dd><dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>在行之间下移 / 上移</dd><dt><kbd>Enter</kbd></dt><dd>打开选中的行</dd><dt>专注队列</dt><dd>在有「进入专注队列」按钮时打开：数字键复制对应选项并自动进入下一件，<kbd>Enter</kbd> 复制推荐，<kbd>←</kbd> <kbd>→</kbd> 切换，<kbd>Esc</kbd> 退出</dd><dt><kbd>Esc</kbd></dt><dd>关浮层 / 抽屉 / 侧栏，或清搜索、筛选</dd><dt><kbd>?</kbd></dt><dd>这个帮助</dd></dl><p class="note" style="margin-top:12px">看板只读：点击提问票上的任意选项或「复制回复」，到会话粘贴发出即可。复制过的回复会暂存在「待发送」托盘里，答复落账后自动消失。看板自动刷新，不需要手动重载。记完成四条件：提问已关、事项已关（含搁置）、至少一份正式产出、挂着的 PR 已合并或关闭。审查结论只显示，不是条件。</p>`;
 
 function clearSearch() { q = ""; $("#q").value = ""; }
@@ -1217,10 +1411,21 @@ function go(hash) {
   if ((location.hash || "#/") === hash) paint(false);
   else location.hash = hash;
 }
-function setSel(key) {
+function setSel(key, opener) {
+  const wasOpen = !!sel && !$("#drawer").hidden;
+  if (key && !wasOpen) {
+    const active = typeof document.activeElement !== "undefined" ? document.activeElement : null;
+    drawerOpener = opener !== undefined ? opener : (active && active !== document.body ? active : null);
+  }
   sel = key;
   for (const el of $$(".irow[data-item],.mrow[data-item]")) el.classList.toggle(el.classList.contains("mrow") ? "selrow" : "sel", el.dataset.item === sel);
   drawer();
+  if (key && !wasOpen) focusEl($("#drawer [data-act='close']") || $("#drawer"));
+  else if (!key && wasOpen) {
+    const back = drawerOpener; drawerOpener = null;
+    if (back && back !== document.body && back.isConnected !== false) focusEl(back);
+    else focusEl($("#main"));
+  }
 }
 function activate(el) {
   const d = el.dataset;
@@ -1247,9 +1452,12 @@ window.addEventListener("hashchange", () => {
 document.addEventListener("toggle", e => {
   const k = e.target.dataset?.fold ?? e.target.dataset?.g;
   if (k && e.target.tagName === "DETAILS" && e.target.isConnected) folds.set(k, e.target.open);
+  if (e.target.classList?.contains("recap")) { const t = e.target.querySelector?.(".recap-toggle-text"); if (t) t.textContent = e.target.open ? "收起明细" : "展开明细"; }
 }, true);
-document.addEventListener("click", e => {
+document.addEventListener("click", async e => {
   if (e.target.id === "pop") return pop("");
+  if (e.target.closest("[data-act='manual-select']")) { const ta = $("#manual-copy-text"); if (ta && ta.focus) { ta.focus(); if (ta.select) ta.select(); if (ta.setSelectionRange) ta.setSelectionRange(0, ta.value.length); } return; }
+  if (e.target.closest("[data-act='manual-close']")) return pop("");
   if (!$("#pop").hidden) return;
   if (trayOpen && !e.target.closest("#tray-panel,[data-act='tray-toggle']")) { trayOpen = false; renderTray(); }
   const a = e.target.closest("a[href]");
@@ -1277,12 +1485,12 @@ document.addEventListener("click", e => {
   if (d.act === "close") return setSel(null);
   if (d.act === "focus-open") return openFocus();
   if (d.act === "focus-reset") { focusDone = false; const list = pendingTickets(); focusKey = list[0]?.key ?? null; focusLast = 0; renderFocus(); return; }
-  if (d.act === "recap-ok") { recap = null; saveSeen(); return paint(true); }
+  if (d.act === "recap-ok") { acknowledgeRecap(); return paint(true); }
   if (d.trayRemove !== undefined) return removeReply(d.trayRemove);
   if (d.focusCopy !== undefined) return handleFocusCopy(d.focusCopy, x, d.focusAdvance === "1");
   if (d.focusNext !== undefined) return moveFocus(1);
   if (d.focusPrev !== undefined) return moveFocus(-1);
-  if (d.focusOpen) { const target = d.focusOpen; closeFocus(); return setSel(target); }
+  if (d.focusOpen) { const target = d.focusOpen; const back = $("#main [data-act='focus-open']") || $("#main"); closeFocus(); return setSel(target, back); }
   if (d.act === "clearq") { clearSearch(); return paint(true); }
   if (d.act === "tmore") return loadMoreTriage();
   if (d.act === "retrycost") return loadCost(true);
@@ -1303,8 +1511,9 @@ document.addEventListener("click", e => {
     return go("#/");
   }
   if (d.copy !== undefined) {
-    if (d.trayKey) addReply(d.trayKey, d.trayTask, d.trayName, d.trayNo, d.trayTitle, d.copy);
-    return copy(d.copy, x);
+    const ok = await copy(d.copy, x);
+    if (ok && d.trayKey) addReply(d.trayKey, d.trayTask, d.trayName, d.trayNo, d.trayTitle, d.copy);
+    return ok;
   }
   if (d.share !== undefined) return copy(shareText(T(d.share), data.today), x);
   if (d.filter) { shelf = d.filter; return paint(true); }
@@ -1313,6 +1522,20 @@ document.addEventListener("click", e => {
 });
 $("#q").addEventListener("input", e => { q = e.target.value.trim(); paint(false); });
 document.addEventListener("keydown", e => {
+  // 浮层优先：手动复制 / 帮助打开时，Esc、Tab 与所有底层快捷键都只作用在 #pop 上。
+  const popEl = $("#pop");
+  if (popEl && !popEl.hidden) {
+    if (e.key === "Escape") { e.preventDefault(); pop(""); return; }
+    if (e.key === "Tab") { trapTab(e, popEl); return; }
+    return;
+  }
+  // 事项抽屉也是模态：Tab 留在抽屉内，底层页面快捷键不生效；Esc 关闭并还原焦点。
+  const drawerEl = $("#drawer");
+  if (sel && drawerEl && !drawerEl.hidden) {
+    if (e.key === "Escape") { e.preventDefault(); setSel(null); return; }
+    if (e.key === "Tab") { trapTab(e, drawerEl); return; }
+    return;
+  }
   if (focusOpen) {
     const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable;
     if (e.key === "Escape") {
@@ -1327,7 +1550,7 @@ document.addEventListener("keydown", e => {
       e.preventDefault();
       const cur = focusModel().cur;
       if (cur?.type === "ask") void handleFocusCopy(reply(cur.a), null, true);
-      else if (cur?.type === "item") { const target = keyOf(cur.t.name, cur.i.id); closeFocus(); setSel(target); }
+      else if (cur?.type === "item") { const target = keyOf(cur.t.name, cur.i.id); const back = $("#main [data-act='focus-open']") || $("#main"); closeFocus(); setSel(target, back); }
       return;
     }
     if (/^[1-9]$/.test(e.key)) {
@@ -1386,7 +1609,7 @@ const currentVersion = async () => {
   return res.text();
 };
 let version = currentVersion().catch(() => undefined), polling = false;
-setInterval(async () => {
+async function checkVersion() {
   if (polling) return;
   polling = true;
   void preview?.reader.check();
@@ -1398,9 +1621,14 @@ setInterval(async () => {
     // 无新任务事件时也定期刷新开销（30 秒节奏），不影响产物阅读页
     if (data?.stats && rt.page !== "f" && Date.now() - costFetchedAt >= 30_000) void loadCost(true);
   } catch {} finally { polling = false; }
-}, 5000);
-window.addEventListener("pagehide", saveSeen);
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveSeen(); });
+}
+setInterval(() => void checkVersion(), 5000);
+window.addEventListener("pagehide", () => saveSeen());
+window.addEventListener("focus", () => void checkVersion());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") saveSeen();
+  else void checkVersion();
+});
 loadTray();
 rt = parseRoute();
 load(false);

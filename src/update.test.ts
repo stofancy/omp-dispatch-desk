@@ -1150,14 +1150,15 @@ toolTest("发送失败：只报错、记一笔、不重试，不当成已发", S
 `);
 
 toolTest("用户 id 发私信、replaces 改已发消息、GitHub 评审评论回复用本机 gh", SEND_PRELUDE + `
-	reply = body => body.users ? { ok: true, channel: { id: "D0123456789" } } : { ok: true, channel: body.channel ?? "D0123456789", ts: "1700000002.000300" };
+	// Slack 收到用户 id 会发进私信，回执里的 channel 是私信的 D… id
+	reply = body => ({ ok: true, channel: String(body.channel).startsWith("U") ? "D0123456789" : body.channel, ts: "1700000002.000300" });
 	await send({ task: "A", text: "私信", to: "U0123456789", purpose: "私信" });
 	await on.get("input")({ text: readTable().lastAsk + " 放行" }, ctx);
-	assert.deepEqual(posts.map(p => p.method), ["conversations.open", "chat.postMessage"]);
-	assert.equal(posts[1].body.channel, "D0123456789");
+	assert.deepEqual(posts.map(p => [p.method, p.body.channel]), [["chat.postMessage", "U0123456789"]]);
+	assert.ok(events("action").some(e => String(e.text ?? e.link ?? JSON.stringify(e)).includes("/archives/D0123456789/p1700000002000300")), "链接用回执里的私信 channel");
 	await send({ task: "A", text: "改过的话", to: "C0123456789", purpose: "改措辞", replaces: "https://acme.slack.com/archives/C0123456789/p1700000002000300" });
 	await on.get("input")({ text: readTable().lastAsk + " 放行" }, ctx);
-	assert.deepEqual(posts[2], { method: "chat.update", auth: "Bearer xoxp-test", body: { channel: "C0123456789", ts: "1700000002.000300", text: "改过的话" } });
+	assert.deepEqual(posts[1], { method: "chat.update", auth: "Bearer xoxp-test", body: { channel: "C0123456789", ts: "1700000002.000300", text: "改过的话" } });
 	const gh = join(HOME, "gh.sh");
 	writeFileSync(gh, "#!/bin/sh\\nprintf '%s\\\\n' \\"$@\\" > " + join(HOME, "gh.args") + "\\necho '{\\"html_url\\":\\"https://github.com/o/r/pull/7#discussion_r100\\"}'\\n");
 	chmodSync(gh, 0o755);

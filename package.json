@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "调度台：给 oh-my-pi（omp）加一个调度器模式。敲 /调度 后，主会话接住外部输入，把活交给每个任务的负责 agent，做完由另一个 agent 审查，只把要你定的事拿给你。",
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "stofancy",
   "homepage": "https://stofancy.github.io/omp-dispatch-desk/",
   "repository": { "type": "git", "url": "git+https://github.com/stofancy/omp-dispatch-desk.git" },

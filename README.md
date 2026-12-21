@@ -250,4 +250,4 @@ Slack 需要一个开了 Socket Mode 的 Slack App：app-level token（`connecti
 
 ## 许可
 
-MIT
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)

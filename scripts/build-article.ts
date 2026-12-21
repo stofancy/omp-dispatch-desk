@@ -148,7 +148,7 @@ ${html}
 </div>
 
 <footer class="foot">
-  <p>© 2026 stofancy · <a href="${REPO}/blob/main/LICENSE" rel="noopener">MIT License</a> · <a href="./">项目主页</a></p>
+  <p>© 2026 stofancy · <a href="${REPO}/blob/main/LICENSE" rel="noopener">MITNC-1.0 License</a> · <a href="./">项目主页</a></p>
   <a class="gh" href="${REPO}" rel="noopener" aria-label="GitHub 仓库"><svg width="20" height="20" aria-hidden="true"><use href="#gh-mark"/></svg></a>
 </footer>
 

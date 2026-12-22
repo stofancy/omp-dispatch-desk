@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { pendingByTask } from "./derive";
-import { afterError, afterHint, agentTaken, askBlocker, checkItemState, closeBlocker, doneBlocker, foldEvents, isDone, isFinished, liveWatch, openTasks, stateOf, takeover, taskOfAgent, tidyItems, withTableLock } from "./table";
+import { addressError, afterError, afterHint, agentTaken, askBlocker, checkItemState, closeBlocker, doneBlocker, foldEvents, isDone, isFinished, liveWatch, openTasks, stateOf, takeover, taskOfAgent, tidyItems, withTableLock } from "./table";
 
 let n = 0;
 const ev = (kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: new Date(Date.UTC(2026, 10, 18, 0, 0, n++)).toISOString(), sid: "s", kind, line, ...extra });
@@ -444,4 +444,144 @@ test("任务表的锁：拿到才执行，执行完释放；别的进程拿着�
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+const dispatchBase = (extra: string[] = []) => [
+	ev("task", "A", { agent: "OwnerA", done_when: "x" }),
+	ev("decision", "A", { dispatch: "followUp", decision_id: "A/T1#d1", answer: "做", text: "发版吗 → 做", by: "operator" }),
+	...extra,
+];
+const work = (status: string, attempt: string, extra: Record<string, unknown> = {}) => ev("work", "A", { key: "A/T1#d1", status, attempt, sid: "owner", ...extra });
+const rec = (events: string[]) => foldEvents(events).undelivered.get("A")?.find(u => u.key === "A/T1#d1");
+
+test("新决定一条事件直接进 waiting（没有 owner）；重复事件不重复登记", () => {
+	const l = foldEvents([...dispatchBase(), dispatchBase()[1]]);
+	expect(l.undelivered.get("A")).toHaveLength(1);
+	expect(l.undelivered.get("A")?.[0]).toMatchObject({ key: "A/T1#d1", status: "waiting", dispatch: "followUp", answer: "做" });
+	expect(l.undelivered.get("A")?.[0].owner).toBeUndefined();
+	expect(l.decisions).toHaveLength(2);
+});
+
+test("送达状态机：尝试号唯一，之后只有 owner 在同一尝试号内推进，迟到和乱序的事件不生效", () => {
+	const sub = work("submitting", "a1");
+	expect(rec(dispatchBase([sub]))).toMatchObject({ status: "submitting", attempt: "a1", owner: "owner" });
+	// 跳过 submitting、别人推进、旧尝试号、倒退都不生效
+	expect(rec(dispatchBase([work("running", "a1")]))?.status).toBe("waiting");
+	expect(rec(dispatchBase([sub, work("queued", "a1", { sid: "other" })]))?.status).toBe("submitting");
+	expect(rec(dispatchBase([sub, work("queued", "zzz")]))?.status).toBe("submitting");
+	const running = dispatchBase([sub, work("queued", "a1"), work("running", "a1")]);
+	expect(rec(running)?.status).toBe("running");
+	expect(rec([...running, work("queued", "a1")])?.status).toBe("running");
+	expect(rec([...running, work("waiting", "a1")])?.status).toBe("running");
+	// submitting 不必等 queued 回执就可 running
+	expect(rec(dispatchBase([sub, work("running", "a1")]))?.status).toBe("running");
+	// 同一尝试号不能重复 submitting；换新尝试号要先 failed/unresolved 或退回 waiting
+	expect(rec(dispatchBase([sub, work("failed", "a1", { error: "boom" }), work("submitting", "a1")]))).toMatchObject({ status: "failed", error: "boom" });
+	expect(rec(dispatchBase([sub, work("failed", "a1"), work("submitting", "a2")]))).toMatchObject({ status: "submitting", attempt: "a2" });
+	expect(rec(dispatchBase([sub, work("queued", "a1"), work("waiting", "a1"), work("submitting", "a1")]))?.attempt).toBe("a1");
+	expect(rec(dispatchBase([sub, work("queued", "a1"), work("waiting", "a1"), work("submitting", "a2", { sid: "owner2" })]))).toMatchObject({ status: "submitting", attempt: "a2", owner: "owner2" });
+	// 运行中的不能被另一个会话抢走
+	expect(rec([...running, work("unresolved", "a1"), work("submitting", "a2", { sid: "owner2" })])).toMatchObject({ status: "unresolved", owner: "owner" });
+});
+
+test("waiting 可直接 failed 或 withdrawn；运行中的不能撤回；主会话可代记 unresolved", () => {
+	expect(rec(dispatchBase([work("failed", "", { sid: "runner", error: "no session" })]))).toMatchObject({ status: "failed", error: "no session" });
+	expect(rec(dispatchBase([work("withdrawn", "", { sid: "anyone" })]))).toBeUndefined();
+	expect(foldEvents(dispatchBase([work("withdrawn", "")])).undelivered.get("A")).toBeUndefined();
+	const sub = work("submitting", "a1");
+	expect(rec(dispatchBase([sub, work("withdrawn", "a1")]))).toBeUndefined();
+	expect(rec(dispatchBase([sub, work("running", "a1"), work("withdrawn", "a1")]))?.status).toBe("running");
+	expect(rec(dispatchBase([sub, work("running", "a1"), work("unresolved", "a1", { sid: "main-sid", by: "main" })]))?.status).toBe("unresolved");
+	expect(rec(dispatchBase([sub, work("running", "a1"), work("failed", "a1", { sid: "main-sid", by: "main" })]))?.status).toBe("running");
+});
+
+test("撤回或核销后重放旧决定、旧 delivery 事件不会复活；旧事件碰不到新决定", () => {
+	const withdrawn = dispatchBase([work("withdrawn", "")]);
+	expect(foldEvents([...withdrawn, withdrawn[1]]).undelivered.get("A")).toBeUndefined();
+	const sub = work("submitting", "a1");
+	// 旧的 sent/ack/failed/received 事件用同一个键，不清也不改新决定
+	const legacy = [
+		ev("delivery", "A", { status: "sent", key: "A/T1#d1" }),
+		ev("delivery", "A", { status: "failed", key: "A/T1#d1", answer: "旧" }),
+		ev("delivery_received", "A", { keys: ["A/T1#d1"] }),
+		ev("task", "A", { by: "main", ack_decisions: ["A/T1#d1"] }),
+	];
+	expect(rec(dispatchBase([sub, work("queued", "a1"), ...legacy]))).toMatchObject({ status: "queued", dispatch: "followUp" });
+	const done = dispatchBase([sub, work("running", "a1"), ev("item", "A", { id: "T1", state: "进行中", report: "/r.md", addresses: ["A/T1#d1"], sid: "owner" })]);
+	expect(foldEvents(done).undelivered.get("A")).toBeUndefined();
+	expect(foldEvents([...done, done[1], ...legacy]).undelivered.get("A")).toBeUndefined();
+});
+
+test("旧 delivery_received 只把旧 queued 记录标成 received", () => {
+	const l = foldEvents([
+		ev("delivery", "A", { status: "queued", key: "#1", answer: "做" }),
+		ev("delivery_received", "A", { keys: ["#1"] }),
+	]);
+	expect(l.undelivered.get("A")?.[0]).toMatchObject({ key: "#1", status: "received" });
+});
+
+test("work_control 挂到当前决定记录的 control 上，旧尝试号的不生效", () => {
+	const sub = work("submitting", "a1");
+	const ctl = (attempt: string | undefined, control: string) => ev("work_control", "A", { key: "A/T1#d1", control, ...(attempt ? { attempt } : {}) });
+	expect(rec(dispatchBase([sub, ctl("a1", "abort")]))?.control).toBe("abort");
+	expect(rec(dispatchBase([sub, ctl("old", "abort")]))?.control).toBeUndefined();
+	expect(rec(dispatchBase([ctl(undefined, "abort")]))?.control).toBe("abort");
+});
+
+test("addresses：只有 owner 会话、决定在 running/unresolved、带实质内容才核销；ack_decisions 不能清新决定", () => {
+	const sub = work("submitting", "a1");
+	const running = foldEvents(dispatchBase([sub, work("running", "a1")]));
+	const ok = { addresses: ["A/T1#d1"], report: "/r.md" };
+	expect(addressError(running, "A", "owner", ok)).toBeUndefined();
+	expect(addressError(running, "A", "owner", { addresses: ["A/T1#d1"], next: "合并后发布" })).toBeUndefined();
+	expect(addressError(running, "A", "owner", { addresses: ["A/T1#d1"], state: "卡住", status: "卡住（等审批）" })).toBeUndefined();
+	expect(addressError(running, "A", "owner", { addresses: ["A/T1#d1"], output_add: [{ kind: "结论", title: "t" }] })).toBeUndefined();
+	expect(addressError(running, "A", "owner", { addresses: ["A/T1#d1"], title: "改标题", state: "进行中" })).toMatch(/substantive/);
+	expect(addressError(running, "A", "owner", { addresses: ["A/T1#d1"], state: "卡住", status: "卡住" })).toMatch(/substantive/);
+	expect(addressError(running, "A", "other", ok)).toMatch(/owner session/);
+	expect(addressError(running, "A", "owner", { addresses: ["A/T9#nope"], report: "/r.md" })).toMatch(/not a dispatched/);
+	expect(addressError(running, "A", "owner", { addresses: "A/T1#d1", report: "/r.md" })).toMatch(/array/);
+	expect(addressError(running, "A", "owner", { ack_decisions: ["A/T1#d1"] })).toMatch(/use addresses/);
+	expect(addressError(running, "A", "owner", { ack_decisions: ["#old"] })).toBeUndefined();
+	// 还没跑起来的不能核销
+	const queued = foldEvents(dispatchBase([sub, work("queued", "a1")]));
+	expect(addressError(queued, "A", "owner", ok)).toMatch(/queued/);
+	expect(addressError(foldEvents(dispatchBase()), "A", "owner", ok)).toMatch(/owner session|waiting/);
+	// owner 会话异常退出：主会话只能核销 unresolved
+	const unresolved = foldEvents(dispatchBase([sub, work("running", "a1"), work("unresolved", "a1")]));
+	expect(addressError(unresolved, "A", "main-sid", { ...ok, by: "main" })).toBeUndefined();
+	expect(addressError(running, "A", "main-sid", { ...ok, by: "main" })).toMatch(/owner session/);
+});
+
+test("addresses 折叠：别的会话或没证据的更新不核销；任务和事项事件都能核销；ack_decisions 对新决定无效", () => {
+	const run = dispatchBase([work("submitting", "a1"), work("running", "a1")]);
+	const still = (e: string) => foldEvents([...run, e]).undelivered.get("A")?.length;
+	expect(still(ev("item", "A", { id: "T1", state: "进行中", report: "/r.md", addresses: ["A/T1#d1"], sid: "other" }))).toBe(1);
+	expect(still(ev("item", "A", { id: "T1", state: "进行中", addresses: ["A/T1#d1"], sid: "owner" }))).toBe(1);
+	expect(still(ev("task", "A", { by: "main", ack_decisions: ["A/T1#d1"], sid: "owner" }))).toBe(1);
+	expect(still(ev("task", "A", { report: "/r.md", addresses: ["A/T1#d1"], sid: "owner" }))).toBeUndefined();
+	expect(still(ev("item", "A", { id: "T1", state: "进行中", next: "发布", addresses: ["A/T1#d1"], sid: "owner" }))).toBeUndefined();
+});
+
+test("未核销的新决定挡住关任务和记完成", () => {
+	const l = foldEvents([...dispatchBase(), ev("item", "A", { id: "T1", state: "完成" }), ev("task", "A", { output_add: [{ kind: "结论", title: "t" }] })]);
+	expect(closeBlocker(l, "A")).toMatch(/unaddressed operator decisions: A\/T1#d1 \(waiting\)/);
+	expect(doneBlocker(l, "A")).toMatch(/unaddressed operator decisions: A\/T1#d1 \(waiting\)/);
+	const failed = foldEvents([...dispatchBase([work("failed", "", { sid: "runner" })])]);
+	expect(closeBlocker(failed, "A")).toContain("(failed)");
+	const addressed = foldEvents([...dispatchBase([work("submitting", "a1"), work("running", "a1"), ev("task", "A", { report: "/r.md", addresses: ["A/T1#d1"], sid: "owner" })])]);
+	expect(closeBlocker(addressed, "A")).toBeUndefined();
+	// 旧记录不挡
+	expect(closeBlocker(foldEvents([ev("delivery", "A", { status: "failed", key: "#1", answer: "x" })]), "A")).toBeUndefined();
+});
+
+test("work_control 的 control 为 null 时清掉；owner 带同一尝试号可从 submitting/queued 直接撤回", () => {
+	const sub = work("submitting", "a1");
+	const ctl = (control: unknown) => ev("work_control", "A", { key: "A/T1#d1", attempt: "a1", control });
+	expect(rec(dispatchBase([sub, ctl({ action: "promote" })]))?.control).toEqual({ action: "promote" });
+	expect(rec(dispatchBase([work("failed", ""), work("withdrawn", "")]))).toBeUndefined();
+	expect(rec(dispatchBase([sub, ctl({ action: "withdraw" }), work("waiting", "a1"), work("submitting", "a2")]))?.control).toBeUndefined();
+	expect(rec(dispatchBase([sub, ctl({ action: "promote" }), ctl(null)]))?.control).toBeUndefined();
+	expect(rec(dispatchBase([sub, work("queued", "a1"), work("withdrawn", "a1")]))).toBeUndefined();
+	expect(rec(dispatchBase([sub, work("queued", "a1"), work("withdrawn", "a2")]))?.status).toBe("queued");
 });

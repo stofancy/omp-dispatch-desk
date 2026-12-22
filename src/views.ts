@@ -79,15 +79,69 @@ function describeAction(l: Table, ev: Ev, paired: boolean): string {
 
 const decisionLine = (d: Ev) => `- (${d.line}) ${String(d.date ?? d.ts.slice(0, 10))}: ${d.text}`;
 const deliveryKey = (u: Ev) => (typeof u.key === "string" && u.key) || String(u.label ?? "");
-function deliveryLine(u: Ev): string {
+
+// 决定的投递状态。带 dispatch 的是新记录（waiting / submitting / queued / running / unresolved / failed），按 attempt 推进；
+// 没有 dispatch 的是旧记录（pending、queued、received、failed），照旧显示。failed 才是真正的发送错误，unresolved 只是结果没确认。
+export type DeliveryKind = "waiting" | "submitting" | "queued" | "running" | "unresolved" | "failed" | "legacy";
+export interface DeliveryState { kind: DeliveryKind; label: string; short: string }
+const MODES: Record<string, string> = { followUp: "followUp", steer: "steer", aside: "aside" };
+export function deliveryState(u: Ev): DeliveryState {
+	const err = u.error ? `：${String(u.error)}` : "";
+	if (typeof u.dispatch !== "string") {
+		switch (u.status) {
+			case "pending": return { kind: "legacy", label: "送进会话时没收到回执，可能已经送到", short: "送达待核对" };
+			case "queued": return { kind: "legacy", label: "排队中", short: "排队中" };
+			case "received": return { kind: "legacy", label: "已送达，待确认处理", short: "已送达，待确认处理" };
+			case "failed": return { kind: "legacy", label: u.error ? String(u.error) : "未送达", short: "未送达" };
+			default: return { kind: "legacy", label: "待确认", short: "待确认" };
+		}
+	}
+	switch (u.status) {
+		case "waiting": return { kind: "waiting", label: "等待发出，任务会话还没收到", short: "等待发出" };
+		case "submitting": return { kind: "submitting", label: "正在提交给任务会话", short: "提交中" };
+		case "queued": return { kind: "queued", label: "已在任务会话的待处理队列里，尚未开始处理", short: "已入队，未开始" };
+		case "running": return { kind: "running", label: "任务会话正在处理", short: "处理中" };
+		case "unresolved": return { kind: "unresolved", label: "结果未确认，可能已经送到", short: "结果未确认" };
+		default: return { kind: "failed", label: `发送失败${err}`, short: "发送失败" };
+	}
+}
+const started = (u: Ev) => typeof u.dispatch === "string" && u.status === "running";
+const dispatchOf = (u: Ev) => (typeof u.dispatch === "string" ? MODES[u.dispatch] ?? u.dispatch : "");
+
+// 结果记在哪、现在怎么样：由决定带的任务和事项地址对照任务表；任务或事项已关闭的照实说
+export function outcomeNote(l: Table, task: string, item?: unknown): string {
+	const t = l.tasks.get(task);
+	const taskClosed = !!t && isDone(t.status);
+	if (typeof item === "string" && item) {
+		const i = l.items.get(task)?.get(item);
+		if (!i) return `事项 ${item} 不在任务表里${taskClosed ? "；任务已关闭" : ""}`;
+		return `事项 ${item} ${isDone(i.status) ? `已关闭（${i.status}）` : `现状：${i.status}`}${taskClosed ? "；任务已关闭" : ""}`;
+	}
+	return taskClosed ? `任务已关闭（${t?.status}）` : "";
+}
+const addressOf = (u: Ev, task: string) => `task=${task}${typeof u.item === "string" && u.item ? ` item=${u.item}` : ""}`;
+
+// 角色：owner 是任务自己的会话，只看得到已经开始处理的新决定（只给 key 和地址，不带正文），没开始的正文不能进它的上下文；
+// 给人看的视图和主会话看全部。
+export function deliveryLine(l: Table, u: Ev, role: CardRole | "human" = "human"): string {
 	const key = deliveryKey(u);
 	const label = String(u.label ?? key);
 	const answer = String(u.answer ?? "");
-	if (u.status === "pending") {
-		return `- [${key}] 用户的决定（${when(u.ts)}，送进会话时没收到回执，可能已经送到）${label}：${answer}。核销：tasktable_update / tasktable_task 的 ack_decisions=["${key}"]`;
+	const state = deliveryState(u);
+	const ack = `核销：tasktable_update / tasktable_task 的 ack_decisions=["${key}"]`;
+	if (state.kind === "legacy") {
+		if (u.status === "pending") return `- [${key}] 用户的决定（${when(u.ts)}，${state.label}）${label}：${answer}。${ack}`;
+		const via = u.status === "received" || u.status === "queued" ? state.label : u.error ? String(u.error) : state.label;
+		return `- [${key}] 用户的决定（${when(u.ts)}，${via}）${label}：${answer}。${ack}`;
 	}
-	const via = u.error ? `，${String(u.error)}` : "";
-	return `- [${key}] 用户的决定（${when(u.ts)}${via}）${label}：${answer}。核销：tasktable_update / tasktable_task 的 ack_decisions=["${key}"]`;
+	const task = String(u.line ?? "");
+	const mode = dispatchOf(u);
+	const meta = [when(u.ts), state.label, ...(mode ? [`方式 ${mode}`] : []), addressOf(u, task)].join("，");
+	const origin = u.by === "dispatcher" ? "调度会话转交（不新增授权）" : "用户的决定";
+	if (role === "owner") return `- [${key}] ${origin}（${meta}）`;
+	const note = outcomeNote(l, task, u.item);
+	const tailer = started(u) || u.status === "unresolved" ? `。关联结果：addresses=["${key}"]` : "";
+	return `- [${key}] ${origin}（${meta}）${label}：${answer}${note ? `。对应：${note}` : ""}${tailer}`;
 }
 
 export function renderViews(): void {
@@ -97,8 +151,8 @@ export function renderViews(): void {
 	out.push(...(asks.length ? asks.map(a => `${a.n}. 〔${a.line}〕${a.text}`) : ["（无）"]), "");
 	const deliveries = [...l.undelivered.entries()].sort(([a], [b]) => a.localeCompare(b));
 	if (deliveries.length) {
-		out.push("## 未送达或待核对的用户决定", "");
-		for (const [task, list] of deliveries) for (const u of list) out.push(`- 〔${task}〕${deliveryLine(u).slice(2)}`);
+		out.push("## 待确认的工作", "");
+		for (const [task, list] of deliveries) for (const u of list) out.push(`- 〔${task}〕${deliveryLine(l, u).slice(2)}`);
 		out.push("");
 	}
 	for (const name of [...l.tasks.keys()].sort()) {
@@ -128,7 +182,7 @@ export function renderTask(l: Table, t: Task, all: Item[]): string {
 	out.push(...taskDetails(t));
 	const undelivered = l.undelivered.get(t.name) ?? [];
 	if (undelivered.length) {
-		out.push("## 未送达或待核对的用户决定", "", ...undelivered.map(u => deliveryLine(u)), "");
+		out.push("## 待确认的工作", "", ...undelivered.map(u => deliveryLine(l, u)), "");
 	}
 	out.push("## 事项", "", "| # | 事项 | 状态 | 下一步 | 催办 | PR | 来源 | 产物 |", "|---|---|---|---|---|---|---|---|");
 	for (const i of all) out.push(`| ${i.id} | ${cell(i.title)} | ${itemColumns(i)} | ${cell(i.chase)} | ${cell(i.pr)} | ${cell(i.source)} | ${cell(i.artifacts?.join("；"))} |`);
@@ -189,11 +243,16 @@ export function snapshot(running: string[], l: Table = readTable(), monitoring: 
 	const pendingDeliveries = [...l.undelivered.entries()].flatMap(([task, list]) =>
 		list.map(u => {
 			const key = deliveryKey(u);
-			const status = u.status === "pending" ? "sent without a receipt" : "waiting in its task card";
-			return `- [${key}] (${task}) ${status}: ${String(u.label ?? key)} -> ${clip(String(u.answer ?? ""), 120)}`;
+			const st = deliveryState(u);
+			const status =
+				st.kind !== "legacy" ? { waiting: "not yet sent", submitting: "being submitted", queued: "in the task session's pending queue, not started", running: "being handled by the task session", unresolved: "outcome unconfirmed, may have arrived", failed: `delivery failed${u.error ? `: ${clip(String(u.error), 80)}` : ""}` }[st.kind]
+				: u.status === "pending" ? "sent without a receipt" : u.status === "received" ? "received, awaiting handling" : u.status === "queued" ? "queued in its task card" : "delivery failed";
+			const via = typeof u.dispatch === "string" ? ` [${dispatchOf(u)}; ${addressOf(u, task)}${u.by === "dispatcher" ? "; dispatcher relay, not authorization" : ""}]` : "";
+			const note = typeof u.dispatch === "string" ? outcomeNote(l, task, u.item) : "";
+			return `- [${key}] (${task}) ${status}${via}: ${String(u.label ?? key)} -> ${clip(String(u.answer ?? ""), 120)}${note ? ` (${note})` : ""}`;
 		}),
 	);
-	if (pendingDeliveries.length) must.push("Operator decisions the task's session has not acknowledged yet (it reads them in its task card; a background session is woken for them):", ...pendingDeliveries);
+	if (pendingDeliveries.length) must.push("Requests awaiting confirmation of handling:", ...pendingDeliveries);
 	if (running.length) must.push(`Agents running (${running.length}): ${running.join("; ")}`);
 	// 故障用户在屏幕上看得到：分成上次回复之后新出现的和之前就有的
 	const unsaid = monitoring.faults?.filter(f => f.fresh) ?? [];
@@ -239,8 +298,11 @@ export function taskCard(t: Task, l?: Table, role: CardRole = "owner"): string {
 		...(missed ? [`- 你 ${when(missed.ts)} 交回「${String(missed.handback ?? "")}」时没有更新任务表：用 tasktable_update 补记这次的结果`] : []),
 		...tidy.slice(0, TIDY_MAX).map(x => `- [${x.item.id}] ${x.item.title}：${x.reasons.join("；")}。${x.fix}`),
 	];
-	const decided = l ? l.decisions.filter(d => d.line === t.name).slice(-CARD_DECISIONS) : [];
-	const undelivered = l?.undelivered.get(t.name) ?? [];
+	const undelivered = (l?.undelivered.get(t.name) ?? []).filter(u => role !== "owner" || typeof u.dispatch !== "string" || started(u));
+	// 任务自己的会话看不到还没开始处理的新决定，最近决定里也不放（含已撤回、没送到的）：只留旧记录和正在处理的
+	const running = new Set(undelivered.filter(started).map(deliveryKey));
+	const visible = (d: Ev) => role !== "owner" || typeof d.dispatch !== "string" || running.has(String(d.decision_id));
+	const decided = l ? l.decisions.filter(d => d.line === t.name && visible(d)).slice(-CARD_DECISIONS) : [];
 	return [
 		`<task-card task="${t.name}">`,
 		`任务：${t.name}${t.title ? ` ${t.title}` : ""}`,
@@ -250,7 +312,7 @@ export function taskCard(t: Task, l?: Table, role: CardRole = "owner"): string {
 		`盯的外部输入：${t.watch.length ? t.watch.join("；") : "（无）"}`,
 		...(role === "owner" ? recordedInbox(t.name) : []),
 		...(decided.length ? [`用户对这个任务已定的事（最近 ${decided.length} 条，原文）：`, ...decided.map(d => `- ${String(d.date ?? d.ts.slice(0, 10))}：${tail(String(d.text), DECISION_MAX)}`)] : []),
-		...(undelivered.length ? ["未送达或待核对的用户决定（确认前一直保留）：", ...undelivered.map(u => deliveryLine(u))] : []),
+		...(undelivered.length ? ["待确认的工作（确认前一直保留）：", ...undelivered.map(u => deliveryLine(l as Table, u, role))] : []),
 		...(fix.length ? [`任务表要你补写（用 tasktable_update 更新事项的 state、waiting_on、waiting_who、next、chase；不需要了就记取消）${tidy.length > TIDY_MAX ? `，另有 ${tidy.length - TIDY_MAX} 项见看板` : ""}：`, ...fix] : []),
 		"</task-card>",
 	].join("\n");

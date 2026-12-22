@@ -359,7 +359,8 @@ toolTest("MCP 通道的发件放行：卡上写明交给任务会话用 MCP 代�
 	await on.get("input")({ text: n + " 放行" }, ctx);
 	writeFileSync(process.env.DISPATCH_DESK_HOME + "/" + readTable().sends.get(n).send.path, "被改过的正文");
 	const l = readTable();
-	const card = taskCard(l.tasks.get("A"), l);
+	const card = l.undelivered.get("A")[0].answer;
+	assert.doesNotMatch(taskCard(l.tasks.get("A"),l), /released-body/);
 	assert.match(card, /<released-body>\\n已复现，补丁在路上\\n<\\/released-body>/);
 	assert.doesNotMatch(card, /被改过的正文/);
 `);
@@ -387,16 +388,15 @@ toolTest("调度会话里答的决定：视图与任务卡均可见，无关事�
 	await on.get("input")({ text: n + " 做" }, ctx);
 	const l = readTable();
 	assert.equal(l.undelivered.get("A")?.length, 1);
-	assert.match(taskCard(l.tasks.get("A"), l, "owner"), /用户的决定.*今天上线吗.*：做/);
+	assert.doesNotMatch(taskCard(l.tasks.get("A"), l, "owner"), /今天上线吗.*：做/);
 	assert.match(taskCard(l.tasks.get("A"), l, "main"), /用户的决定.*今天上线吗.*：做/);
-	assert.match(readFileSync(join(VIEWS, "A.md"), "utf8"), /未送达或待核对的用户决定[\\s\\S]*今天上线吗.*：做/);
-	assert.match(readFileSync(join(VIEWS, "总览.md"), "utf8"), /未送达或待核对的用户决定[\\s\\S]*今天上线吗.*：做/);
+	assert.match(readFileSync(join(VIEWS, "A.md"), "utf8"), /待确认的工作[\\s\\S]*今天上线吗.*：做/);
+	assert.match(readFileSync(join(VIEWS, "总览.md"), "utf8"), /待确认的工作[\\s\\S]*今天上线吗.*：做/);
 	// 更新无关事项不清空未核销的决定
 	await update({ task: "A", id: "T1", title: "无关进展", state: "进行中" });
 	assert.equal(readTable().undelivered.get("A")?.length, 1);
-	// 显式传 ack_decisions 后才消除该条
-	await task({ task: "A", ack_decisions: ["#" + n] });
-	assert.equal(readTable().undelivered.get("A"), undefined);
+	await assert.rejects(task({ task: "A", ack_decisions: ["#" + n] }), /addresses/);
+	assert.equal(readTable().undelivered.get("A")[0].status,"waiting");
 `);
 
 toolTest("面板端到端：A 版打开后文件改成 B 版，滚动重绘后点选以及 e 自己写输入同名选项均被拒收且不记账", `
@@ -604,7 +604,8 @@ toolTest("面板端到端：同一无编号事项拍板两次，两条决定各�
 	assert.notEqual(secondId, firstId, "两次无编号决定拥有各自独立的 decision_id");
 	assert.deepEqual((afterSecond.undelivered.get("A") ?? []).map(u => [u.key, u.answer]), [[firstId, "已完成"], [secondId, "已完成"]]);
 	// 单独核销第 1 条
-	await task({ task: "A", ack_decisions: [firstId] });
+	await assert.rejects(task({ task: "A", ack_decisions: [firstId] }), /addresses/);
+	await task({task:"A",control:"withdraw",key:firstId});
 	assert.deepEqual((readTable().undelivered.get("A") ?? []).map(u => u.key), [secondId]);
 `);
 

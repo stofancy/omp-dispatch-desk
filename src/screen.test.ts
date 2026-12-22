@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reportHead } from "./pending";
-import { codeStamp, formatDirectLine, messageRow } from "./screen";
+import { codeStamp, decisionRows, formatDirectLine, messageRow } from "./screen";
+import { foldEvents } from "./table";
 import { stripAnsi, visibleWidth } from "./tui";
 
 let dir: string;
@@ -198,4 +199,27 @@ test("固定区直连中：52 列窄屏面对四个含长中文任务名和步�
 	expect(visibleWidth(one52)).toBeLessThanOrEqual(51);
 	expect(one52.startsWith("🔗 直连中：Billing（运行中 · ")).toBe(true);
 	expect(one52.endsWith("）")).toBe(true);
+});
+
+test("固定区的决定：等待、提交、入队、处理中和旧记录各自显示；结果未确认单列；只有真实发送错误算未送达；对应事项或任务已关闭时注明", () => {
+	const at = (m: number) => new Date(Date.UTC(2026, 10, 18, 1, m)).toISOString();
+	const ev = (m: number, kind: string, line: string, extra: Record<string, unknown> = {}) => JSON.stringify({ ts: at(m), sid: "s", kind, line, ...extra });
+	const base = () => foldEvents([ev(0, "task", "A", { agent: "TaskA", done_when: "x" }), ev(0, "item", "A", { id: "T1", title: "x", status: "完成" })]);
+	// undelivered 的内容由 table 折叠产生；这里直接给定，只测固定区怎么分类
+	const put = (l: ReturnType<typeof base>, ...rows: Array<Record<string, unknown>>) => l.undelivered.set("A", rows.map(r => ({ ts: at(1), sid: "o", line: "A", owner: "o", attempt: "t1", ...r })));
+	const l = base();
+	put(l,
+		{ key: "d1", label: "d1", dispatch: "followUp", status: "waiting", item: "T1" },
+		{ key: "d2", label: "d2", dispatch: "steer", status: "submitting" },
+		{ key: "d3", label: "d3", dispatch: "aside", status: "unresolved" },
+		{ key: "d5", label: "d5", dispatch: "followUp", status: "queued" },
+		{ key: "d6", label: "d6", dispatch: "followUp", status: "running" },
+		{ key: "#old", label: "#old", agent: "TaskA", status: "received" },
+	);
+	const rows = decisionRows(l);
+	expect(rows.lost).toEqual([]);
+	expect(rows.unresolved).toEqual(["d3 → A（结果未确认）"]);
+	expect(rows.waiting).toEqual(["d1 → A（等待发出，对应的任务或事项已关闭）", "d2 → A（提交中）", "d5 → A（已入队，未开始）", "d6 → A（处理中）", "#old → TaskA（已送达，待确认处理）"]);
+	put(l, { key: "d4", label: "d4", dispatch: "followUp", status: "failed", error: "rpc 拒绝" }, { key: "#l", label: "#l", agent: "TaskA", status: "failed" });
+	expect(decisionRows(l).lost).toEqual(["d4 → A", "#l → TaskA"]);
 });

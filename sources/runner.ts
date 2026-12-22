@@ -6,18 +6,21 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
-import { type Registration, backgroundConfig, cutover, ownerTranscript, readRegistrations, registrationOf, writeCutover, recordCost, removeRegistration, sessionIdOf, spentToday, wakeReasons, writeRegistration } from "../src/background";
+import { MAX_ROLLBACKS, type Registration, WAKE_MARKER, attemptEvidence, backgroundConfig, claimKey, cutover, isDispatched, ownerTranscript, readRegistrations, registrationOf, writeCutover, recordCost, removeRegistration, sessionIdOf, spentToday, wakeReasons, waitingEntries, writeRegistration } from "../src/background";
 import { boundTask, directSessionOf, unbindTask } from "../src/binding";
 import type { InboxFile } from "../src/excerpt";
 import { HOME, INBOX_CLAIMED, INBOX_NEW } from "../src/paths";
 import { interrupts, taskOfEvent } from "../src/routing";
 import { readConfig } from "../src/setup";
-import { GENERAL, append, isDone, logError, openTasks, readTable } from "../src/table";
+import { type Ev, GENERAL, append, isDone, logError, openTasks, readTable, withTableLock } from "../src/table";
+import { workMessage } from "../src/work";
 import { fileInbox } from "../src/views";
 import { writeHealth } from "./config";
 
 const TICK_S = 30;
 const TURN_TIMEOUT_MS = Number(process.env.DISPATCH_DESK_TURN_TIMEOUT_MS ?? 60 * 60_000); // 一轮最长一小时：到了先 abort，再不退就结束进程
+const CONTROL_MS = Number(process.env.DISPATCH_DESK_CONTROL_MS ?? 1000); // 一轮在跑时，多久查一次要不要收回/提前队列里的决定
+const RECOVER_GRACE_MS = Number(process.env.DISPATCH_DESK_RECOVER_GRACE_MS ?? 60_000); // 决定进入提交后多久还没动静、会话又没人占着，才当作中断
 const omp = () => process.env.DISPATCH_DESK_OMP ?? "omp";
 const running = new Map<string, Promise<void>>(); // 任务 → 正在跑的那一轮
 // 正在跑的轮次都结束（测试和退出时用）
@@ -47,7 +50,7 @@ export function leaseHeld(session: string): boolean {
 	try {
 		const out: unknown = JSON.parse(r.stdout);
 		const held = out && typeof out === "object" && "held" in out && Array.isArray(out.held) ? out.held : undefined;
-		return !held || held.includes(id);
+		return !held || held.includes(id) || (Array.isArray(field(out, "unknown")) && (field(out, "unknown") as unknown[]).includes(id));
 	} catch {
 		return true;
 	}
@@ -93,10 +96,12 @@ const textOf = (message: unknown): string => {
 // （DISPATCH_DESK_BACKGROUND，见 src/index.ts）。等 /任务 跑完（它的 prompt_result，不是只说收到了的 response），
 // 核对登记里的会话确实绑着这个任务才发叫醒消息；
 // 前台抢先直连了，/任务 会被拒，登记里没有会话，就不发、退出，前台仍是唯一负责的会话
-export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEOUT_MS): Promise<TurnResult> {
+export interface RpcReply { success: boolean; data?: unknown; error?: string }
+export type Rpc = (cmd: Record<string, unknown>) => Promise<RpcReply>;
+export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEOUT_MS, poll?: (rpc: Rpc, session: string) => Promise<void>): Promise<TurnResult> {
 	const { promise, resolve } = Promise.withResolvers<TurnResult>();
 	const fresh = !r.session;
-	const env = { ...process.env, DISPATCH_DESK_HOME: HOME, ...(fresh ? { DISPATCH_DESK_BACKGROUND: r.task } : {}) };
+	const env = { ...process.env, DISPATCH_DESK_HOME: HOME, DISPATCH_DESK_RPC: "1", ...(fresh ? { DISPATCH_DESK_BACKGROUND: r.task } : {}) };
 	const child = spawn(omp(), ["--mode", "rpc", "--no-ui", ...(fresh ? [] : ["--resume", r.session])], { cwd: r.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
 	let session: string | undefined;
 	child.stderr.resume(); // 不进日志：可能有认证诊断
@@ -109,6 +114,32 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 	let settled = false;
 	let admitted = false;
 	const send = (o: object) => child.stdin.write(`${JSON.stringify(o)}\n`);
+	const calls = new Map<string, (r: RpcReply) => void>();
+	let seq = 0;
+	const rpc: Rpc = cmd =>
+		new Promise(res => {
+			const id = `ctl-${++seq}`;
+			const t = setTimeout(() => {
+				calls.delete(id);
+				res({ success: false, error: "rpc timeout" });
+			}, 10_000);
+			calls.set(id, rep => {
+				clearTimeout(t);
+				res(rep);
+			});
+			send({ id, ...cmd });
+		});
+	let poller: ReturnType<typeof setInterval> | undefined;
+	let polling = false;
+	const startPolling = () => {
+		if (!poll || poller) return;
+		poller = setInterval(() => {
+			const file = session ?? r.session;
+			if (polling || !file) return;
+			polling = true;
+			poll(rpc, file).catch(err => logError(`background control ${r.task}`, err)).finally(() => (polling = false));
+		}, CONTROL_MS);
+	};
 	const close = () => child.stdin.end();
 	const timer = setTimeout(() => {
 		status = "timeout";
@@ -124,6 +155,13 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 			return;
 		}
 		const type = field(f, "type");
+		const callId = String(field(f, "id") ?? "");
+		if (type === "response" && calls.has(callId)) {
+			const done = calls.get(callId);
+			calls.delete(callId);
+			done?.({ success: field(f, "success") === true, data: field(f, "data"), ...(field(f, "error") ? { error: String(field(f, "error")) } : {}) });
+			return;
+		}
 		if (type === "ready") send(fresh ? { id: "bind", type: "prompt", message: `/任务 ${r.task}` } : { id: "wake", type: "prompt", message });
 		else if (type === "response" && field(f, "id") === "bind" && field(f, "success") === false) {
 			status = "error";
@@ -144,7 +182,10 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 			const cost = Number(field(field(field(m, "usage"), "cost"), "total") ?? 0);
 			if (Number.isFinite(cost)) usd += cost;
 			reply = textOf(m);
-		} else if (type === "response" && field(f, "id") === "wake" && field(f, "success") === true) admitted = true;
+		} else if (type === "response" && field(f, "id") === "wake" && field(f, "success") === true) {
+			admitted = true;
+			startPolling();
+		}
 		else if (type === "prompt_result" && field(f, "id") === "wake") {
 			yielded = true;
 			admitted = true;
@@ -171,6 +212,9 @@ export function runTurn(r: Registration, message: string, timeoutMs = TURN_TIMEO
 	});
 	child.on("close", code => {
 		clearTimeout(timer);
+		clearInterval(poller);
+		for (const done of calls.values()) done({ success: false, error: "omp exited" });
+		calls.clear();
 		if (!yielded && status === "exited") error ??= `omp exited ${code}${admitted ? "" : " before taking the wake message"}`;
 		if (yielded && !settled && status === "completed") {
 			status = "unsettled";
@@ -186,7 +230,7 @@ const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, "").re
 // 写回登记：以磁盘上现在的为准（新开的会话直连时插件写了会话文件），去掉一轮之内的临时字段
 const saveRegistration = (r: Registration, patch: Partial<Registration>, drop: Array<keyof Registration> = []) => {
 	const next: Registration = { ...(registrationOf(r.task) ?? r), ...patch };
-	for (const k of ["inflight", ...drop] as Array<keyof Registration>) delete next[k];
+	for (const k of ["inflight", "wakeClaims", ...drop] as Array<keyof Registration>) delete next[k];
 	writeRegistration(next);
 };
 // 会话文件还没落盘（omp 等到第一条 assistant 消息才写）：这个会话什么都没做过，解绑、清掉，下次新开一个
@@ -197,7 +241,7 @@ function forgetSession(r: Registration, why: string): void {
 	append({ sid, kind: "background_session_lost", line: r.task, session: r.session, reason: why });
 }
 
-async function wake(r: Registration, reasons: string[], chased: Record<string, string>): Promise<void> {
+async function wake(r: Registration, reasons: string[], chased: Record<string, string>, claims: string[]): Promise<void> {
 	const started = Date.now();
 	const sid = basename(r.session, ".jsonl");
 	// 迁过来的任务第一次叫醒：原因前面加一句交接
@@ -205,10 +249,10 @@ async function wake(r: Registration, reasons: string[], chased: Record<string, s
 		const transcript = ownerTranscript(r.from)?.path;
 		reasons = [`这个任务原来由调度会话派出的子代理 ${r.from} 负责，从这一轮起由本会话负责${transcript ? `；它的会话记录在 ${transcript}（JSONL，只作参考）` : ""}`, ...reasons];
 	}
-	const message = `[调度台] 后台叫醒（${new Date(started).toLocaleString("sv-SE").slice(0, 16)}）。原因：\n${reasons.map(x => `- ${x}`).join("\n")}`;
+	const message = `${WAKE_MARKER}（${new Date(started).toLocaleString("sv-SE").slice(0, 16)}）。原因：\n${reasons.map(x => `- ${x}`).join("\n")}`;
 	append({ sid, kind: "background_wake", line: r.task, reasons });
-	writeRegistration({ ...(registrationOf(r.task) ?? r), inflight: new Date(started).toISOString() });
-	const res = await runTurn(r, message);
+	writeRegistration({ ...(registrationOf(r.task) ?? r), inflight: new Date(started).toISOString(), wakeClaims: claims });
+	const res = await runTurn(r, message, TURN_TIMEOUT_MS, (rpc, session) => applyControls(r.task, basename(session, ".jsonl"), rpc));
 	recordCost(r.task, res.usd);
 	const now = registrationOf(r.task) ?? r;
 	const session = now.session || res.session || "";
@@ -223,7 +267,14 @@ async function wake(r: Registration, reasons: string[], chased: Record<string, s
 		return;
 	}
 	// 送进去了：这些原因算交给了这一轮。结果不明（超时、中途退出、出错）也不重放，可能已经做了外部动作，报出来让人核对
-	saveRegistration(r, { session, lastWake: new Date(started).toISOString(), chased }, ["failures", "retryAt", "start"]);
+	// 叫醒时等着领取的决定，这一轮结束还在等：会话没领，不再自动重叫，报出来
+	const left = new Set(waitingEntries(readTable(), r.task).map(claimKey));
+	const unclaimed = claims.filter(c => left.has(c));
+	saveRegistration(r, { session, lastWake: new Date(started).toISOString(), chased, ...(unclaimed.length ? { unclaimed: [...new Set([...(registrationOf(r.task)?.unclaimed ?? []), ...unclaimed])] } : {}) }, ["failures", "retryAt", "start"]);
+	if (unclaimed.length) {
+		append({ sid, kind: "background_unclaimed", line: r.task, keys: unclaimed.map(c => c.split("@")[0]), status: res.status });
+		tickProblems = [...tickProblems, unclaimedProblem(r.task, unclaimed.length)];
+	}
 	if (!r.lastWake) append({ sid: basename(session, ".jsonl"), kind: "background_session", line: r.task, session, ...(r.from ? { from: r.from } : {}) });
 	if (res.status !== "completed") {
 		failed.set(r.task, `${r.task}：后台一轮没有正常结束（${res.status}${res.error ? `：${res.error}` : ""}），不会自动重跑；先看会话 omp -r ${sessionIdOf(session)} 再决定`);
@@ -240,6 +291,95 @@ async function wake(r: Registration, reasons: string[], chased: Record<string, s
 	append({ sid, kind: "background_turn", line: r.task, status: res.status, usd: Math.round(res.usd * 10000) / 10000, ...(res.error ? { error: res.error } : {}) });
 }
 
+const unclaimedProblem = (task: string, n: number) => `${task}：后台叫醒过了，会话也正常让出，但还有 ${n} 条决定没被领取，不会自动重叫；先看会话再决定`;
+
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+const controlOf = (u: Ev): string => (typeof u.control === "string" ? u.control : str(field(u.control, "action")));
+const queueOf = (u: Ev): "steering" | "followUp" | undefined => (u.dispatch === "followUp" ? "followUp" : u.dispatch === "steer" ? "steering" : undefined);
+
+// 本进程自己续上的会话（RPC 子进程）里排着的决定消息：按表里记的 control 收回或提前。
+// 只认精确的那条消息（workMessage，带尝试号，唯一）；omp 说已不在队列里（已被模型读走）就不动，也不用 steer 等补发。
+// 处理完写 work_control control:null 清掉指令；收回成功记 work withdrawn
+export async function applyControls(task: string, sid: string, rpc: Rpc): Promise<void> {
+	for (const u of readTable().undelivered.get(task) ?? []) {
+		const action = controlOf(u);
+		const attempt = str(u.attempt);
+		if (!isDispatched(u) || !action || u.owner !== sid || !attempt) continue;
+		const key = str(u.key);
+		const clear = (result: string) => append({ sid, kind: "work_control", line: task, key, attempt, control: null, result });
+		if (u.status === "submitting") continue; // 还没排进队列，下一拍再看
+		if (u.status !== "queued") {
+			clear("not_queued"); // 已被模型接手，来不及了
+			continue;
+		}
+		const queue = queueOf(u);
+		if (action === "withdraw") {
+			if (!queue) {
+				clear("unsupported");
+				continue;
+			}
+			const rep = await rpc({ type: "remove_queued_message", message: workMessage(u), queue });
+			if (!rep.success) continue; // 没成功就保留指令，下一拍再试；不降级成别的做法
+			if (field(rep.data, "removed") === true) append({ sid, kind: "work", line: task, key, attempt, status: "withdrawn" });
+			clear(field(rep.data, "removed") === true ? "removed" : "already_delivered");
+		} else if (action === "promote") {
+			if (u.dispatch !== "followUp") {
+				clear("not_applicable");
+				continue;
+			}
+			const rep = await rpc({ type: "promote_queued_message", message: workMessage(u) });
+			if (!rep.success) continue;
+			clear(field(rep.data, "promoted") === true ? "promoted" : "already_delivered");
+		} else clear("unknown_action");
+	}
+}
+
+// 提交到一半的决定（submitting/queued/running）而 owner 会话已经没人占着（租约查得到没有）：
+// 会话记录里有 [desk:<尝试号>]＝消息已进过会话，不重发，记 unresolved 让人核对；
+// 确认没有（会话文件在、没有这条，或登记里的新会话文件根本没落盘）＝消息只在内存队列里，随进程丢了，退回 waiting 重新领取（尝试号不复用）；
+// 找不到 owner 会话的记录、或 running 却没有证据：不明，记 unresolved。有未处理的 withdraw 指令且确认没送进去的，直接撤回。查租约失败按占着处理
+export function recoverWork(l: ReturnType<typeof readTable>, problems: string[]): void {
+	const leases = new Map<string, boolean>();
+	for (const [task, list] of l.undelivered) {
+		for (const u of list) {
+			if (!isDispatched(u)) continue;
+			const key = str(u.key);
+			if (u.status === "unresolved" || u.status === "failed") {
+				problems.push(`${task}：决定 ${key} ${u.status === "failed" ? "没送成" : "送出后结果不明"}${u.error ? `（${String(u.error).slice(0, 120)}）` : ""}，等人核对`);
+				continue;
+			}
+			if (u.status !== "submitting" && u.status !== "queued" && u.status !== "running") continue;
+			const owner = str(u.owner);
+			const attempt = str(u.attempt);
+			if (!owner || !attempt) continue;
+			if (Date.now() - Date.parse(String(u.attemptAt ?? u.ts)) < RECOVER_GRACE_MS) continue;
+			if (running.has(task) && basename(registrationOf(task)?.session ?? "", ".jsonl") === owner) continue;
+			let held = leases.get(owner);
+			if (held === undefined) {
+				held = leaseHeld(owner);
+				leases.set(owner, held);
+			}
+			if (held) continue;
+			const hint = registrationOf(task)?.session;
+			const evidence = attemptEvidence(owner, attempt, hint);
+			withTableLock(() => {
+				const cur = readTable().undelivered.get(task)?.find(x => x.key === key && x.dispatch !== undefined);
+				if (cur?.status !== u.status || cur.attempt !== attempt || cur.owner !== owner) return;
+				const control = controlOf(cur);
+				const missing = evidence === "absent" && cur.status !== "running";
+				const status = missing ? (control === "withdraw" ? "withdrawn" : "waiting") : "unresolved";
+				const error = missing ? "会话中断，未进入会话" : `无法确定处理结果（${evidence}），不重发`;
+				append({ sid: owner, kind: "work", line: task, key, attempt, status, error });
+				if (control) append({ sid: owner, kind: "work_control", line: task, key, attempt, control: null, result: status });
+				if (status !== "waiting") return;
+				const reg = registrationOf(task);
+				const ck = claimKey(cur);
+				if (reg) writeRegistration({ ...reg, rollbacks: { ...reg.rollbacks, [ck]: (reg.rollbacks?.[ck] ?? 0) + 1 } });
+			});
+		}
+	}
+}
+
 export function tick(): void {
 	const cfg = backgroundConfig(readConfig().background);
 	const problems: string[] = [];
@@ -248,6 +388,8 @@ export function tick(): void {
 	if (capped) problems.push(`今天后台已花 $${spent.toFixed(2)}，到了上限 $${cfg.daily_usd}，不再叫醒（config.json 的 background.daily_usd）`);
 	adopt(problems);
 	let l = readTable();
+	recoverWork(l, problems);
+	l = readTable();
 	for (const r of readRegistrations()) {
 		if (running.has(r.task)) continue; // 正在跑：结束时 wake 自己写回登记
 		const t = l.tasks.get(r.task);
@@ -279,10 +421,20 @@ export function tick(): void {
 		}
 		if (r.inflight) {
 			// 上一轮跑到一半常驻服务没了：结果不明，那一轮的原因算交出去了，不重放
-			saveRegistration(r, { lastWake: r.inflight }, ["failures", "retryAt", "start"]);
+			const left = new Set(waitingEntries(l, r.task).map(claimKey));
+			const lost = (r.wakeClaims ?? []).filter(c => left.has(c));
+			saveRegistration(r, { lastWake: r.inflight, ...(lost.length ? { unclaimed: [...new Set([...(r.unclaimed ?? []), ...lost])] } : {}) }, ["failures", "retryAt", "start"]);
 			failed.set(r.task, `${r.task}：上一轮后台在跑时常驻服务中断了，结果不明，不会自动重跑；先看会话 omp -r ${sessionIdOf(r.session)} 再决定`);
 			append({ sid, kind: "background_turn", line: r.task, status: "interrupted", usd: 0 });
 			continue;
+		}
+		// 没领取的记录：已经不在等了的清掉；还在等的每拍都报出来（重启后也在）
+		const stillWaiting = new Set(waitingEntries(l, r.task).map(claimKey));
+		const unclaimed = (r.unclaimed ?? []).filter(c => stillWaiting.has(c));
+		if (unclaimed.length !== (r.unclaimed ?? []).length) saveRegistration(r, unclaimed.length ? { unclaimed } : {}, unclaimed.length ? [] : ["unclaimed"]);
+		if (unclaimed.length) problems.push(unclaimedProblem(r.task, unclaimed.length));
+		for (const ck of stillWaiting) {
+			if ((r.rollbacks?.[ck] ?? 0) >= MAX_ROLLBACKS) problems.push(`${r.task}：决定 ${ck} 反复提交中断，不再自动叫醒`);
 		}
 		if ((r.retryAt && Date.parse(r.retryAt) > Date.now()) || (r.session && leaseHeld(r.session))) continue;
 		claimInbox(r.task, sid);
@@ -291,7 +443,7 @@ export function tick(): void {
 		if (!w.reasons.length || capped || running.size >= cfg.max_running) continue;
 		running.set(
 			r.task,
-			wake(r, w.reasons, w.chased)
+			wake(r, w.reasons, w.chased, w.claims)
 				.catch(err => logError(`background ${r.task}`, err))
 				.finally(() => {
 					running.delete(r.task);

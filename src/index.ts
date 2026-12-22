@@ -21,6 +21,9 @@ import { basename, dirname, join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { lastStep } from "./agents";
 import { activeDirectSessions, bindTask, boundTask, clearDirectHeartbeat, directSessionOf, touchDirectHeartbeat, unbindTask } from "./binding";
+import { beginWork, finishWork, pump, type Mode } from "./work";
+import { addressError, DISPATCH_MODES } from "./table";
+import { isWakeMessage } from "./background";
 import { stats, waitsOnOperator } from "./derive";
 import { claimOperator, type Lark, type OperatorMessage, operatorPrompt, projectProfile, pushFeishuAsk, replyFeishu, rememberOwnerChat, runLark } from "./feishu";
 import { HARNESSES, startHarness, type HarnessHost } from "./harness-workers";
@@ -78,7 +81,7 @@ interface Ctx extends HarnessHost {
 		editor?(title: string, prefill?: string): Promise<string | undefined>;
 	};
 }
-interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[]; ack_decisions?: string[] }
+interface UpdateParams { task?: string; id: string; title?: string; state?: (typeof STATES)[number]; waiting_on?: string; waiting_who?: string[]; status?: string; next?: string; chase?: string; pr?: string; source?: string; report?: string; artifacts_add?: string[]; artifacts_remove?: string[]; after_add?: string[]; after_remove?: string[]; ack_decisions?: string[]; addresses?: string[] }
 interface AskParams { action: "open" | "close" | "decide" | "move"; task?: string; item?: string; text?: string; checked?: string; background?: string; options?: AskOption[]; recommend?: string; why?: string; n?: number; outcome?: string; report?: string }
 interface SendParams { task?: string; item?: string; to: string; text?: string; file?: string; purpose: string; class?: string; replaces?: string; revises?: number; checked_unsent?: number }
 // 登记提问缺了结构化字段：返回拒收原因（给模型看，英文），齐了返回 undefined
@@ -98,7 +101,7 @@ export function askMissing(p: { text?: string; background?: string; options?: As
 // 后台续上的直连会话（没有界面）每次请求带上的处境说明：只陈述事实，不规定做法
 export const BACKGROUND_FACT =
 	"<dispatch-desk-background>This session is running in the background: the resident service resumed it for this turn (the latest message says why) and closes it when the turn ends. Nobody reads this conversation live. Your final reply of the turn is filed as the task's report and shown to the operator on the board and in their sessions. Questions registered with tasktable_ask appear as cards for the operator; an answer resumes this session again.</dispatch-desk-background>\n";
-interface TaskParams { task: string; agent?: string; title?: string; goal?: string; done_when?: string; report?: string; watch_add?: string[]; watch_remove?: string[]; output_add?: Output[]; output_remove?: string[]; after_add?: string[]; after_remove?: string[]; status?: string; ack_decisions?: string[] }
+interface TaskParams { task: string; agent?: string; title?: string; goal?: string; done_when?: string; report?: string; watch_add?: string[]; watch_remove?: string[]; output_add?: Output[]; output_remove?: string[]; after_add?: string[]; after_remove?: string[]; status?: string; ack_decisions?: string[]; addresses?: string[]; message?: string; mode?: Mode; control?: "withdraw" | "promote"; key?: string }
 type Input = Record<string, unknown>;
 
 // 子代理的会话文件在 <主会话>/<子代理>.jsonl，孙代理在 <主会话>/<子代理>/<子代理.孙代理>.jsonl：
@@ -162,6 +165,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	const naming = pi as unknown as { getSessionName?(): string | undefined; setSessionName?(name: string): Promise<void> | void };
 	const z = pi.zod;
 	let session: string | undefined;
+
 	let ui: Ctx | undefined;
 	let inboxSinceInput = 0;
 	let urgentSinceInput = 0;
@@ -475,6 +479,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				logError(`direct inbox ${direct}`, err);
 			}
 			refreshDirectHeartbeat(ctx);
+			if (ctx.hasUI !== false || !ctx.isIdle()) await submit(direct, sid, ctx);
 			showStatus(ctx);
 			return;
 		}
@@ -805,33 +810,22 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		append({ sid: session ?? "", kind: "input", cwd: ctx.cwd }); // 会话分配、离开多久都靠这条记录
 		return undefined;
 	};
-	// 用户的决定先落账，再送给唯一的接收方：这个任务自己的会话。
-	// 1. 就在这个任务的直连会话里答：送进本会话。
-	// 2. 在别处答的（调度台、飞书、别的任务的会话）：记一条待送达，出现在那个任务会话的任务卡里；那个会话在后台的话，常驻服务据此叫醒它
-	//    （sources/runner.ts）；没有会话的新任务由常驻服务开一个。那个会话照办后用 ack_decisions 核销。
-	// 返回值是给用户看的一句（送进本会话时为空）
-	const deliverDecision = async (line: string, key: string, label: string, answer: string, ctx: Ctx, decisionId?: string): Promise<string | undefined> => {
-		if (line === GENERAL) return undefined; // 通用设置的批准由调度台自己处理，没有任务会话
-		const direct = directTask(ctx);
-		const delivery = { sid: session ?? "", kind: "delivery", key, ...(decisionId ? { decision_id: decisionId } : {}), line, agent: "direct", label };
-		if (direct !== line) {
-			const where = `${line} 的任务会话下一轮在任务卡里读到`;
-			record({ ...delivery, status: "failed", answer, error: "在任务会话之外答的" });
-			ctx.ui.notify(`决定 ${label}：${where}`, "info");
-			return `（${where}）`;
+	const submit = (line: string, sid: string, ctx: Ctx, key?: string) => pump(line, sid, (text, mode) => {
+		if (session !== sid || sessionOf(ctx) !== sid || directTask(ctx) !== line) throw new Error("Task session changed");
+		return pi.sendUserMessage(text, ctx.isIdle() ? undefined : { deliverAs: mode });
+	}, key);
+	const deliverDecision = async (line: string, key: string, label: string, ctx: Ctx) => {
+		if (line === GENERAL) return;
+		if (directTask(ctx) === line) {
+			await submit(line, sessionOf(ctx)!, ctx, key);
+			if (readTable().undelivered.get(line)?.some(u => u.key === key && u.status === "failed")) {
+				ctx.ui.notify(`决定 ${label} 已记录，但没送进本会话`, "warning");
+				return "（提交失败）";
+			}
+			return;
 		}
-		try {
-			record({ ...delivery, status: "pending", answer });
-			await pi.sendUserMessage(`用户决定 ${label}：\n${answer}`, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
-			record({ ...delivery, status: "sent" });
-			ctx.ui.notify(`决定 ${label} 已送达本会话`, "info");
-		} catch (err) {
-			logError(`决定 ${label} 未送进本会话`, err);
-			record({ ...delivery, status: "failed", answer, error: String((err as Error)?.message ?? err).slice(0, 200) });
-			ctx.ui.notify(`决定 ${label} 已记录，但没送进本会话；任务卡上已标出`, "warning");
-			return "（没送进本会话，任务卡上已标出）";
-		}
-		return undefined;
+		ctx.ui.notify(`决定 ${label}：等待 ${line} 接收`, "info");
+		return `（等待 ${line} 接收）`;
 	};
 	// 编号短答、面板点击及数字键共用入口。
 	// 几个进程共用同一份面板和编号：「提问还开着」的核对和记账放在同一把任务表锁里，同时答同一件只有一侧提交。
@@ -851,19 +845,27 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!ask) return "closed";
 			const stale = guard ? staleReason(l, guard) : undefined;
 			if (stale) return stale;
-			record({ sid, kind: "decision", line: ask.line, date: today(), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer, verified, { allowRelease: opts?.allowRelease }) });
+			const release = releaseOf(ask, answer, opts);
+			let payload = answer;
+			const target = release && ask.send ? parseTarget(ask.send.to) : undefined;
+			if (target?.kind === "permit" && ask.send) {
+				const frozen = readReport(ask.send.path);
+				if (!frozen || frozen.hash !== ask.send.hash) return "closed";
+				payload += `\nReleased #${ask.n}: post the body below once with the MCP tool to ${target.label}. It is the exact version the user approved; use it as is, do not re-read or edit the outbox file.\n<released-body>\n${frozen.text}\n</released-body>`;
+			}
+			const dispatch = ask.line !== GENERAL && (!release || target?.kind === "permit");
+			record({ sid, kind: "decision", line: ask.line, date: today(), ...(dispatch ? { dispatch: "followUp", decision_id: `#${ask.n}`, label: `#${ask.n}（${ask.text}）`, answer: payload } : {}), text: `${ask.text} → ${answer}`, n: ask.n, ...(ask.item ? { item: ask.item } : {}), by: "operator", ...decisionVersion(ask, answer, verified, { allowRelease: opts?.allowRelease }) });
 			record({ sid, kind: "ask_close", line: ask.line, n: ask.n, outcome: answer, by: "operator" });
 			if (opts?.allowWatchApprove !== false) applyWatchApproval(ask, answer, sid);
 			return ask;
 		});
 		if (typeof commit === "string") return { committed: false, reason: commit };
 		// 放行的发件：Slack 和 GitHub 由程序当场发出，不叫醒负责人（结果进任务卡）；MCP 通道的放行连同正文记给任务会话
-		if (releaseOf(commit, answer, opts)) {
+		if (releaseOf(commit, answer, opts) && commit.send && parseTarget(commit.send.to).kind !== "permit") {
 			const sent = await sendReleased(commit.n, sid, ctx);
-			if (sent.done) return { committed: true, note: sent.note };
-			return { committed: true, note: await deliverDecision(commit.line, `#${commit.n}`, `#${commit.n}（${commit.text}）`, `${answer}\n${sent.note}`, ctx) };
+			return { committed: true, note: sent.note };
 		}
-		return { committed: true, note: await deliverDecision(commit.line, `#${commit.n}`, `#${commit.n}（${commit.text}）`, answer, ctx) };
+		return { committed: true, note: await deliverDecision(commit.line, `#${commit.n}`, `#${commit.n}（${commit.text}）`, ctx) };
 	};
 	// 发出一件已放行的发件。同一编号只发一次；冻结副本和放行时的哈希对不上就不发。
 	// done=true：程序已处理完（发出或失败），不必再叫醒谁；done=false：要任务会话自己用 MCP 去发，note 是给它的说明
@@ -1026,14 +1028,14 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 							const { block } = blockOf(p.path);
 							return block && p.path ? { report: p.path, block_hash: block.hash, body_hash: block.bodyHash } : {};
 						})();
-					record({ sid: session ?? "", kind: "decision", decision_id: decisionId, line: p.task, date: today(), text: `${p.title} → ${answer}`, item: p.item, by: "operator", ...version });
+					record({ sid: session ?? "", kind: "decision", decision_id: decisionId, dispatch: "followUp", label: `${p.task}/${p.item}`, answer, line: p.task, date: today(), text: `${p.title} → ${answer}`, item: p.item, by: "operator", ...version });
 					return undefined;
 				});
 				if (refused) {
 					refuse(refused);
 					return false;
 				}
-				await deliverDecision(p.task, decisionId, `${p.task}/${p.item}`, answer, ctx, decisionId);
+				await deliverDecision(p.task, decisionId, `${p.task}/${p.item}`, ctx);
 				return true;
 			};
 			if (act.t === "copy") {
@@ -1151,7 +1153,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	const deskFacts = () =>
 		`<dispatch-desk data_dir="${HOME}">\nThis session has the dispatch desk on; the task table summary follows on every request. Each task is worked in its own session: tasktable_task creates a task and the program starts that task's session in the background, where it is woken by the operator's decisions, by direct messages or mentions routed to the task, and by due chases; the operator can open any task session with omp -r. The operator's answers to question cards are recorded by the program and land in the owning task's card. Task views are files under ${join(HOME, "views")}.\n</dispatch-desk>\n`;
 	const taskFacts = (task: string) =>
-		`<dispatch-desk-task task="${task}" data_dir="${HOME}">\nThis session is bound to task ${task}; its task card follows on every request. The tasktable tools write to ${task} when task is omitted. The operator's decisions on ${task} arrive here as 「用户决定 …」 messages, or, when given elsewhere, in the card until acknowledged with ack_decisions. External messages routed to ${task} are filed in the card.\n</dispatch-desk-task>\n`;
+		`<dispatch-desk-task task="${task}" data_dir="${HOME}">\nThis session is bound to task ${task}; its task card follows on every request. The tasktable tools write to ${task} when task is omitted. The operator's decisions on ${task} arrive as [desk:…] messages. Outcome links use addresses on tasktable_update or tasktable_task. External messages routed to ${task} are filed in the card.\n</dispatch-desk-task>\n`;
 	const inSystemPrompt = (ctx: Ctx, text: string) => {
 		const system = ctx.getSystemPrompt?.();
 		return (Array.isArray(system) ? system : [system]).some(s => typeof s === "string" && s.includes(text));
@@ -1177,6 +1179,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				const stable = taskFacts(bound);
 				// 没有界面就是常驻服务在后台续上的这一轮：说清处境，怎么做由模型判断
 				const background = ctx.hasUI === false ? BACKGROUND_FACT : "";
+
 				return inject(`${preface}${inSystemPrompt(ctx, stable) ? "" : stable}${background}${t ? taskCard(t, l) : ""}`);
 			}
 			// 子代理不收东西；刚关掉或刚解绑、用户还没再发话：上一次发话时接进系统提示词的说明还在，说一声已经不成立
@@ -1208,9 +1211,9 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		if (direct) {
 			// 直连任务的会话：不常变的那段进系统提示词走缓存；任务卡每次请求现附（见 context）
 			const stable = taskFacts(direct);
-			if (Array.isArray(e.systemPrompt)) return { systemPrompt: [...e.systemPrompt, stable] };
-			if (typeof e.systemPrompt === "string") return { systemPrompt: `${e.systemPrompt}\n${stable}` };
-			return;
+			const message = beginWork(direct, sessionOf(ctx)!, e.prompt ?? "", ctx.hasUI === false && isWakeMessage(e.prompt ?? ""));
+			const systemPrompt = Array.isArray(e.systemPrompt) ? [...e.systemPrompt, stable] : typeof e.systemPrompt === "string" ? `${e.systemPrompt}\n${stable}` : undefined;
+			return { ...(systemPrompt ? { systemPrompt } : {}), ...(message ? { message } : {}) };
 		}
 		if (!on(ctx)) return;
 		userTurn = true;
@@ -1244,10 +1247,20 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			refreshDirectHeartbeat(ctx, true);
 		}
 	});
+	pi.on("message_start", (e: { message?: { role?: string; content?: Array<{ text?: string }> } }, ctx: Ctx) => {
+		if (e.message?.role !== "user" || !Array.isArray(e.message.content)) return;
+		const task = directTask(ctx);
+		if (task) beginWork(task, sessionOf(ctx)!, e.message.content.map(b => b.text ?? "").join(""), false);
+	});
+	pi.on("session_stop", (e: { stop_hook_active?: boolean }, ctx: Ctx) => {
+		const line = directTask(ctx);
+		if (line) return finishWork(line, sessionOf(ctx)!, !e.stop_hook_active);
+	});
 	pi.on("agent_end", async (e: { messages?: Array<{ role?: string; content?: unknown }>; awaitingAsyncWork?: boolean }, ctx: Ctx) => {
 		if (isMain(ctx)) {
 			if (on(ctx)) screen.turnEnd(ctx.ui);
 			else {
+
 				directTurnFloor = undefined;
 				refreshDirectHeartbeat(ctx, false);
 			}
@@ -1260,7 +1273,13 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 	// 主会话给用户的最后一条（不带工具调用的）回复：飞书来的回到飞书，记回复时间
 	pi.on("message_end", async (e: { message?: { role?: string; stopReason?: string; content?: Array<{ type: string; text?: string }> } }, ctx: Ctx) => {
 		const m = e.message;
-		if (!isMain(ctx) || !on(ctx) || m?.role !== "assistant" || !Array.isArray(m.content)) return;
+		if (!isMain(ctx) || m?.role !== "assistant" || !Array.isArray(m.content)) return;
+
+		if (!on(ctx)) {
+			const task = directTask(ctx);
+			if (task && (m.stopReason === "aborted" || m.stopReason === "error")) finishWork(task, sessionOf(ctx)!, false);
+			return;
+		}
 		if (m.stopReason === "aborted" || m.stopReason === "error" || m.content.some(b => b.type === "toolCall")) return;
 		const text = m.content.filter(b => b.type === "text").map(b => b.text ?? "").join("\n").trim();
 		if (!text) return;
@@ -1379,7 +1398,7 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 		name: "tasktable_task",
 		label: "Task table task",
 		description:
-			"Create or update a task: goal, completion criteria, watched inputs, formal outputs and dependencies. Only the fields you pass are changed. A new task needs done_when; the program then starts the task's own session in the background, in this working directory (the operator can open it with omp -r). Watched Slack, Feishu and PR links are read by the receivers, and new activity there is routed to this task; the result of this call says which of the entries you added no receiver can observe. To set status to 完成, answer or close all open questions, close all items, register at least one formal output. Reviews are not a condition: whether a result was checked is shown on the board, not enforced. Before setting status to 取消 or 不归我们, close or move unanswered questions with tasktable_ask; items, outputs and reviews do not block cancellation. Any of 完成, 取消 and 不归我们 is refused while a PR attached to the task (in watch, outputs, or an item's pr/source/artifacts, except items marked 不归我们) is not yet merged or closed; there is no exemption for PRs deliberately left unmerged. Formal outputs can still be registered after closing the task.",
+			"Create or update a task. New tasks require done_when and start a background owner in this directory. Slack, Feishu and PR watches route activity here. Resolve questions and pending work before closing; 完成 also requires closed items and a formal output.",
 		parameters: z.object({
 			task: z.string().describe("Task name, e.g. a ticket key like PROJ-123 or a short name."),
 			agent: z.string().optional().describe("Name tag in CamelCase ASCII (e.g. Proj123); generated when omitted. Stays reserved for its task after a rename or closure."),
@@ -1398,7 +1417,12 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			after_remove: z.array(z.string()).optional().describe("Task dependencies to remove, by task name."),
 			status: z.string().optional().describe("Leave empty while in progress. 完成, 取消 and 不归我们 close the task."),
 			report: z.string().optional().describe("The owner's report file for the whole task (absolute path, or a path under the data dir such as lines/<task>/reports/task.md). Once a review of the whole task passes, the program posts its first lines to the operator verbatim."),
-			ack_decisions: z.array(z.string()).optional().describe("Keys of undelivered or pending-check operator decisions on this task (e.g. [\"#1\"] or [\"A/T2#a1b2c3d4\"]) to clear once verified or handed off."),
+			message: z.string().optional().describe("Relay work to an existing task; never grants operator approval. Submit separately from edits."),
+			mode: z.enum(DISPATCH_MODES).optional().describe("followUp (default), steer for a correction, aside for context"),
+			control: z.enum(["promote", "withdraw"]).optional().describe("Request an operation on pending work; requires key"),
+			key: z.string().optional(),
+			addresses: z.array(z.string()).optional().describe("Decision keys this outcome actually addresses. Include a report, output, next step or blocker. Does not grant authorization."),
+			ack_decisions: z.array(z.string()).optional().describe("Legacy delivery keys only."),
 		}),
 		async execute(_id: string, p: TaskParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);
@@ -1406,6 +1430,32 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			if (!task || task === GENERAL) throw new Error("task name is required");
 			const l = readTable();
 			const isNew = !l.tasks.get(task)?.recorded;
+			if (p.message !== undefined || p.mode || p.control || p.key) {
+				if (!isMain(ctx) || !on(ctx)) throw new Error("Only the dispatcher may relay work");
+				if (Object.keys(p).some(k => !["task", "message", "mode", "control", "key"].includes(k))) throw new Error("Submit work separately from task edits");
+				const result = withTableLock(() => {
+					const latest = readTable();
+					const target = latest.tasks.get(task);
+					if (!target?.recorded || isDone(target.status)) throw new Error("An open task is required");
+					if (p.control) {
+						if (p.message !== undefined || p.mode || !p.key) throw new Error("Control requires a key, not a new message");
+						const u = latest.undelivered.get(task)?.find(x => x.dispatch && x.key === p.key);
+						if (!u) throw new Error("No pending request with that key");
+						if (p.control === "withdraw" && (u.status === "waiting" || u.status === "failed")) {
+							record({ sid: String(u.owner ?? s), kind: "work", line: task, key: p.key, status: "withdrawn", by: s });
+							return `Withdrawn: ${p.key}`;
+						}
+						if (!u.rpc || u.dispatch === "aside" || u.status !== "queued" || u.control || (p.control === "promote" && u.dispatch !== "followUp")) throw new Error("Only a pending background queue entry can be controlled here");
+						record({ sid: s, kind: "work_control", line: task, key: p.key, attempt: u.attempt, control: { action: p.control } });
+						return `${p.control} requested for ${p.key}; not yet confirmed`;
+					}
+					if (!p.message?.trim() || p.key) throw new Error("A message is required");
+					const key = `${task}#${crypto.randomUUID()}`;
+					record({ sid: s, kind: "decision", line: task, decision_id: key, text: p.message, answer: p.message, label: task, by: "dispatcher", dispatch: p.mode ?? "followUp" });
+					return `Waiting for owner: ${key}`;
+				});
+				return { content: [{ type: "text", text: result }] };
+			}
 			const agent = p.agent?.trim() || (isNew ? directAgentName(l, task) : undefined);
 			const checkAgent = (table: Table) => {
 				if (!agent || squash(agent) === squash(table.tasks.get(task)?.agent ?? "")) return;
@@ -1478,7 +1528,17 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				if (watchQuestion !== undefined) return { content: [{ type: "text", text: `channel watch needs the operator's approval: registered question ${watchQuestion}; nothing else changed` }] };
 				throw new Error("nothing to change");
 			}
-			record({ sid: s, kind: "task", line: task, ...fields, by: byOf(ctx, task) }, ctx);
+			withTableLock(() => {
+				const latest = readTable();
+				if (p.status && isDone(p.status)) {
+					const blocker = closeBlocker(latest, task);
+					if (blocker) throw new Error(blocker);
+				}
+				const by = byOf(ctx, task);
+				const issue = addressError(latest, task, s, { ...fields, by });
+				if (issue) throw new Error(issue);
+				record({ sid: s, kind: "task", line: task, ...fields, by }, ctx);
+			});
 			// 新任务由程序开一个自己的会话在后台推进（sources/runner.ts）；本会话直连的就是这个任务时不用另开
 			const started = isNew && directTask(ctx) !== task;
 			if (started) writeRegistration({ task, session: "", cwd: ctx.cwd, since: new Date().toISOString(), start: true });
@@ -1508,7 +1568,8 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 			artifacts_remove: z.array(z.string()).optional().describe("Artifacts to detach (exactly as attached)."),
 			after_add: z.array(z.string()).optional().describe("Items that strictly block this item (hard dependencies only): T6 in the same task, or TaskName/T6 in another task."),
 			after_remove: z.array(z.string()).optional().describe("Item dependencies to remove (exactly as added)."),
-			ack_decisions: z.array(z.string()).optional().describe("Keys of undelivered or pending-check operator decisions on this task (e.g. [\"#1\"] or [\"A/T2#a1b2c3d4\"]) to clear once taken over or verified."),
+			addresses: z.array(z.string()).optional().describe("Decision keys this outcome actually addresses. Include a report, output, next step or blocker. Does not grant authorization."),
+			ack_decisions: z.array(z.string()).optional().describe("Legacy delivery keys only."),
 		}),
 		async execute(_id: string, p: UpdateParams, _signal: unknown, _onUpdate: unknown, ctx: Ctx) {
 			const s = sidOf(ctx);
@@ -1535,7 +1596,12 @@ export default function (pi: ExtensionAPI, lark: Lark = runLark): void {
 				if (error) throw new Error(error);
 			}
 			const { task: _task, ...fields } = p;
-			record({ sid: s, kind: "item", line, ...fields, ...fix, ...blockInfo, by: byOf(ctx, line) }, ctx);
+			withTableLock(() => {
+				const by = byOf(ctx, line);
+				const issue = addressError(readTable(), line, s, { ...fields, ...fix, by });
+				if (issue) throw new Error(issue);
+				record({ sid: s, kind: "item", line, ...fields, ...fix, ...blockInfo, by }, ctx);
+			});
 			const updated = readTable();
 			const afterItem = updated.items.get(line)?.get(p.id);
 			const hints = [

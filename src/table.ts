@@ -61,7 +61,9 @@ export interface Table {
 	sendUnknown: Set<number>; // 程序代发结果未知的编号（可能已到）：同一处同一正文重新登记前要先核对
 	noticeFrom?: string; // 程序从这时起在会话里报新汇报；之前登记的汇报不补报
 	unrecorded: Map<string, Ev>; // 任务 → 负责 agent 交回了却没记任务表的那一次；之后这个任务有事项更新就清掉
-	undelivered: Map<string, Ev[]>; // 任务 → 未送达（failed）或待核对（pending）的用户决定；按决定键追踪，收到送达回执或显式确认后按条消除
+	undelivered: Map<string, Ev[]>; // 尚未核销的决定，按任务和决定键追踪；带 dispatch 的是新决定（状态机见 DISPATCH_NEXT），其余是旧记录
+	dispatched: Set<string>; // 「任务\0决定键」：新决定记过一次就永远在，核销、撤回后重放旧事件不会让它复活
+	attempts: Map<string, Set<string>>; // 「任务\0决定键」→ 用过的尝试号：每次尝试号唯一，迟到的旧尝试不能改新状态
 }
 
 export const localDay = (date: string | Date) => (typeof date === "string" ? new Date(date) : date).toLocaleDateString("sv-SE");
@@ -154,7 +156,7 @@ export const EVENTS = join(TASKS, "events.jsonl");
 let cache: { key: string; table: Table } | undefined;
 
 export function foldEvents(rawLines: Iterable<string>): Table {
-	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sends: new Map(), sent: new Map(), sendUnknown: new Set(), unrecorded: new Map(), undelivered: new Map() };
+	const table: Table = { tasks: new Map(), items: new Map(), asks: new Map(), answered: new Map(), lastAsk: 0, corrections: new Map(), lastCorrection: 0, decisions: [], actions: [], decidedBlocks: new Map(), decidedBodies: new Map(), releases: new Map(), classReleases: new Map(), reportsRead: new Map(), notified: new Map(), sends: new Map(), sent: new Map(), sendUnknown: new Set(), unrecorded: new Map(), undelivered: new Map(), dispatched: new Set(), attempts: new Map() };
 	for (const raw of rawLines) {
 		if (!raw.trim()) continue;
 		try {
@@ -234,18 +236,121 @@ export function moveAsk(ask: Ask, line: string, item: unknown): void {
 	}
 }
 
-// 投递记录按决定键追踪：pending（已落盘待确认回执）、failed（投递失败）、sent/ack（精确消除该条）
+// 新决定（kind=decision 带 dispatch）：一条事件同时是决定和送达记录，直接进 waiting，此时没有 owner；
+// waiting → submitting（新的尝试号，发这条事件的会话成为 owner）→ queued → running → unresolved，之后只有 owner 在同一尝试号内推进；
+// waiting 还可以直接 failed（没有会话能叫醒，谁都能记）或 withdrawn；submitting/queued 查实没送出去可退回 waiting（再换新尝试号）。
+// running/unresolved 的由 owner 带实质内容用 addresses 核销（owner 会话异常退出后，unresolved 的也可由主会话核销），不能靠 ack_decisions。
+// 旧记录（delivery/undelivered/delivery_received）只读兼容：照旧折叠，但碰不到新决定。
+export const DISPATCH_MODES = ["followUp", "steer", "aside"] as const;
+export const DISPATCH_STATES = ["waiting", "submitting", "queued", "running", "unresolved", "failed"] as const;
+const DISPATCH_NEXT: Record<string, readonly string[]> = {
+	waiting: ["submitting", "failed"],
+	submitting: ["queued", "running", "unresolved", "failed", "waiting"],
+	queued: ["running", "unresolved", "failed", "waiting"],
+	running: ["unresolved", "failed"],
+	unresolved: ["running", "failed"],
+	failed: [],
+};
+const RETRY_FROM = new Set(["failed", "unresolved"]); // 这两种可以换新的尝试号再来一次
+const dispatchId = (line: string, key: string) => `${line}\0${key}`;
+const dispatchOf = (l: Table, line: string, key: string): Ev | undefined => l.undelivered.get(line)?.find(u => u.dispatch !== undefined && u.key === key);
+function replaceDelivery(l: Table, line: string, next: Ev): void {
+	const list = l.undelivered.get(line) ?? [];
+	l.undelivered.set(line, list.map(u => (u.dispatch !== undefined && u.key === next.key ? next : u)));
+}
+function foldDispatch(l: Table, line: string, ev: Ev): void {
+	const key = typeof ev.decision_id === "string" ? ev.decision_id : "";
+	if (!line || !key || !(DISPATCH_MODES as readonly unknown[]).includes(ev.dispatch) || l.dispatched.has(dispatchId(line, key))) return;
+	l.dispatched.add(dispatchId(line, key));
+	const { owner: _owner, attempt: _attempt, ...rest } = ev;
+	const list = l.undelivered.get(line) ?? [];
+	list.push({ ...rest, key, status: "waiting" });
+	l.undelivered.set(line, list);
+}
+function foldWork(l: Table, line: string, ev: Ev): void {
+	const key = typeof ev.key === "string" ? ev.key : "";
+	const cur = dispatchOf(l, line, key);
+	const attempt = typeof ev.attempt === "string" ? ev.attempt : "";
+	const status = typeof ev.status === "string" ? ev.status : "";
+	if (!cur) return;
+	const used = l.attempts.get(dispatchId(line, key)) ?? new Set<string>();
+	const isOwner = ev.sid === cur.owner;
+	if (status === "withdrawn") {
+		// 撤回只给还没被模型接手的：等待中（没有 owner，谁都能撤）、失败，或 owner 本次尝试还没跑起来
+		if (cur.status === "waiting") clearDelivery(l, line, key, true);
+		else if (isOwner && (cur.status === "failed" || ((cur.status === "submitting" || cur.status === "queued") && attempt === cur.attempt))) clearDelivery(l, line, key, true);
+		return;
+	}
+	if (status === "failed" && cur.status === "waiting") {
+		// 没有会话能叫醒：不需要 owner 和尝试号
+		const next: Ev = { ...cur, status };
+		if (typeof ev.error === "string") next.error = ev.error;
+		replaceDelivery(l, line, next);
+		return;
+	}
+	if (!attempt) return;
+	if (status === "submitting") {
+		const rebind = cur.status === "waiting" || cur.owner === undefined;
+		if ((cur.status !== "waiting" && !RETRY_FROM.has(String(cur.status))) || used.has(attempt) || (!rebind && !isOwner)) return;
+		used.add(attempt);
+		l.attempts.set(dispatchId(line, key), used);
+		const { error: _drop, ...rest } = cur;
+		replaceDelivery(l, line, { ...rest, status, attempt, owner: ev.sid, rpc: ev.rpc === true, attemptAt: ev.ts });
+		return;
+	}
+	// owner 会话异常退出后没人能记 unresolved：主会话的工具可以代记
+	if (!isOwner && !(status === "unresolved" && ev.by === "main")) return;
+	if (attempt !== cur.attempt || !DISPATCH_NEXT[String(cur.status)]?.includes(status)) return;
+	const next: Ev = { ...cur, status };
+	if (typeof ev.error === "string") next.error = ev.error;
+	else delete next.error;
+	replaceDelivery(l, line, next);
+}
+
+const hasText = (v: unknown) => typeof v === "string" && !!v.trim();
+const hasList = (v: unknown) => Array.isArray(v) && v.some(hasText);
+// 核销要有实质内容：汇报、正式产出、下一步，或卡住/等人时说清卡在哪、等谁。只改标题或只给一个状态词不算
+function hasEvidence(f: Record<string, unknown>): boolean {
+	if (hasText(f.report) || (Array.isArray(f.output_add) && f.output_add.length > 0) || hasList(f.artifacts_add) || hasText(f.next)) return true;
+	const state = stateOf(typeof f.status === "string" ? f.status : "", typeof f.state === "string" ? f.state : undefined);
+	if (state === "卡住") return hasText(f.waiting_on) || (typeof f.status === "string" && /^\S+?[（((]\s*\S/.test(f.status.trim()));
+	return (state === "等你" || state === "等别人") && hasText(f.waiting_on);
+}
+// 记事项/任务时的 addresses 校验：只有本决定的 owner 会话，且决定已在 running 或 unresolved，并带实质内容；
+// ack_decisions 只给旧决定用，指到新决定上要报错。返回给模型看的英文错误
+export function addressError(l: Table, line: string, sid: string, fields: Record<string, unknown>): string | undefined {
+	for (const k of strings(fields.ack_decisions)) if (dispatchOf(l, line, k)) return `ack_decisions cannot clear ${k}: it is a dispatched decision; use addresses with a report, output, next step or blocked reason.`;
+	if (fields.addresses === undefined) return;
+	if (!Array.isArray(fields.addresses) || fields.addresses.some(k => typeof k !== "string" || !k.trim())) return "addresses must be an array of decision keys.";
+	const keys = strings(fields.addresses);
+	for (const k of keys) {
+		const d = dispatchOf(l, line, k);
+		if (!d) return `addresses: ${k} is not a dispatched decision on ${line}.`;
+		if (d.owner !== sid && !(fields.by === "main" && d.status === "unresolved")) return `addresses: ${k} can only be addressed by its owner session (the main session may only address an unresolved one).`;
+		if (d.status !== "running" && d.status !== "unresolved") return `addresses: ${k} is ${String(d.status)}; only a running or unresolved decision can be addressed.`;
+	}
+	if (keys.length && !hasEvidence(fields)) return "addresses needs substantive evidence in the same call: report, output_add/artifacts_add, next, or a blocked state with the reason.";
+}
+function applyAddresses(l: Table, line: string, ev: Ev): void {
+	if (ev.addresses === undefined || addressError(l, line, ev.sid, ev)) return;
+	for (const k of strings(ev.addresses)) clearDelivery(l, line, k, true);
+}
+
+// 跨会话 queued → received → 显式核销；本会话 pending → sent / failed。
 const deliveryKey = (ev: Ev) => (typeof ev.key === "string" && ev.key) || (typeof ev.decision_id === "string" && ev.decision_id) || String(ev.label ?? ev.ts);
 function upsertDelivery(l: Table, line: string, ev: Ev): void {
 	const key = deliveryKey(ev);
+	if (l.dispatched.has(dispatchId(line, key))) return; // 旧事件碰不到新决定
 	const list = (l.undelivered.get(line) ?? []).filter(u => deliveryKey(u) !== key);
-	list.push({ ...ev, key, status: ev.status === "pending" ? "pending" : "failed" });
+	const queued = ev.status === "queued" || (ev.status === "failed" && ev.agent === "direct" && ev.error === "在任务会话之外答的");
+	list.push({ ...ev, key, status: queued ? "queued" : ev.status === "pending" ? "pending" : "failed" });
 	l.undelivered.set(line, list);
 }
-function clearDelivery(l: Table, line: string, key: string): void {
+// 旧事件（sent/ack）只清旧记录，新决定只由 withdrawn 和 addresses 清
+function clearDelivery(l: Table, line: string, key: string, dispatch = false): void {
 	const cur = l.undelivered.get(line);
 	if (!cur) return;
-	const next = cur.filter(u => deliveryKey(u) !== key);
+	const next = cur.filter(u => !(deliveryKey(u) === key && (u.dispatch !== undefined) === dispatch));
 	if (next.length) l.undelivered.set(line, next);
 	else l.undelivered.delete(line);
 }
@@ -260,7 +365,7 @@ function ackDeliveries(l: Table, line: string, raw: unknown, by: string): void {
 	if (!keys.size) return;
 	const cur = l.undelivered.get(line);
 	if (!cur) return;
-	const next = cur.filter(u => !(keys.has(deliveryKey(u)) && canAckDelivery(l, line, u, by)));
+	const next = cur.filter(u => !(u.dispatch === undefined && keys.has(deliveryKey(u)) && canAckDelivery(l, line, u, by)));
 	if (next.length) l.undelivered.set(line, next);
 	else l.undelivered.delete(line);
 }
@@ -289,6 +394,7 @@ function fold(l: Table, ev: Ev): void {
 			if (ev.after_add !== undefined || ev.after_remove !== undefined) t.after = changedRefs(t.after, ev.after_add, ev.after_remove);
 			if (Array.isArray(ev.output_add) || Array.isArray(ev.output_remove)) t.outputs = changedOutputs(t.outputs, { add: ev.output_add as Output[] | undefined, remove: ev.output_remove as string[] | undefined });
 			if (ev.ack_decisions !== undefined) ackDeliveries(l, line, ev.ack_decisions, String(ev.by ?? ""));
+			applyAddresses(l, line, ev);
 			break;
 		}
 		case "item": {
@@ -322,6 +428,7 @@ function fold(l: Table, ev: Ev): void {
 			if (String(ev.by ?? "").split(".")[0] === l.unrecorded.get(line)?.agent) l.unrecorded.delete(line);
 			// 未送达/待核对的决定不随任意事项更新整任务清空，只在显式 ack_decisions 中按条核销
 			if (ev.ack_decisions !== undefined) ackDeliveries(l, line, ev.ack_decisions, String(ev.by ?? ""));
+			applyAddresses(l, line, ev);
 			break;
 		}
 		case "ask": {
@@ -353,6 +460,7 @@ function fold(l: Table, ev: Ev): void {
 			break;
 		case "decision":
 			l.decisions.push(ev);
+			if (ev.dispatch !== undefined) foldDispatch(l, line, ev);
 			if (typeof ev.block_hash === "string") l.decidedBlocks.set(ev.block_hash, { ts: ev.ts, ...(typeof ev.n === "number" ? { n: ev.n } : {}), text: String(ev.text ?? "") });
 			if (typeof ev.report === "string" && typeof ev.block_hash === "string" && typeof ev.body_hash === "string") l.decidedBodies.set(ev.report, { blockHash: ev.block_hash, bodyHash: ev.body_hash });
 			if (typeof ev.release_hash === "string" && typeof ev.n === "number") l.releases.set(ev.n, { at: ev.ts, hash: ev.release_hash });
@@ -397,6 +505,26 @@ function fold(l: Table, ev: Ev): void {
 		case "undelivered":
 			upsertDelivery(l, line, { ...ev, status: "failed" });
 			break;
+		case "delivery_received": {
+			const keys = new Set(strings(ev.keys));
+			for (const u of l.undelivered.get(line) ?? []) {
+				if (u.dispatch === undefined && u.status === "queued" && keys.has(deliveryKey(u))) u.status = "received";
+			}
+			break;
+		}
+		case "work":
+			foldWork(l, line, ev);
+			break;
+		case "work_control": {
+			// 给 runner 的控制指令：挂在决定记录上（u.control），尝试号给了就必须是当前这次
+			const d = dispatchOf(l, line, String(ev.key ?? ""));
+			if (d && (typeof ev.attempt !== "string" || ev.attempt === d.attempt)) {
+				const { control: _old, ...rest } = d;
+				if (ev.result === "promoted") rest.dispatch = "steer";
+				replaceDelivery(l, line, ev.control == null ? rest : { ...rest, control: ev.control });
+			}
+			break;
+		}
 		case "delivery":
 			if (ev.status === "sent" || ev.status === "ack") clearDelivery(l, line, deliveryKey(ev));
 			else upsertDelivery(l, line, ev);
@@ -527,6 +655,8 @@ export function doneBlocker(l: Table, name: string, agent?: string, doneWhen?: s
 	const missing: string[] = [];
 	if (gate.asks.length) missing.push(`unanswered questions: ${gate.asks.map(n => `#${n}`).join(", ")}`);
 	if (gate.items.length) missing.push(`open items: ${gate.items.join(", ")}`);
+	const open = unaddressed(l, name);
+	if (open.length) missing.push(`unaddressed operator decisions: ${open.join(", ")}`);
 	if (!(change ? changedOutputs(t?.outputs ?? [], change).length : gate.outputs)) missing.push("no formal output; register at least one with output_add");
 	if (missing.length) return `${name} cannot close as 完成: ${missing.join("; ")}.`;
 }
@@ -534,6 +664,13 @@ export function doneBlocker(l: Table, name: string, agent?: string, doneWhen?: s
 export function closeBlocker(l: Table, name: string): string | undefined {
 	const asks = taskAsks(l, name);
 	if (asks.length) return `${name} still has unanswered questions: ${asks.map(a => `#${a.n}`).join(", ")}. Use tasktable_ask action=close or action=move before closing the task.`;
+	const open = unaddressed(l, name);
+	if (open.length) return `${name} still has unaddressed operator decisions: ${open.join(", ")}. Address each with addresses (from the owner session) or withdraw it before closing the task.`;
+}
+
+// 新决定没核销完（任何状态，包括失败）就不能关任务：用户的话还没落地
+export function unaddressed(l: Table, name: string): string[] {
+	return (l.undelivered.get(name) ?? []).filter(u => u.dispatch !== undefined).map(u => `${String(u.key)} (${String(u.status)})`);
 }
 
 export function askBlocker(l: Table, task: string): string | undefined {

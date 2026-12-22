@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { HOME } from "./paths";
-import { type Table, writeAtomic } from "./table";
+import { type Ev, type Table, writeAtomic } from "./table";
 
 export interface Registration {
 	task: string;
@@ -19,6 +19,9 @@ export interface Registration {
 	failures?: number; // 连续几次没能把叫醒消息送进去
 	retryAt?: string; // 送不进去后，这个时间之前不再试
 	inflight?: string; // 正在跑的一轮的开始时间：常驻服务中途重启后据此知道上一轮结果不明
+	wakeClaims?: string[]; // 正在跑的一轮叫醒时等着领取的决定（claimKey）：一轮结束后还没被领走的算「没领取」
+	unclaimed?: string[]; // 叫醒过了、会话也正常让出，决定却还在等领取：不再自动重叫，健康文件报出，直到它被处理或重新登记
+	rollbacks?: Record<string, number>; // 决定（claimKey）→ 提交到一半被收回等待的次数，到 3 次不再自动叫
 }
 
 export interface BackgroundConfig {
@@ -58,6 +61,18 @@ export function removeRegistration(task: string, home = HOME): void {
 	rmSync(regFile(task, home), { force: true });
 }
 
+// 后台叫醒消息的开头：只说「有事」，不带决定正文。会话里的 owner 扩展认这个开头，在 before_agent_start 领取等待中的决定
+export const WAKE_MARKER = "[调度台] 后台叫醒";
+export const isWakeMessage = (text: string): boolean => text.trimStart().startsWith(WAKE_MARKER);
+// owner 送进会话的决定：消息里行首是 [desk:<尝试号>]，凭它在会话记录里认出送没送进去
+export const deskTag = (attempt: string): string => `[desk:${attempt}]`;
+
+// 新式决定（带 dispatch）：status 是 waiting/submitting/queued/running/unresolved/failed，由 owner 会话领取并送进去
+export const isDispatched = (u: Ev): boolean => typeof u.dispatch === "string";
+export const waitingEntries = (l: Table, task: string): Ev[] => (l.undelivered.get(task) ?? []).filter(u => isDispatched(u) && u.status === "waiting");
+// 等待领取的一条的身份：键加登记时间，重新登记的同键决定算新的
+export const claimKey = (u: Ev): string => `${String(u.key ?? "")}@${u.ts}`;
+
 const localDay = (ms: number) => new Date(ms).toLocaleDateString("sv-SE");
 
 // 叫醒的原因：上次叫醒之后用户答了它的提问（决定还没送达这个会话）、到了要马上看的外部消息（私信、@你、分拣判了叫醒的）、
@@ -65,14 +80,20 @@ const localDay = (ms: number) => new Date(ms).toLocaleDateString("sv-SE");
 export interface Wake {
 	reasons: string[];
 	chased: Record<string, string>; // 叫醒后写回登记
+	claims: string[]; // 这次叫醒等着领取的新式决定（claimKey）
 }
+export const MAX_ROLLBACKS = 3;
 export function wakeReasons(l: Table, r: Registration, now = Date.now()): Wake {
 	const after = r.lastWake ?? r.since;
 	const reasons: string[] = [];
 	if (r.start) reasons.push("任务刚登记，开始推进（目标和完成判据在任务卡里）");
 	// 迁过来的任务第一次叫醒：还没核销的决定都算，接管之前答的也在里面
 	const pending = !!r.from && !r.lastWake;
-	for (const d of l.undelivered.get(r.task) ?? []) if (pending || d.ts > after) reasons.push(`用户的决定 ${String(d.label ?? d.key ?? "")}：${String(d.answer ?? "").slice(0, 200)}`);
+	// 新式决定：等领取的，不论上次叫醒是什么时候都叫（正文不进叫醒消息，由会话开头领取）；叫醒过却没被领走的不重叫
+	const skip = new Set(r.unclaimed);
+	const claims = waitingEntries(l, r.task).map(claimKey).filter(c => !skip.has(c) && (r.rollbacks?.[c] ?? 0) < MAX_ROLLBACKS);
+	if (claims.length) reasons.push(`用户有 ${claims.length} 条决定等你领取（本会话开头按领取说明收下；正文不在这条消息里）`);
+	for (const d of l.undelivered.get(r.task) ?? []) if (!isDispatched(d) && d.status !== "received" && (pending || d.ts > after)) reasons.push(`用户的决定 ${String(d.label ?? d.key ?? "")}：${String(d.answer ?? "").slice(0, 200)}`);
 	for (const ev of l.actions) {
 		if (ev.kind !== "inbox" || ev.line !== r.task || !(ev.wake || ev.urgent) || ev.ts <= after) continue;
 		reasons.push(`要马上看的外部消息：${String(ev.who ?? "?")} @ ${String(ev.where ?? "")}${ev.link ? ` ${String(ev.link)}` : ""}（已记进任务卡）`);
@@ -84,7 +105,7 @@ export function wakeReasons(l: Table, r: Registration, now = Date.now()): Wake {
 		reasons.push(`事项 ${i.id}（${i.title}）到了催办日期 ${i.chase}`);
 		chased[i.id] = i.chase;
 	}
-	return { reasons, chased };
+	return { reasons, chased, claims };
 }
 
 // 后台轮次的花费账：每轮一行，按本地日期加总
@@ -171,4 +192,26 @@ export function ownerTranscript(agent: string, root = process.env.DISPATCH_DESK_
 		}
 	}
 	return best;
+}
+
+// 会话记录里有没有这次尝试的消息：整份记录里找 [desk:<尝试号>]（用户消息、自定义消息都算；宁可多认，多认只会变成「不明」，不会重发）。
+// hint：已知的会话文件路径；会话 id 查不到文件时，只有 hint 指明的路径本身不存在才算「确实没落盘」，否则是 unknown
+export type Evidence = "found" | "absent" | "unknown";
+export function sessionFileOf(sid: string, hint?: string, root = process.env.DISPATCH_DESK_SESSIONS ?? join(homedir(), ".omp", "agent", "sessions")): string | undefined {
+	if (hint && basename(hint, ".jsonl") === basename(sid, ".jsonl") && existsSync(hint)) return hint;
+	if (!/^[\w.-]+$/.test(sid) || !existsSync(root)) return undefined;
+	for (const project of readdirSync(root)) {
+		const path = join(root, project, `${basename(sid, ".jsonl")}.jsonl`);
+		if (existsSync(path)) return path;
+	}
+	return undefined;
+}
+export function attemptEvidence(sid: string, attempt: string, hint?: string, root?: string): Evidence {
+	const path = sessionFileOf(sid, hint, root);
+	if (!path) return "unknown";
+	try {
+		return readFileSync(path, "utf8").includes(deskTag(attempt)) ? "found" : "absent";
+	} catch {
+		return "unknown";
+	}
 }

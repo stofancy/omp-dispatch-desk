@@ -168,7 +168,54 @@ test("未送达与待核对的用户决定同时对人类任务视图、主会�
 		expect(text).toContain('ack_decisions=["#2"]');
 	}
 	expect(ownerCard.startsWith(mainCard.replace("</task-card>", ""))).toBe(true);
-	expect(snap).toContain("[#1] (A) waiting in its task card: #1（今天上线吗） -> 做");
+	expect(snap).toContain("[#1] (A) delivery failed: #1（今天上线吗） -> 做");
 	expect(snap).toContain("[#2] (A) sent without a receipt");
 });
 
+
+test("新决定按状态区分：任务自己的卡不含没开始的正文（含最近决定），主会话、人看的视图和摘要看全部；处理中只给 key 和地址；对应事项和任务关闭照实标出", () => {
+	const l = foldEvents([
+		ev(0, "task", "A", { agent: "TaskA", done_when: "x" }),
+		ev(0, "item", "A", { id: "T1", title: "上线", status: "完成" }),
+		ev(0, "item", "A", { id: "T2", title: "公告", status: "进行中" }),
+		ev(1, "decision", "A", { text: "旧决定 → 做" }),
+		ev(2, "decision", "A", { text: "新决定甲 → 秘密甲", decision_id: "d1", dispatch: "followUp", item: "T1" }),
+		ev(3, "decision", "A", { text: "新决定乙 → 秘密乙", decision_id: "d2", dispatch: "steer", item: "T2" }),
+		ev(4, "decision", "A", { text: "新决定丙 → 秘密丙", decision_id: "d3", dispatch: "aside" }),
+		ev(5, "decision", "A", { text: "新决定丁 → 秘密丁", decision_id: "d4", dispatch: "followUp" }),
+		ev(6, "decision", "A", { text: "已撤回 → 秘密戊", decision_id: "d5", dispatch: "followUp" }),
+	]);
+	// undelivered 由 table 折叠产生；这里直接给定，只测显示
+	const row = (key: string, status: string, extra: Record<string, unknown> = {}) => ({ ts: at(2), sid: "o", line: "A", key, label: key, owner: "o", attempt: "t1", dispatch: "followUp", status, answer: `秘密${key}`, ...extra });
+	l.undelivered.set("A", [row("d1", "waiting", { item: "T1" }), row("d2", "running", { dispatch: "steer", item: "T2" }), row("d3", "unresolved", { dispatch: "aside" }), row("d4", "failed", { error: "rpc 拒绝" }), row("#old", "received", { dispatch: undefined, answer: "旧正文" })]);
+	const t = l.tasks.get("A") as Task;
+	const owner = taskCard(t, l, "owner");
+	const main = taskCard(t, l, "main");
+	const human = renderTask(l, t, []);
+	// 任务自己的会话：没开始的（waiting、unresolved、failed、已撤回）正文一律不出现，包括最近决定里
+	for (const body of ["秘密甲", "秘密丙", "秘密丁", "秘密戊", "秘密d1", "秘密d3", "秘密d4"]) expect(owner).not.toContain(body);
+	expect(owner).toContain("旧决定 → 做");
+	expect(owner).toContain("新决定乙 → 秘密乙"); // 已在处理，最近决定里保留
+	expect(owner).toContain("[d2] 用户的决定");
+	expect(owner).toContain("任务会话正在处理，方式 steer，task=A item=T2");
+	expect(owner).not.toContain("秘密d2");
+	expect(owner).not.toContain('ack_decisions=["d2"]');
+	expect(owner).toContain("已送达，待确认处理）#old：旧正文"); // 旧记录照旧
+	for (const text of [main, human]) {
+		expect(text).toContain("等待发出，任务会话还没收到，方式 followUp，task=A item=T1）d1：秘密d1。对应：事项 T1 已关闭（完成）");
+		expect(text).toContain("结果未确认，可能已经送到，方式 aside，task=A）d3：秘密d3");
+		expect(text).toContain("发送失败：rpc 拒绝，方式 followUp，task=A）d4：秘密d4");
+		expect(text).not.toContain('ack_decisions=["d4"]');
+		expect(text).not.toContain('ack_decisions=["d1"]'); // 没送出去的撤回而不是核销
+	}
+	const snap = snapshot([], l);
+	expect(snap).toContain("[d1] (A) not yet sent [followUp; task=A item=T1]: d1 -> 秘密d1 (事项 T1 已关闭（完成）)");
+	expect(snap).toContain("[d2] (A) being handled by the task session [steer; task=A item=T2]");
+	expect(snap).toContain("[d3] (A) outcome unconfirmed, may have arrived");
+	expect(snap).toContain("[d4] (A) delivery failed: rpc 拒绝");
+	expect(snap).toContain("[#old] (A) received, awaiting handling");
+	// 任务已关闭：对应说明带出
+	const closed = foldEvents([ev(0, "task", "A", { agent: "TaskA", done_when: "x" }), ev(1, "task", "A", { status: "完成" })]);
+	closed.undelivered.set("A", [row("d9", "queued")]);
+	expect(renderTask(closed, closed.tasks.get("A") as Task, [])).toContain("已在任务会话的待处理队列里，尚未开始处理，方式 followUp，task=A）d9：秘密d9");
+});

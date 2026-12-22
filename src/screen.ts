@@ -17,7 +17,7 @@ import { sources } from "./setup";
 import { pendingCards } from "./panel";
 import { parseReportHead, pendingList } from "./pending";
 import { type Table, liveWatch, logError, openItems, openTasks, readTable, writeAtomic } from "./table";
-import type { Monitoring } from "./views";
+import { type Monitoring, deliveryState, outcomeNote } from "./views";
 import { type FgToken, type UiTheme, clipAnsi, clipHead, fillSurface, padAnsi, renderMdLines, resolveTheme, visibleWidth, wrapText } from "./tui";
 import { observed, watchPlan } from "./watch";
 import { planWatching, readPrStatus } from "./prs";
@@ -25,6 +25,23 @@ import { planWatching, readPrStatus } from "./prs";
 const WIDGET_KEY = "dispatch-desk";
 const HEADS_KEPT = 400;
 const STAMP_EVERY_MS = 60_000;
+
+// 固定区的用户决定：lost 是真正的发送错误；unresolved 结果没确认、可能已送到；waiting 是还在路上、已入队或处理中的，以及旧记录里待确认的。
+export function decisionRows(l: Table): { lost: string[]; unresolved: string[]; waiting: string[] } {
+	const lost: string[] = [];
+	const unresolved: string[] = [];
+	const waiting: string[] = [];
+	for (const [task, list] of l.undelivered) for (const u of list) {
+		const st = deliveryState(u);
+		const target = st.kind !== "legacy" || u.agent === "direct" ? task : u.agent ?? task;
+		const closed = st.kind !== "legacy" && /已关闭/.test(outcomeNote(l, task, u.item)) ? "对应的任务或事项已关闭" : "";
+		const label = `${String(u.label ?? u.key ?? "")} → ${target}`;
+		if (st.kind === "failed" || (st.kind === "legacy" && u.status === "failed")) lost.push(closed ? `${label}（${closed}）` : label);
+		else if (st.kind === "unresolved") unresolved.push(`${label}（${st.short}${closed ? `，${closed}` : ""}）`);
+		else waiting.push(`${label}（${st.short}${closed ? `，${closed}` : ""}）`);
+	}
+	return { lost, unresolved, waiting };
+}
 
 // 调度主会话固定区的「直连中」一行：在线总数放前缀，优先保住尽量多任务的「任务名（状态）」，剩余宽度再放最近一步。
 // 窄屏（如 52 列）下绝不让单个长任务名或长步骤挤掉在线总数
@@ -286,10 +303,7 @@ export function createScreen(deps: ScreenDeps) {
 		const tail: Array<{ tone: FgToken; text?: string; direct?: DirectHeartbeat[] }> = [];
 		const busy: string[] = [];
 		const slow: string[] = [];
-		// 送不到负责 agent 的用户决定：一直标在固定区，主会话转交、核销（ack_decisions）后才消失
-		const lost = [...l.undelivered.entries()].flatMap(([task, list]) =>
-			list.map(u => `${String(u.label ?? u.key ?? "")} → ${String(u.agent ?? task)}${u.status === "pending" ? "（送达待核对）" : ""}`),
-		);
+		const { lost, unresolved, waiting } = decisionRows(l);
 		for (const j of jobs) {
 			const late = stalled.has(runKey(j));
 			const row = describe(l, j, late);
@@ -307,6 +321,8 @@ export function createScreen(deps: ScreenDeps) {
 		if (directList.length) tail.push({ tone: "accent", direct: directList });
 		for (const row of slow.slice(0, 3)) tail.push({ tone: "warning", text: `⏱ 久未交回：${row}` });
 		if (slow.length > 3) tail.push({ tone: "warning", text: `… 另有 ${slow.length - 3} 个` });
+		if (waiting.length) tail.push({ tone: "accent", text: `决定：${waiting.join("；")}` });
+		if (unresolved.length) tail.push({ tone: "warning", text: `决定结果未确认 ${unresolved.length} 件：${unresolved.join("；")}` });
 		if (lost.length) tail.push({ tone: "error", text: `⚠️ 决定未送达 ${lost.length} 件：${lost.join("；")}` });
 		if (current.length) tail.push({ tone: "warning", text: `⚠️ 告警：${current.map(f => f.text).join("；")}` });
 		if (stale) tail.push({ tone: "accent", text: "🔄 插件已更新：重启会话（omp -c）后生效" });

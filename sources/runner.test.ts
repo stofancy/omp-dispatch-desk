@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 // 假 omp：session lease 看数据目录里有没有 held 文件；RPC 模式收到 prompt 就回一条带花费的回复，再报让出、空闲。收到的消息记进 prompts.log
 const FAKE = `#!/usr/bin/env bun
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 const home = process.env.DISPATCH_DESK_HOME;
 const args = process.argv.slice(2);
 if (args[0] === "session") {
@@ -14,7 +14,7 @@ if (args[0] === "session") {
 	console.log(JSON.stringify({ held: existsSync(home + "/held") ? [id] : [], unknown: [] }));
 	process.exit(0);
 }
-appendFileSync(home + "/argv.log", JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
+appendFileSync(home + "/argv.log", JSON.stringify({ args, cwd: process.cwd(), rpc: process.env.DISPATCH_DESK_RPC }) + "\\n");
 const { rmSync } = await import("node:fs");
 // fail-once：还没就绪就退出（只这一次）；die-mid：收下叫醒消息、说一句过程话后进程退出；
 // die-silent：收下叫醒消息就退出，一条 assistant 消息都没有
@@ -29,11 +29,25 @@ const out = o => {
 	write(o);
 };
 out({ type: "ready" });
+let heldId = null;
+const finish = id => {
+	out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "收尾" }], usage: { cost: { total: 0.01 } } } });
+	out({ type: "prompt_result", id, status: "completed", agentInvoked: true, sessionSettled: false });
+	out({ type: "session_settled" });
+};
 for await (const line of console) {
 	const f = JSON.parse(line);
 	// 新开的会话（没有 --resume）：会话文件在数据目录的 sessions/new.jsonl
 	if (f.type === "get_state") {
 		out({ type: "response", id: f.id, command: "get_state", success: true, data: { sessionFile: args.includes("--resume") ? args.at(-1) : home + "/sessions/new.jsonl" } });
+		continue;
+	}
+	// 排队消息的收回/提前：control-miss 时回「已不在队列」；hold 模式下收到控制命令才让出这一轮
+	if (f.type === "remove_queued_message" || f.type === "promote_queued_message") {
+		appendFileSync(home + "/controls.log", JSON.stringify(f) + "\\n");
+		const ok = !existsSync(home + "/control-miss");
+		out({ type: "response", id: f.id, command: f.type, success: true, data: f.type === "remove_queued_message" ? { removed: ok } : { promoted: ok } });
+		if (heldId) { finish(heldId); heldId = null; }
 		continue;
 	}
 	if (f.type !== "prompt") continue;
@@ -54,6 +68,16 @@ for await (const line of console) {
 	}
 	appendFileSync(home + "/prompts.log", f.message + "\\n=====\\n");
 	out({ type: "response", id: f.id, command: "prompt", success: true, data: { agentInvoked: true } });
+	// claim：像 owner 扩展那样领取决定：submitting → queued，可选再挂一条控制指令
+	if (existsSync(home + "/claim")) {
+		const c = JSON.parse(readFileSync(home + "/claim", "utf8"));
+		const sid = (args.includes("--resume") ? args.at(-1) : "new").split("/").pop().replace(/\\.jsonl$/, "");
+		const ev = o => appendFileSync(home + "/tasks/events.jsonl", JSON.stringify({ ts: new Date().toISOString(), sid, line: c.line, key: c.key, attempt: c.attempt, ...o }) + "\\n");
+		ev({ kind: "work", status: "submitting" });
+		ev({ kind: "work", status: "queued" });
+		if (c.control) ev({ kind: "work_control", control: c.control });
+	}
+	if (existsSync(home + "/hold")) { heldId = f.id; continue; }
 	if (existsSync(home + "/die-silent")) process.exit(1);
 	if (existsSync(home + "/die-after-result")) {
 		out({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "做完了" }], usage: { cost: { total: 0.05 } } } });
@@ -98,9 +122,12 @@ function run(body: string): void {
 			const events = kind => readFileSync(HOME + "/tasks/events.jsonl", "utf8").trim().split("\\n").map(l => JSON.parse(l)).filter(e => e.kind === kind);
 			const prompts = () => (existsSync(HOME + "/prompts.log") ? readFileSync(HOME + "/prompts.log", "utf8").split("=====").length - 1 : 0);
 			const decide = n => append({ sid: "x", kind: "delivery", key: "#" + n, line: "A", agent: "A", label: "#" + n + "（用英文还是中文）", status: "failed", answer: "英文" });
+			const dec = (k, dispatch = "followUp") => append({ sid: "x", kind: "decision", line: "A", dispatch, decision_id: k, answer: "绝密答案文本", label: k, by: "operator" });
+			const wk = (k, status, attempt, sid = SID) => append({ sid, kind: "work", line: "A", key: k, status, attempt });
+			const entry = k => (readTable().undelivered.get("A") ?? []).find(u => u.key === k);
 			${body}
 		`;
-		const r = Bun.spawnSync(["bun", "-e", script], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root, DISPATCH_DESK_OMP: omp, DISPATCH_DESK_SESSIONS: join(root, "omp-sessions"), DD_SRC: join(import.meta.dir, "..", "src") } });
+		const r = Bun.spawnSync(["bun", "-e", script], { cwd: import.meta.dir, env: { ...process.env, DISPATCH_DESK_HOME: root, DISPATCH_DESK_OMP: omp, DISPATCH_DESK_SESSIONS: join(root, "omp-sessions"), DISPATCH_DESK_RECOVER_GRACE_MS: "0", DISPATCH_DESK_CONTROL_MS: "50", DD_SRC: join(import.meta.dir, "..", "src") } });
 		expect(r.stderr.toString()).toBe("");
 		expect(r.exitCode).toBe(0);
 	} finally {
@@ -402,5 +429,108 @@ test("跑过的会话文件不见了：不解绑、不换新会话，只在健�
 	assert.equal(bg.registrationOf("A").session, SESSION);
 	assert.equal(boundTask(SID), "A");
 	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /A：会话文件不在了/);
+	`);
+});
+
+test("新式决定等领取：不论上次叫醒时间都叫，叫醒消息只有开头、不带正文，子进程带 DISPATCH_DESK_RPC；会话没领就不重叫、健康文件报出，新决定再叫", () => {
+	run(`
+	bg.writeRegistration({ ...bg.registrationOf("A"), lastWake: new Date(Date.now() + 60_000).toISOString() });
+	dec("d1");
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1);
+	const text = readFileSync(HOME + "/prompts.log", "utf8");
+	assert.ok(text.startsWith("[调度台] 后台叫醒"));
+	assert.ok(!text.includes("绝密答案文本"), "叫醒消息不带决定正文");
+	assert.equal(JSON.parse(readFileSync(HOME + "/argv.log", "utf8").trim()).rpc, "1");
+	assert.equal(entry("d1").status, "waiting");
+	assert.equal(bg.registrationOf("A").unclaimed.length, 1);
+	assert.equal(events("background_unclaimed").length, 1);
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 1, "没领取的不重叫");
+	assert.match(JSON.parse(readFileSync(HOME + "/state/health/background.json", "utf8")).error, /1 条决定没被领取/);
+	dec("d2");
+	runner.tick();
+	await runner.idle();
+	assert.equal(prompts(), 2, "新决定照样叫");
+	`);
+});
+
+test("会话领取了：决定进 queued，没有未领取记录", () => {
+	run(`
+	writeFileSync(HOME + "/claim", JSON.stringify({ line: "A", key: "d1", attempt: "00000000-0000-4000-8000-000000000001" }));
+	dec("d1");
+	runner.tick();
+	await runner.idle();
+	assert.equal(entry("d1").status, "queued");
+	assert.equal(entry("d1").owner, SID);
+	assert.equal(bg.registrationOf("A").unclaimed, undefined);
+	assert.equal(events("background_unclaimed").length, 0);
+	`);
+});
+
+test("中断的提交：owner 没人占着时，会话记录有 [desk:尝试号] 记 unresolved 不重发；确认没有则退回 waiting；找不到会话记录记 unresolved；有人占着不动；没送进去的撤回指令直接撤回", () => {
+	run(`
+	const A1 = "00000000-0000-4000-8000-0000000000a1", A2 = "00000000-0000-4000-8000-0000000000a2", A3 = "00000000-0000-4000-8000-0000000000a3", A4 = "00000000-0000-4000-8000-0000000000a4";
+	for (const k of ["d1", "d2", "d3", "d4"]) dec(k);
+	wk("d1", "submitting", A1); wk("d1", "queued", A1);
+	wk("d2", "submitting", A2);
+	wk("d3", "submitting", A3, "other-sid"); wk("d3", "queued", A3, "other-sid");
+	wk("d4", "submitting", A4); wk("d4", "queued", A4);
+	append({ sid: "x", kind: "work_control", line: "A", key: "d4", attempt: A4, control: { action: "withdraw" } });
+	writeFileSync(SESSION, JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "[desk:" + A1 + "] 用户决定" }] } }) + "\\n");
+	writeFileSync(HOME + "/held", "");
+	runner.recoverWork(readTable(), []);
+	assert.equal(entry("d1").status, "queued", "有人占着不动");
+	require("node:fs").rmSync(HOME + "/held");
+	const problems = [];
+	runner.recoverWork(readTable(), problems);
+	assert.equal(entry("d1").status, "unresolved");
+	assert.match(entry("d1").error, /不重发/);
+	assert.equal(entry("d3").status, "unresolved", "找不到会话记录");
+	assert.equal(entry("d4"), undefined, "撤回指令 + 确认没送进去 = 撤回");
+	writeFileSync(SESSION, "{}\\n");
+	runner.recoverWork(readTable(), []);
+	assert.equal(entry("d2").status, "waiting");
+	assert.equal(bg.registrationOf("A").rollbacks[bg.claimKey(entry("d2"))], 1);
+	assert.equal(prompts(), 0, "恢复只改记录，不发消息");
+	`);
+});
+
+test("RPC 子进程里排着的决定：撤回按精确消息 remove_queued_message，成功记 withdrawn；已被读走则不动；提前用 promote_queued_message；指令处理一次就清掉", () => {
+	run(`
+	const { workMessage } = await import("../src/work");
+	const A1 = "00000000-0000-4000-8000-0000000000b1";
+	writeFileSync(HOME + "/hold", "");
+	writeFileSync(HOME + "/claim", JSON.stringify({ line: "A", key: "d1", attempt: A1, control: { action: "withdraw" } }));
+	dec("d1");
+	const msg = workMessage({ ...entry("d1"), attempt: A1 });
+	runner.tick();
+	await runner.idle();
+	let sent = readFileSync(HOME + "/controls.log", "utf8").trim().split("\\n").map(l => JSON.parse(l));
+	assert.deepEqual(sent, [{ id: sent[0].id, type: "remove_queued_message", message: msg, queue: "followUp" }]);
+	assert.equal(entry("d1"), undefined, "收回成功：撤回");
+	// 已被读走：omp 说 removed:false，保持原状，指令清掉，不再发
+	require("node:fs").rmSync(HOME + "/controls.log");
+	writeFileSync(HOME + "/control-miss", "");
+	writeFileSync(HOME + "/claim", JSON.stringify({ line: "A", key: "d2", attempt: "00000000-0000-4000-8000-0000000000b2", control: { action: "withdraw" } }));
+	dec("d2");
+	bg.writeRegistration({ ...bg.registrationOf("A"), unclaimed: undefined });
+	runner.tick();
+	await runner.idle();
+	assert.equal(entry("d2").status, "queued");
+	assert.ok(!entry("d2").control);
+	// 提前
+	require("node:fs").rmSync(HOME + "/control-miss");
+	require("node:fs").rmSync(HOME + "/controls.log");
+	writeFileSync(HOME + "/claim", JSON.stringify({ line: "A", key: "d3", attempt: "00000000-0000-4000-8000-0000000000b3", control: { action: "promote" } }));
+	dec("d3");
+	runner.tick();
+	await runner.idle();
+	sent = readFileSync(HOME + "/controls.log", "utf8").trim().split("\\n").map(l => JSON.parse(l));
+	assert.equal(sent.length, 1);
+	assert.equal(sent[0].type, "promote_queued_message");
+	assert.ok(!entry("d3").control);
 	`);
 });

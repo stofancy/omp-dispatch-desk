@@ -441,6 +441,7 @@ deskTest("后台首次领取和运行中插话：只接手自己的批次，撤�
 	await submit("first");
 	await submit("withdraw me");
 	const [first, second] = readTable().undelivered.get("A");
+	assert.equal(readTable().decisions.length, 0, "转交不是用户授权");
 	await run("task", { task:"A",control:"withdraw",key:second.key });
 	await switchTo("owner");
 	await commands.get("任务").handler("A",ctx);

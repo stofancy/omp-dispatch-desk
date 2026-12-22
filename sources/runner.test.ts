@@ -478,6 +478,7 @@ test("中断的提交：owner 没人占着时，会话记录有 [desk:尝试号]
 	wk("d2", "submitting", A2);
 	wk("d3", "submitting", A3, "other-sid"); wk("d3", "queued", A3, "other-sid");
 	wk("d4", "submitting", A4); wk("d4", "queued", A4);
+	const beforeWithdraw = readTable();
 	append({ sid: "x", kind: "work_control", line: "A", key: "d4", attempt: A4, control: { action: "withdraw" } });
 	writeFileSync(SESSION, JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "[desk:" + A1 + "] 用户决定" }] } }) + "\\n");
 	writeFileSync(HOME + "/held", "");
@@ -485,7 +486,8 @@ test("中断的提交：owner 没人占着时，会话记录有 [desk:尝试号]
 	assert.equal(entry("d1").status, "queued", "有人占着不动");
 	require("node:fs").rmSync(HOME + "/held");
 	const problems = [];
-	runner.recoverWork(readTable(), problems);
+	runner.recoverWork(beforeWithdraw, problems);
+	runner.recoverWork(beforeWithdraw, problems);
 	assert.equal(entry("d1").status, "unresolved");
 	assert.match(entry("d1").error, /不重发/);
 	assert.equal(entry("d3").status, "unresolved", "找不到会话记录");

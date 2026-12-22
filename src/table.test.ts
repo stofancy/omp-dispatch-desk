@@ -579,6 +579,8 @@ test("work_control 的 control 为 null 时清掉；owner 带同一尝试号可�
 	const sub = work("submitting", "a1");
 	const ctl = (control: unknown) => ev("work_control", "A", { key: "A/T1#d1", attempt: "a1", control });
 	expect(rec(dispatchBase([sub, ctl({ action: "promote" })]))?.control).toEqual({ action: "promote" });
+	expect(rec(dispatchBase([work("failed", ""), work("withdrawn", "")]))).toBeUndefined();
+	expect(rec(dispatchBase([sub, ctl({ action: "withdraw" }), work("waiting", "a1"), work("submitting", "a2")]))?.control).toBeUndefined();
 	expect(rec(dispatchBase([sub, ctl({ action: "promote" }), ctl(null)]))?.control).toBeUndefined();
 	expect(rec(dispatchBase([sub, work("queued", "a1"), work("withdrawn", "a1")]))).toBeUndefined();
 	expect(rec(dispatchBase([sub, work("queued", "a1"), work("withdrawn", "a2")]))?.status).toBe("queued");

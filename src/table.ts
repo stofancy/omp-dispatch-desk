@@ -277,7 +277,7 @@ function foldWork(l: Table, line: string, ev: Ev): void {
 	const isOwner = ev.sid === cur.owner;
 	if (status === "withdrawn") {
 		// 撤回只给还没被模型接手的：等待中（没有 owner，谁都能撤）、失败，或 owner 本次尝试还没跑起来
-		if (cur.status === "waiting") clearDelivery(l, line, key, true);
+		if (cur.status === "waiting" || (cur.status === "failed" && !cur.owner)) clearDelivery(l, line, key, true);
 		else if (isOwner && (cur.status === "failed" || ((cur.status === "submitting" || cur.status === "queued") && attempt === cur.attempt))) clearDelivery(l, line, key, true);
 		return;
 	}
@@ -294,7 +294,7 @@ function foldWork(l: Table, line: string, ev: Ev): void {
 		if ((cur.status !== "waiting" && !RETRY_FROM.has(String(cur.status))) || used.has(attempt) || (!rebind && !isOwner)) return;
 		used.add(attempt);
 		l.attempts.set(dispatchId(line, key), used);
-		const { error: _drop, ...rest } = cur;
+		const { error: _drop, control: _control, ...rest } = cur;
 		replaceDelivery(l, line, { ...rest, status, attempt, owner: ev.sid, rpc: ev.rpc === true, attemptAt: ev.ts });
 		return;
 	}
@@ -459,8 +459,9 @@ function fold(l: Table, ev: Ev): void {
 			if (typeof ev.n === "number") l.sendUnknown.add(ev.n);
 			break;
 		case "decision":
-			l.decisions.push(ev);
 			if (ev.dispatch !== undefined) foldDispatch(l, line, ev);
+			if (ev.by === "dispatcher") break;
+			l.decisions.push(ev);
 			if (typeof ev.block_hash === "string") l.decidedBlocks.set(ev.block_hash, { ts: ev.ts, ...(typeof ev.n === "number" ? { n: ev.n } : {}), text: String(ev.text ?? "") });
 			if (typeof ev.report === "string" && typeof ev.block_hash === "string" && typeof ev.body_hash === "string") l.decidedBodies.set(ev.report, { blockHash: ev.block_hash, bodyHash: ev.body_hash });
 			if (typeof ev.release_hash === "string" && typeof ev.n === "number") l.releases.set(ev.n, { at: ev.ts, hash: ev.release_hash });

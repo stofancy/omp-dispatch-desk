@@ -362,24 +362,20 @@ export function recoverWork(l: ReturnType<typeof readTable>, problems: string[])
 			if (held) continue;
 			const hint = registrationOf(task)?.session;
 			const evidence = attemptEvidence(owner, attempt, hint);
-			const control = controlOf(u);
-			const write = (status: string, error: string) =>
-				withTableLock(() => {
-					const cur = readTable().undelivered.get(task)?.find(x => x.key === key && x.dispatch !== undefined);
-					if (cur?.status !== u.status || cur.attempt !== attempt) return; // 这期间有人动过
-					append({ sid: owner, kind: "work", line: task, key, attempt, status, error });
-					if (control) append({ sid: owner, kind: "work_control", line: task, key, attempt, control: null, result: status });
-				});
-			if (evidence === "absent" && u.status !== "running") {
-				if (control === "withdraw") write("withdrawn", "owner 会话中断，消息没送进会话，按撤回处理");
-				else {
-					write("waiting", "owner 会话中断，消息没送进会话，退回重新领取");
-					const reg = registrationOf(task);
-					const ck = claimKey(u);
-					if (reg) writeRegistration({ ...reg, rollbacks: { ...reg.rollbacks, [ck]: (reg.rollbacks?.[ck] ?? 0) + 1 } });
-					if ((reg?.rollbacks?.[ck] ?? 0) + 1 >= MAX_ROLLBACKS) problems.push(`${task}：决定 ${key} 反复提交中断，不再自动叫醒`);
-				}
-			} else write("unresolved", evidence === "found" ? `会话记录里已有 ${attempt} 的消息，不重发；处理结果不明` : `没法确认 ${attempt} 送没送进会话（${evidence === "unknown" ? "找不到会话记录" : "已在运行却没有记录"}）`);
+			withTableLock(() => {
+				const cur = readTable().undelivered.get(task)?.find(x => x.key === key && x.dispatch !== undefined);
+				if (cur?.status !== u.status || cur.attempt !== attempt || cur.owner !== owner) return;
+				const control = controlOf(cur);
+				const missing = evidence === "absent" && cur.status !== "running";
+				const status = missing ? (control === "withdraw" ? "withdrawn" : "waiting") : "unresolved";
+				const error = missing ? "会话中断，未进入会话" : `无法确定处理结果（${evidence}），不重发`;
+				append({ sid: owner, kind: "work", line: task, key, attempt, status, error });
+				if (control) append({ sid: owner, kind: "work_control", line: task, key, attempt, control: null, result: status });
+				if (status !== "waiting") return;
+				const reg = registrationOf(task);
+				const ck = claimKey(cur);
+				if (reg) writeRegistration({ ...reg, rollbacks: { ...reg.rollbacks, [ck]: (reg.rollbacks?.[ck] ?? 0) + 1 } });
+			});
 		}
 	}
 }
@@ -437,6 +433,9 @@ export function tick(): void {
 		const unclaimed = (r.unclaimed ?? []).filter(c => stillWaiting.has(c));
 		if (unclaimed.length !== (r.unclaimed ?? []).length) saveRegistration(r, unclaimed.length ? { unclaimed } : {}, unclaimed.length ? [] : ["unclaimed"]);
 		if (unclaimed.length) problems.push(unclaimedProblem(r.task, unclaimed.length));
+		for (const ck of stillWaiting) {
+			if ((r.rollbacks?.[ck] ?? 0) >= MAX_ROLLBACKS) problems.push(`${r.task}：决定 ${ck} 反复提交中断，不再自动叫醒`);
+		}
 		if ((r.retryAt && Date.parse(r.retryAt) > Date.now()) || (r.session && leaseHeld(r.session))) continue;
 		claimInbox(r.task, sid);
 		l = readTable();

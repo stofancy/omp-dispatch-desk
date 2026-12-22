@@ -137,10 +137,11 @@ export function deliveryLine(l: Table, u: Ev, role: CardRole | "human" = "human"
 	const task = String(u.line ?? "");
 	const mode = dispatchOf(u);
 	const meta = [when(u.ts), state.label, ...(mode ? [`方式 ${mode}`] : []), addressOf(u, task)].join("，");
-	if (role === "owner") return `- [${key}] 用户的决定（${meta}）`;
+	const origin = u.by === "dispatcher" ? "调度会话转交（不新增授权）" : "用户的决定";
+	if (role === "owner") return `- [${key}] ${origin}（${meta}）`;
 	const note = outcomeNote(l, task, u.item);
 	const tailer = started(u) || u.status === "unresolved" ? `。关联结果：addresses=["${key}"]` : "";
-	return `- [${key}] 用户的决定（${meta}）${label}：${answer}${note ? `。对应：${note}` : ""}${tailer}`;
+	return `- [${key}] ${origin}（${meta}）${label}：${answer}${note ? `。对应：${note}` : ""}${tailer}`;
 }
 
 export function renderViews(): void {
@@ -150,7 +151,7 @@ export function renderViews(): void {
 	out.push(...(asks.length ? asks.map(a => `${a.n}. 〔${a.line}〕${a.text}`) : ["（无）"]), "");
 	const deliveries = [...l.undelivered.entries()].sort(([a], [b]) => a.localeCompare(b));
 	if (deliveries.length) {
-		out.push("## 待确认的用户决定", "");
+		out.push("## 待确认的工作", "");
 		for (const [task, list] of deliveries) for (const u of list) out.push(`- 〔${task}〕${deliveryLine(l, u).slice(2)}`);
 		out.push("");
 	}
@@ -181,7 +182,7 @@ export function renderTask(l: Table, t: Task, all: Item[]): string {
 	out.push(...taskDetails(t));
 	const undelivered = l.undelivered.get(t.name) ?? [];
 	if (undelivered.length) {
-		out.push("## 待确认的用户决定", "", ...undelivered.map(u => deliveryLine(l, u)), "");
+		out.push("## 待确认的工作", "", ...undelivered.map(u => deliveryLine(l, u)), "");
 	}
 	out.push("## 事项", "", "| # | 事项 | 状态 | 下一步 | 催办 | PR | 来源 | 产物 |", "|---|---|---|---|---|---|---|---|");
 	for (const i of all) out.push(`| ${i.id} | ${cell(i.title)} | ${itemColumns(i)} | ${cell(i.chase)} | ${cell(i.pr)} | ${cell(i.source)} | ${cell(i.artifacts?.join("；"))} |`);
@@ -246,12 +247,12 @@ export function snapshot(running: string[], l: Table = readTable(), monitoring: 
 			const status =
 				st.kind !== "legacy" ? { waiting: "not yet sent", submitting: "being submitted", queued: "in the task session's pending queue, not started", running: "being handled by the task session", unresolved: "outcome unconfirmed, may have arrived", failed: `delivery failed${u.error ? `: ${clip(String(u.error), 80)}` : ""}` }[st.kind]
 				: u.status === "pending" ? "sent without a receipt" : u.status === "received" ? "received, awaiting handling" : u.status === "queued" ? "queued in its task card" : "delivery failed";
-			const via = typeof u.dispatch === "string" ? ` [${dispatchOf(u)}; ${addressOf(u, task)}]` : "";
+			const via = typeof u.dispatch === "string" ? ` [${dispatchOf(u)}; ${addressOf(u, task)}${u.by === "dispatcher" ? "; dispatcher relay, not authorization" : ""}]` : "";
 			const note = typeof u.dispatch === "string" ? outcomeNote(l, task, u.item) : "";
 			return `- [${key}] (${task}) ${status}${via}: ${String(u.label ?? key)} -> ${clip(String(u.answer ?? ""), 120)}${note ? ` (${note})` : ""}`;
 		}),
 	);
-	if (pendingDeliveries.length) must.push("Operator decisions awaiting confirmation of handling:", ...pendingDeliveries);
+	if (pendingDeliveries.length) must.push("Requests awaiting confirmation of handling:", ...pendingDeliveries);
 	if (running.length) must.push(`Agents running (${running.length}): ${running.join("; ")}`);
 	// 故障用户在屏幕上看得到：分成上次回复之后新出现的和之前就有的
 	const unsaid = monitoring.faults?.filter(f => f.fresh) ?? [];
@@ -311,7 +312,7 @@ export function taskCard(t: Task, l?: Table, role: CardRole = "owner"): string {
 		`盯的外部输入：${t.watch.length ? t.watch.join("；") : "（无）"}`,
 		...(role === "owner" ? recordedInbox(t.name) : []),
 		...(decided.length ? [`用户对这个任务已定的事（最近 ${decided.length} 条，原文）：`, ...decided.map(d => `- ${String(d.date ?? d.ts.slice(0, 10))}：${tail(String(d.text), DECISION_MAX)}`)] : []),
-		...(undelivered.length ? ["待确认的用户决定（确认前一直保留）：", ...undelivered.map(u => deliveryLine(l as Table, u, role))] : []),
+		...(undelivered.length ? ["待确认的工作（确认前一直保留）：", ...undelivered.map(u => deliveryLine(l as Table, u, role))] : []),
 		...(fix.length ? [`任务表要你补写（用 tasktable_update 更新事项的 state、waiting_on、waiting_who、next、chase；不需要了就记取消）${tidy.length > TIDY_MAX ? `，另有 ${tidy.length - TIDY_MAX} 项见看板` : ""}：`, ...fix] : []),
 		"</task-card>",
 	].join("\n");

@@ -390,8 +390,8 @@ toolTest("调度会话里答的决定：视图与任务卡均可见，无关事�
 	assert.equal(l.undelivered.get("A")?.length, 1);
 	assert.doesNotMatch(taskCard(l.tasks.get("A"), l, "owner"), /今天上线吗.*：做/);
 	assert.match(taskCard(l.tasks.get("A"), l, "main"), /用户的决定.*今天上线吗.*：做/);
-	assert.match(readFileSync(join(VIEWS, "A.md"), "utf8"), /待确认的用户决定[\\s\\S]*今天上线吗.*：做/);
-	assert.match(readFileSync(join(VIEWS, "总览.md"), "utf8"), /待确认的用户决定[\\s\\S]*今天上线吗.*：做/);
+	assert.match(readFileSync(join(VIEWS, "A.md"), "utf8"), /待确认的工作[\\s\\S]*今天上线吗.*：做/);
+	assert.match(readFileSync(join(VIEWS, "总览.md"), "utf8"), /待确认的工作[\\s\\S]*今天上线吗.*：做/);
 	// 更新无关事项不清空未核销的决定
 	await update({ task: "A", id: "T1", title: "无关进展", state: "进行中" });
 	assert.equal(readTable().undelivered.get("A")?.length, 1);

@@ -182,6 +182,22 @@ print(json.dumps([ado_ready(pr, [ok("approved"), ok("approved")]), ado_ready(pr,
 });
 
 // 假 az：一个 ADO PR，两轮之间投票变化；只有「要求修改」和凑齐可合并叫醒主会话，「approved」单票不算事件
+test("ado_pat：优先读环境变量，其次 ~/.env（支持引号与 export），没有返回 None", () => {
+	const out = py(`
+import os, tempfile
+d = tempfile.mkdtemp()
+ef = os.path.join(d, ".env")
+open(ef, "w").write("# comment\\nexport AZURE_DEVOPS_PAT='file-pat'\\n")
+os.environ.pop("AZURE_DEVOPS_PAT", None)
+a = ado_pat(ef)
+os.environ["AZURE_DEVOPS_PAT"] = "env-pat"
+b = ado_pat(ef)
+os.environ.pop("AZURE_DEVOPS_PAT", None)
+c = ado_pat(os.path.join(d, "missing"))
+print(json.dumps([a, b, c]))`) as unknown[];
+	expect(out).toEqual(["file-pat", "env-pat", null]);
+});
+
 test("ADO 投票：approve 不写事件；凑齐可合并推一次「可合并」；waiting for author 推一次", () => {
 	const r = Bun.spawnSync(["python3", "-c", `import json, sys, os, tempfile, glob
 os.environ["DISPATCH_DESK_HOME"] = tempfile.mkdtemp()
@@ -196,6 +212,7 @@ def fake(args):
     if "policy/evaluations" in url: return {"value": [{"status": R["policy"], "configuration": {"isBlocking": True}}]}
     if "/threads" in url: return {"value": []}
     raise RuntimeError(url)
+pr_poll.ado_pat = lambda: None
 pr_poll.run_json = fake
 S = {}
 out = []

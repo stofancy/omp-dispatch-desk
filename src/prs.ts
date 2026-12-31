@@ -3,6 +3,8 @@
 // 有意不合的 PR 不豁免：合并或关掉之前，任务记不成完成，也记不成取消、不归我们。
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { PR_STATE } from "./paths";
 import { readConfig } from "./setup";
 import { type Output, type Table, isFinished, stateOf } from "./table";
@@ -106,6 +108,24 @@ const run = (cmd: string, args: string[]) => new Promise<unknown>((resolve, reje
 		}
 	}));
 
+// 从环境变量 AZURE_DEVOPS_PAT 或 ~/.env 读 ADO PAT；没有返回 undefined（回退 az rest）。不打印值。
+export function readAdoPat(envFile = join(homedir(), ".env")): string | undefined {
+	const fromEnv = process.env.AZURE_DEVOPS_PAT?.trim();
+	if (fromEnv) return fromEnv;
+	try {
+		for (const raw of readFileSync(envFile, "utf8").split(/\r?\n/)) {
+			let line = raw.trim();
+			if (!line || line.startsWith("#")) continue;
+			if (line.startsWith("export ")) line = line.slice(7).trim();
+			if (!line.startsWith("AZURE_DEVOPS_PAT=")) continue;
+			let val = line.slice("AZURE_DEVOPS_PAT=".length).trim();
+			if (val.length >= 2 && (val[0] === '"' || val[0] === "'") && val[0] === val[val.length - 1]) val = val.slice(1, -1);
+			return val || undefined;
+		}
+	} catch {}
+	return undefined;
+}
+
 // 结束那一刻现查一次：轮询的缓存可能晚了几分钟。只认明确的状态；读不到、返回空或不认识的值都返回 undefined，按缓存处理
 export const liveState: Lookup = async p => {
 	try {
@@ -126,7 +146,20 @@ export const liveState: Lookup = async p => {
 			if (r.state !== "closed") return undefined;
 			return "merged" in r && r.merged ? "merged" : "closed";
 		}
-		const r = await run("az", ["rest", "--resource", ADO_RESOURCE, "--url", `https://dev.azure.com/${p.org}/${p.project}/_apis/git/repositories/${p.repo}/pullrequests/${p.number}?api-version=7.1`, "--query", "status", "-o", "json"]);
+		const url = `https://dev.azure.com/${p.org}/${p.project}/_apis/git/repositories/${p.repo}/pullrequests/${p.number}?api-version=7.1`;
+		const pat = readAdoPat();
+		if (pat) {
+			const res = await fetch(url, {
+				headers: { Authorization: `Basic ${Buffer.from(`:${pat}`).toString("base64")}`, Accept: "application/json" },
+				redirect: "manual",
+				signal: AbortSignal.timeout(LIVE_TIMEOUT_MS),
+			});
+			if (res.status !== 200) return undefined;
+			const body = (await res.json()) as { status?: unknown };
+			const st = body?.status;
+			return st === "active" ? "open" : st === "completed" ? "merged" : st === "abandoned" ? "closed" : undefined;
+		}
+		const r = await run("az", ["rest", "--resource", ADO_RESOURCE, "--url", url, "--query", "status", "-o", "json"]);
 		return r === "active" ? "open" : r === "completed" ? "merged" : r === "abandoned" ? "closed" : undefined;
 	} catch {
 		return undefined;

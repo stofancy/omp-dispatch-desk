@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openPrs, stats, unattachedPrs } from "./derive";
-import { type PrStatus, githubKey, adoKey, giteaKey, liveState, pendingPrs, planWatching, prBlocker, prRefs, readPrStatus, taskPrs } from "./prs";
+import { type PrStatus, githubKey, adoKey, giteaKey, liveState, pendingPrs, planWatching, prBlocker, prRefs, readAdoPat, readPrStatus, taskPrs } from "./prs";
 import { foldEvents } from "./table";
 
 const fixture = (...events: [kind: string, line: string, fields?: Record<string, unknown>][]) => foldEvents(events.map(([kind, line, fields], n) => JSON.stringify({ ts: new Date(Date.UTC(2026, 11, 3, 12, 0, n)).toISOString(), sid: "s", kind, line, ...fields })));
@@ -157,5 +157,23 @@ test("liveState：gh 返回空或不认识的 state 算读不到，不算关闭"
 		process.env.PATH = old.PATH;
 		if (old.FAKE_GH_OUT === undefined) delete process.env.FAKE_GH_OUT;
 		else process.env.FAKE_GH_OUT = old.FAKE_GH_OUT;
+	}
+});
+
+test("readAdoPat：优先读环境变量，其次读 .env（支持引号和 export），没有返回 undefined", () => {
+	const dir = mkdtempSync(join(tmpdir(), "adopat-"));
+	const f = join(dir, ".env");
+	writeFileSync(f, "# comment\nexport AZURE_DEVOPS_PAT=\"from-file\"\n");
+	const prev = process.env.AZURE_DEVOPS_PAT;
+	try {
+		delete process.env.AZURE_DEVOPS_PAT;
+		expect(readAdoPat(f)).toBe("from-file");
+		process.env.AZURE_DEVOPS_PAT = "from-env";
+		expect(readAdoPat(f)).toBe("from-env");
+		delete process.env.AZURE_DEVOPS_PAT;
+		expect(readAdoPat(join(dir, "missing"))).toBeUndefined();
+	} finally {
+		if (prev === undefined) delete process.env.AZURE_DEVOPS_PAT;
+		else process.env.AZURE_DEVOPS_PAT = prev;
 	}
 });

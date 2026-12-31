@@ -2,19 +2,23 @@
 
 看哪些 PR：你自己开着的，加上任务挂着、还没合并或关闭的（别人开的也算；任务已关闭也照看；插件写在 state/watch.json）。
 每个 PR 现在的状态（open / merged / closed）记进 state/pr.json 的 status：插件据此不让挂着未合并 PR 的任务结束。
-GitHub 走 gh CLI；Azure DevOps 走 az CLI，只有 config.json 里配了 ado.org 才查；Gitea 走 tea CLI，只有配了 gitea.url 才查，只看任务登记的 PR。
+GitHub 走 gh CLI；Azure DevOps 优先用 AZURE_DEVOPS_PAT（环境变量或 ~/.env）调 REST，没有再回退 az CLI，只有 config.json 里配了 ado.org 才查；Gitea 走 tea CLI，只有配了 gitea.url 才查，只看任务登记的 PR。
 一个 PR 第一次看到只记下当前位置。按 PR 标题开头的卡号归到一条线（config.json 的 line_pattern），没有卡号的用登记它的任务。
 """
+import base64
 import fnmatch
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
-
-import hashlib
 
 from inbox import CONFIG, health, line_of, load_state, save_state, watch_plan, write_event
 
@@ -42,6 +46,61 @@ def http_error(stderr):
     """tea api -i 打在 stderr 的最后一个 HTTP 状态行是 4xx/5xx 就返回它。"""
     codes = re.findall(r"^HTTP/[\d.]+ (\d{3})[^\n]*$", stderr or "", re.M)
     return f"HTTP {codes[-1]}" if codes and int(codes[-1]) >= 400 else None
+
+
+def ado_pat(env_file=None):
+    """从环境变量 AZURE_DEVOPS_PAT 或 ~/.env 读 ADO PAT；都没有返回 None（回退 az rest）。不打印值。"""
+    pat = (os.environ.get("AZURE_DEVOPS_PAT") or "").strip()
+    if pat:
+        return pat
+    path = Path(env_file) if env_file else Path.home() / ".env"
+    try:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if line.startswith("AZURE_DEVOPS_PAT="):
+                val = line.split("=", 1)[1].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                return val or None
+    except OSError:
+        pass
+    return None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def ado_get(url, pat):
+    """用 PAT 调 ADO REST（GET）。302 跳登录页或 203 是 PAT 失效，不跟随重定向、直接报错。网络抖动按 RETRY_WAIT 重试。"""
+    auth = "Basic " + base64.b64encode(f":{pat}".encode()).decode()
+    opener = urllib.request.build_opener(_NoRedirect)
+    attempt = 0
+    while True:
+        last = attempt == len(RETRY_WAIT)
+        req = urllib.request.Request(url, headers={"Authorization": auth, "Accept": "application/json"})
+        try:
+            with opener.open(req, timeout=60) as resp:
+                if resp.status == 203:
+                    raise RuntimeError("ado HTTP 203: PAT expired or invalid")
+                body = resp.read().decode("utf-8")
+                return json.loads(body or "null")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (301, 302, 303, 307, 308):
+                raise RuntimeError(f"ado HTTP {exc.code}: PAT expired or invalid (redirected to sign-in)")
+            if exc.code == 401:
+                raise RuntimeError("ado HTTP 401: PAT rejected or missing scope")
+            raise RuntimeError(f"ado HTTP {exc.code}: {exc.reason}")
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if last or not any(t in str(exc) for t in TRANSIENT):
+                raise RuntimeError(f"ado request failed: {exc}")
+        time.sleep(RETRY_WAIT[attempt])
+        attempt += 1
 
 
 def run_json(args):
@@ -348,18 +407,20 @@ def github(state, watched, failed):
 
 def ado(state, org, watched, failed):
     base = f"https://dev.azure.com/{org}"
+    pat = ado_pat()
     rest = ["az", "rest", "--resource", ADO_RESOURCE, "--url"]
-    me = state.get("ado_me") or state.setdefault("ado_me", run_json([*rest, f"https://vssps.dev.azure.com/{org}/_apis/connectionData"])["authenticatedUser"]["id"])
+    get = (lambda url: ado_get(url, pat)) if pat else (lambda url: run_json([*rest, url]))
+    me = state.get("ado_me") or state.setdefault("ado_me", get(f"https://vssps.dev.azure.com/{org}/_apis/connectionData")["authenticatedUser"]["id"])
     seen = state.setdefault("ado", {})
     quiet = "ado_ci" not in state
     ci = state.setdefault("ado_ci", {})  # 同 gh_ci，键是 PR 链接
-    prs = run_json([*rest, f"{base}/_apis/git/pullrequests?searchCriteria.creatorId={me}&searchCriteria.status=active&api-version=7.1"])["value"]
+    prs = get(f"{base}/_apis/git/pullrequests?searchCriteria.creatorId={me}&searchCriteria.status=active&api-version=7.1")["value"]
     mine = {pr["pullRequestId"] for pr in prs}
     for w in watched:  # 任务登记的 PR：别人开的也看；不再 active 的不看
         if w["id"] in mine:
             continue
         try:
-            p = run_json([*rest, f"{base}/{quote(w['project'])}/_apis/git/repositories/{quote(w['repo'])}/pullrequests/{w['id']}?api-version=7.1"])
+            p = get(f"{base}/{quote(w['project'])}/_apis/git/repositories/{quote(w['repo'])}/pullrequests/{w['id']}?api-version=7.1")
         except Exception as exc:
             failed.append(f"ado {w['repo']}!{w['id']}: {exc}")
             continue
@@ -383,7 +444,7 @@ def ado(state, org, watched, failed):
         prev_ci = ci.get(link) or {}
         if ci_due(prev_ci, prev_ci.get("sha") == sha):  # 没推新提交且构建已结束，就只低频复查
             try:
-                observed, done, bad = ado_checks(run_json([*rest, f"{base}/{repo['project']['id']}/_apis/policy/evaluations?artifactId=vstfs:///CodeReview/CodeReviewId/{repo['project']['id']}/{pid}&api-version=7.1-preview.1"])["value"])
+                observed, done, bad = ado_checks(get(f"{base}/{repo['project']['id']}/_apis/policy/evaluations?artifactId=vstfs:///CodeReview/CodeReviewId/{repo['project']['id']}/{pid}&api-version=7.1-preview.1")["value"])
                 if ci_seen(ci, link, sha, observed, done, bad, quiet):
                     ci_event("ado", where, link, sha, bad, line)
                     ci_sent(ci, link)
@@ -400,13 +461,13 @@ def ado(state, org, watched, failed):
         ready = None
         if not prev.get("ready_pushed") and any(v > 0 for v in votes.values()):
             try:
-                ready = ado_ready(pr, run_json([*rest, f"{base}/{pr['repository']['project']['id']}/_apis/policy/evaluations?artifactId=vstfs:///CodeReview/CodeReviewId/{pr['repository']['project']['id']}/{pid}&api-version=7.1-preview.1"])["value"])
+                ready = ado_ready(pr, get(f"{base}/{pr['repository']['project']['id']}/_apis/policy/evaluations?artifactId=vstfs:///CodeReview/CodeReviewId/{pr['repository']['project']['id']}/{pid}&api-version=7.1-preview.1")["value"])
             except Exception as exc:
                 failed.append(f"ado {repo['name']}!{pid} policies: {exc}")
             if ready:
                 write_event("ado", ", ".join(n for n, v in votes.items() if v > 0), where, link, line=line, note="approved: ready to merge", wake=True)
         since, newest = prev["since"], prev["since"]
-        threads = run_json([*rest, f"{base}/{proj}/_apis/git/repositories/{repo['id']}/pullRequests/{pid}/threads?api-version=7.1"])["value"]
+        threads = get(f"{base}/{proj}/_apis/git/repositories/{repo['id']}/pullRequests/{pid}/threads?api-version=7.1")["value"]
         for t in threads:
             for c in t.get("comments", []):
                 at = (c.get("publishedDate") or "")[:19] + "Z"
@@ -421,7 +482,7 @@ def ado(state, org, watched, failed):
             continue
         a = st["ado"]
         try:
-            p = run_json([*rest, f"{base}/{quote(a['project'])}/_apis/git/repositories/{quote(a['repo'])}/pullrequests/{a['id']}?api-version=7.1"])
+            p = get(f"{base}/{quote(a['project'])}/_apis/git/repositories/{quote(a['repo'])}/pullrequests/{a['id']}?api-version=7.1")
         except Exception as exc:
             failed.append(f"ado {a['repo']}!{a['id']} final state: {exc}")
             continue
